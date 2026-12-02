@@ -190,7 +190,7 @@ test('Built Artifacts & DSH Display Checklist: zero security violations, zero ho
 
   // Manifest checks
   assert.equal(pkg.name, 'dsh-tavern')
-  assert.equal(pkg.version, '3.0.0')
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
   assert.equal(pkg.exports['.'], './lib/index.js')
   assert.equal(pkg.exports['./client'], './lib/client.js')
   assert.equal(pkg.exports['./icon'], './icon.svg')

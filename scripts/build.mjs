@@ -97,13 +97,14 @@ export async function bundleToString(entryFile, { format, external }) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isMain) {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version
   // 1. Build Host plugin (ESM, Node 20+, zero runtime npm dependencies)
   const hostRaw = await bundleToString(path.join(rootDir, 'src/host/index.ts'), {
     format: 'es',
     external: (id) => id.startsWith('node:') || id.startsWith('@deepseek-ai/'),
   })
   const hostCode =
-    '// dsh-tavern v3.0.0 — Host bundle (built from src/host + src/storage + src/core)\n' + hostRaw
+    `// dsh-tavern v${pkgVersion} — Host bundle (built from src/host + src/storage + src/core)\n` + hostRaw
   fs.writeFileSync(path.join(libDir, 'index.js'), hostCode, 'utf8')
 
   // 2. Build Client plugin (CJS wrapped in DSH window.__ModuleLoader__.load)
@@ -121,7 +122,7 @@ if (isMain) {
   })
 
   const wrappedClient = [
-    '// dsh-tavern v3.0.0 — Client bundle (built from src/client + src/core)',
+    `// dsh-tavern v${pkgVersion} — Client bundle (built from src/client + src/core)`,
     'window.__ModuleLoader__.load({',
     '  id: "dsh-tavern",',
     '  factory: function(require) {',
@@ -160,7 +161,7 @@ if (isMain) {
 
   const hostBytes = Buffer.byteLength(hostCode, 'utf8')
   const clientBytes = Buffer.byteLength(wrappedClient, 'utf8')
-  console.log('Built dsh-tavern v3.0.0 successfully:')
+  console.log(`Built dsh-tavern v${pkgVersion} successfully:`)
   console.log(`  lib/index.js  (${(hostBytes / 1024).toFixed(1)} KB)`)
   console.log(`  lib/client.js (${(clientBytes / 1024).toFixed(1)} KB)`)
 }

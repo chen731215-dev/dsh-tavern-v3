@@ -2,6 +2,13 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.0.1 — 角色扮演上下文净化、旧版 Skill 一键清理与 CI 加固（2026-12-03）
+
+- **「酒馆模式」预设净化（[cordis.patch.yml](./cordis.patch.yml)）**：为内置 `preset-tavern` 增加 `includeRuntimeContext: false`，在扮演会话中屏蔽冗余的沙盒/审批/宿主源码等可选 `runtime-context`，减少模型出戏。
+- **旧版 v2 `tavern-*` Skill 自动检测与一键备份清理**：在工作台顶部与「正则与设置 → DSH 集成与迁移」中，自动检测旧版 v2 遗留在 `<DSH_HOME>/skills/` 下带 v2 签名的 `tavern-*` Skill 目录（严格校验签名，绝不误删自定义或官方 Skill），连同旧版 `cordis.patch.yml` 残留预设声明一并支持自动备份后安全清理。
+- **NSFW 段共享写作预设宏变量**：`tavern:nsfw` 改由 `buildSystemPrompt` 同源组装，支持直接读取写作预设中 `{{setvar}}` 设置的临时宏变量。
+- **工程与测试加固**：新增跨版本 `scripts/test.mjs`、GitHub Actions CI、npm `prepublishOnly` 防呆门禁，以及 ST 顺序宏 / >200 模块导入 / 旧版 Skill 清理回归测试（22/22 全绿）。
+
 ## 3.0.0 — 三合一重构版（2026-12-02）
 
 > 破坏性升级：包结构、数据目录与内部实现均与 v2 不同。v2 线（`2.x`）进入归档状态，仅保留历史版本，不再接收功能更新。

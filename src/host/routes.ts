@@ -590,7 +590,7 @@ export function createTavernRequestHandler(
       // ── Bootstrap & Providers ────────────────────────────────────────────
       if (segments.length === 1 && segments[0] === 'bootstrap' && method === 'GET') {
         const payload: BootstrapPayload = {
-          version: '3.0.0',
+          version: '3.0.1',
           cards: libraryStore.listCards(),
           worldbooks: libraryStore.listWorldbooks(),
           presets: libraryStore.listPresets(),
