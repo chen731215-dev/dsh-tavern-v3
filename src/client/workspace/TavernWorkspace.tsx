@@ -34,6 +34,8 @@ export function TavernWorkspace() {
 
   const showLegacyBanner = Boolean(bootstrap?.legacyDetected && !bootstrap?.config.legacyImportedAt)
   const legacyDshPresetCount = bootstrap?.legacyDshPresetCount ?? 0
+  const legacySkillNames = bootstrap?.legacySkillNames ?? []
+  const hasLegacyResidue = legacyDshPresetCount > 0 || legacySkillNames.length > 0
 
   const handleMigrateLegacy = async () => {
     setMigratingLegacy(true)
@@ -195,11 +197,18 @@ export function TavernWorkspace() {
           </div>
         )}
 
-        {legacyDshPresetCount > 0 && (
+        {hasLegacyResidue && (
           <div className="tv3-ws-inner" style={{ marginBottom: 14 }}>
             <div className="tv3-banner tv3-banner-warn tv3-row-between">
               <span>
-                检测到旧版酒馆遗留在 DSH 预设列表中的声明（{legacyDshPresetCount} 处受管块），卸载旧插件不会自动清除。
+                检测到旧版 v2 残留（
+                {[
+                  legacyDshPresetCount > 0 ? `DSH 预设声明 ${legacyDshPresetCount} 处` : '',
+                  legacySkillNames.length > 0 ? `旧版 Skill：${legacySkillNames.join('、')}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('；')}
+                ），卸载旧插件不会自动清除并会污染日常会话。
               </span>
               <Button
                 variant="primary"
@@ -207,7 +216,7 @@ export function TavernWorkspace() {
                 loading={cleaningLegacyPresets}
                 onClick={() => void handleCleanLegacyDshPresets()}
               >
-                一键清理旧版 DSH 预设残留
+                一键备份并清理残留
               </Button>
             </div>
           </div>

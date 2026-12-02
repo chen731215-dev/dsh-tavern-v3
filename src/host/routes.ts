@@ -51,6 +51,7 @@ import {
   appendPluginLog,
   cleanLegacyResidualPresets,
   countLegacyResidualPresetBlocks,
+  findLegacyTavernSkills,
   getCtxService,
   isTavernPresetDeclared,
   readSessionTextMessages,
@@ -598,6 +599,7 @@ export function createTavernRequestHandler(
           config: libraryStore.getClientConfig(),
           dshPresetDeclared: isTavernPresetDeclared(),
           legacyDshPresetCount: countLegacyResidualPresetBlocks(paths),
+          legacySkillNames: findLegacyTavernSkills(paths),
           legacyDetected: libraryStore.detectLegacyData(paths),
         }
         sendOk(res, payload)

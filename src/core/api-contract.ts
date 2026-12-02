@@ -119,6 +119,7 @@ export interface DshPresetSyncResponse {
   declared: boolean
   profileDir: string | null
   cleanedBlocks?: number
+  cleanedSkills?: string[]
   legacyRemaining?: number
   note: string
 }

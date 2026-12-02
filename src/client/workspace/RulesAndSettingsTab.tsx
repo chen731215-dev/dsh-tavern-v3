@@ -29,6 +29,8 @@ export function RulesAndSettingsTab() {
   const config = bootstrap?.config ?? null
   const regexRules = bootstrap?.regexRules ?? []
   const legacyDshPresetCount = bootstrap?.legacyDshPresetCount ?? 0
+  const legacySkillNames = bootstrap?.legacySkillNames ?? []
+  const hasLegacyResidue = legacyDshPresetCount > 0 || legacySkillNames.length > 0
 
   const subTab = store.rulesSubTab
   const [cfgDraft, setCfgDraft] = useState<TavernConfig | null>(null)
@@ -209,9 +211,9 @@ export function RulesAndSettingsTab() {
     setRecheckingLegacy(true)
     try {
       const fresh = await tavernStore.loadBootstrap(true)
-      const count = fresh?.legacyDshPresetCount ?? 0
+      const count = (fresh?.legacyDshPresetCount ?? 0) + (fresh?.legacySkillNames?.length ?? 0)
       tavernStore.toast(
-        count > 0 ? `检测到 ${count} 处旧版 DSH 预设残留，可点击清理` : '检测完成：无旧版 DSH 预设残留',
+        count > 0 ? `检测到 ${count} 项旧版 v2 残留（预设/Skill），可点击清理` : '检测完成：无旧版预设或 Skill 残留',
         count > 0 ? 'info' : 'ok',
       )
     } catch (err) {
@@ -602,18 +604,18 @@ export function RulesAndSettingsTab() {
                   <Badge tone="success">已随插件内置（卸载零残留）</Badge>
                 </h4>
                 <p className="tv3-card-sub" style={{ marginTop: 6, lineHeight: 1.55 }}>
-                  v3 的酒馆模式预设直接声明在插件包自身内，停用或卸载插件时会自动从 DSH 预设界面完全移除，不再修改你的 profile 配置；写作预设始终独立管理在酒馆内部，不会混进 DSH 预设列表。
+                  v3 的酒馆模式预设直接声明在插件包自身内（并自动屏蔽冗余运行时上下文与工具），停用或卸载插件时会自动从 DSH 预设界面完全移除；写作预设始终独立管理在酒馆内部。
                 </p>
               </div>
               <div className="tv3-row" style={{ flexShrink: 0 }}>
-                {legacyDshPresetCount > 0 ? (
+                {hasLegacyResidue ? (
                   <Button
                     variant="primary"
                     size="sm"
                     loading={cleaningLegacyPresets}
                     onClick={() => void handleCleanLegacyDshPresets()}
                   >
-                    清理旧版 v2 残留的 DSH 预设（{legacyDshPresetCount} 处）
+                    清理旧版 v2 残留（{legacyDshPresetCount + legacySkillNames.length} 项）
                   </Button>
                 ) : (
                   <>
@@ -631,10 +633,17 @@ export function RulesAndSettingsTab() {
                 )}
               </div>
             </div>
-            {legacyDshPresetCount > 0 && (
+            {hasLegacyResidue && (
               <div className="tv3-banner tv3-banner-warn">
                 <span>
-                  检测到你的 DSH profile 配置中仍残留 {legacyDshPresetCount} 处旧版酒馆写入的受管块；卸载旧插件不会自动删除这些声明，点击上方按钮即可一键安全清理。
+                  检测到旧版 v2 残留：
+                  {[
+                    legacyDshPresetCount > 0 ? `DSH profile 预设受管块 ${legacyDshPresetCount} 处` : '',
+                    legacySkillNames.length > 0 ? `旧版 Skill（${legacySkillNames.join('、')}）` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('；')}
+                  。卸载旧插件不会自动删除，点击上方按钮即可自动备份并安全清理。
                 </span>
               </div>
             )}

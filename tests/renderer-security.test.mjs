@@ -198,6 +198,7 @@ test('Built Artifacts & DSH Display Checklist: zero security violations, zero ho
   assert.ok(patchYml.includes("name: 'dsh-tavern'"))
   assert.ok(patchYml.includes('id: preset-tavern'), 'Bundle cordis.patch.yml should carry the uninstall-clean preset-tavern row')
   assert.ok(patchYml.includes("prefix: ''"), 'Bundle preset-tavern must declare persona prefix')
+  assert.ok(patchYml.includes('includeRuntimeContext: false'), 'Bundle preset-tavern must suppress optional runtime-context')
   assert.ok(!/complete\s*:\s*true/i.test(patchYml), 'Bundle preset-tavern must NEVER set complete: true')
 
   // Security & DSH practice checks

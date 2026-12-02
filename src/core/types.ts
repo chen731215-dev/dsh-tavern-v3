@@ -313,6 +313,8 @@ export interface BootstrapPayload {
   dshPresetDeclared: boolean
   /** Number of residual legacy v2/v3 managed blocks found in user's profile cordis.patch.yml */
   legacyDshPresetCount: number
+  /** Legacy v2-generated tavern-* skill directories found in `<DSH_HOME>/skills/` */
+  legacySkillNames: string[]
   legacyDetected: boolean
 }
 

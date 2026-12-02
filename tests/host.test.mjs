@@ -415,6 +415,21 @@ test('Zero-residue DSH preset & legacy v2/v3 cordis.patch.yml cleaner preserves 
     ].join('\n')
     fs.writeFileSync(patchFile, `${userEntry}\n${legacyV2Block}\n\n${oldV3Block}\n`, 'utf8')
 
+    // Also seed legacy v2 tavern-lite skill + an unrelated user custom skill (must NOT be touched!)
+    const legacySkillDir = path.join(home, 'skills', 'tavern-lite')
+    const userSkillDir = path.join(home, 'skills', 'tavern-my-custom')
+    const otherSkillDir = path.join(home, 'skills', 'office-helper')
+    fs.mkdirSync(legacySkillDir, { recursive: true })
+    fs.mkdirSync(userSkillDir, { recursive: true })
+    fs.mkdirSync(otherSkillDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(legacySkillDir, 'SKILL.md'),
+      '---\nname: tavern-lite\ndescription: 《酒馆默认》写作指令：角色：测试\n---\n> 本文件由 dsh-tavern 自动生成。\n',
+      'utf8',
+    )
+    fs.writeFileSync(path.join(userSkillDir, 'SKILL.md'), '---\nname: tavern-my-custom\n---\nMy own hand-written skill.\n', 'utf8')
+    fs.writeFileSync(path.join(otherSkillDir, 'SKILL.md'), '---\nname: office-helper\n---\nOffice tool.\n', 'utf8')
+
     const { ctx } = makeMockCtx()
     const host = createTavernHost(ctx, { dshHome: home })
     const handler = host.requestHandler
@@ -422,20 +437,28 @@ test('Zero-residue DSH preset & legacy v2/v3 cordis.patch.yml cleaner preserves 
     const bootBefore = await invokeApi(handler, 'GET', '/api/tavern/bootstrap')
     assert.equal(bootBefore.json.data.dshPresetDeclared, true)
     assert.equal(bootBefore.json.data.legacyDshPresetCount, 2)
+    assert.deepEqual(bootBefore.json.data.legacySkillNames, ['tavern-lite'])
 
     const cleanRes = await invokeApi(handler, 'POST', '/api/tavern/dsh-preset/clean-legacy', {})
     assert.equal(cleanRes.statusCode, 200)
     assert.equal(cleanRes.json.data.cleanedBlocks, 2)
+    assert.deepEqual(cleanRes.json.data.cleanedSkills, ['tavern-lite'])
     assert.equal(cleanRes.json.data.legacyRemaining, 0)
+
+    assert.equal(fs.existsSync(legacySkillDir), false, 'Legacy v2 tavern-lite skill must be removed')
+    assert.equal(fs.existsSync(userSkillDir), true, 'User custom tavern-* skill without v2 signature must be preserved')
+    assert.equal(fs.existsSync(otherSkillDir), true, 'Unrelated skills must be preserved')
 
     const afterText = fs.readFileSync(patchFile, 'utf8')
     assert.ok(afterText.includes("name: '@example/keep-me'"), 'User YAML outside managed blocks must remain intact')
     assert.ok(!afterText.includes('dsh-tavern agent-preset declarations'))
     assert.ok(!afterText.includes('dsh-tavern-v3-preset-begin'))
 
-    // Backup created
+    // Backups created for both cordis.patch.yml and legacy skills
     const backupDir = path.join(home, 'tavern-v3', 'backups')
-    assert.ok(fs.readdirSync(backupDir).some((f) => f.startsWith('cordis.patch.') && f.endsWith('.bak.yml')))
+    const backups = fs.readdirSync(backupDir)
+    assert.ok(backups.some((f) => f.startsWith('cordis.patch.') && f.endsWith('.bak.yml')))
+    assert.ok(backups.some((f) => f.startsWith('legacy-skills-')))
 
     // Sync(true) must NEVER write back into user's cordis.patch.yml
     const syncRes = await invokeApi(handler, 'POST', '/api/tavern/dsh-preset/sync', { enabled: true })

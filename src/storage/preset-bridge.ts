@@ -165,98 +165,150 @@ export function countLegacyResidualPresetBlocks(paths: TavernPaths): number {
   }
 }
 
+const LEGACY_TAVERN_SKILL_SIGNATURES = [
+  '本文件由 dsh-tavern',
+  '写作指令：角色：',
+  '·设定索引',
+  '与其它 skill 的优先级',
+]
+
+function isLegacyV2TavernSkillDir(skillsRoot: string, dirName: string): boolean {
+  if (!dirName.startsWith('tavern-')) return false
+  const skillFile = path.join(skillsRoot, dirName, 'SKILL.md')
+  try {
+    if (!fs.existsSync(skillFile)) return false
+    const stat = fs.statSync(skillFile)
+    if (!stat.isFile() || stat.size > 512 * 1024) return false
+    const text = fs.readFileSync(skillFile, 'utf8')
+    return LEGACY_TAVERN_SKILL_SIGNATURES.some((sig) => text.includes(sig))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Scan `<dshHome>/skills/` strictly read-only for legacy v2-generated `tavern-*` skills
+ * (requires BOTH `tavern-` prefix AND verifiable v2 dsh-tavern signature in `SKILL.md`).
+ * Never matches official DSH skills or user-authored custom skills.
+ */
+export function findLegacyTavernSkills(paths: TavernPaths): string[] {
+  const skillsRoot = path.join(paths.dshHome, 'skills')
+  try {
+    if (!fs.existsSync(skillsRoot)) return []
+    const entries = fs.readdirSync(skillsRoot, { withFileTypes: true })
+    return entries
+      .filter((ent) => ent.isDirectory() && isLegacyV2TavernSkillDir(skillsRoot, ent.name))
+      .map((ent) => ent.name)
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Back up and remove legacy v2-generated `tavern-*` skills from `<dshHome>/skills/`.
+ */
+export function cleanLegacyTavernSkills(paths: TavernPaths): {
+  cleanedSkills: string[]
+  remaining: number
+} {
+  const skillsRoot = path.resolve(paths.dshHome, 'skills')
+  const names = findLegacyTavernSkills(paths)
+  if (names.length === 0) return { cleanedSkills: [], remaining: 0 }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const backupRoot = path.join(paths.backupsDir, `legacy-skills-${stamp}`)
+  const cleanedSkills: string[] = []
+
+  for (const name of names) {
+    const srcDir = path.resolve(skillsRoot, name)
+    if (!srcDir.startsWith(skillsRoot + path.sep)) continue
+    try {
+      ensureDir(backupRoot)
+      fs.cpSync(srcDir, path.join(backupRoot, name), { recursive: true })
+      fs.rmSync(srcDir, { recursive: true, force: true })
+      cleanedSkills.push(name)
+    } catch {
+      // Leave unremovable dir intact and report remaining count
+    }
+  }
+
+  return {
+    cleanedSkills,
+    remaining: findLegacyTavernSkills(paths).length,
+  }
+}
+
 /**
  * Clean all residual legacy v2 & older v3 managed preset blocks from
- * `<profileDir>/cordis.patch.yml` without ever writing any new preset declaration.
+ * `<profileDir>/cordis.patch.yml` AND legacy v2 `tavern-*` skills from `<dshHome>/skills/`
+ * without ever writing any new preset declaration.
  */
 export function cleanLegacyResidualPresets(paths: TavernPaths): DshPresetSyncResponse {
   const profileDir = getTargetProfileDir(paths)
-  const cleanNote = '当前 profile 配置干净，无旧版预设残留。'
+  const skillResult = cleanLegacyTavernSkills(paths)
 
-  if (!profileDir) {
-    return {
-      declared: true,
-      profileDir: null,
-      cleanedBlocks: 0,
-      legacyRemaining: 0,
-      note: cleanNote,
+  let cleanedBlocks = 0
+  let blocksRemaining = 0
+  let blockError: string | null = null
+
+  if (profileDir) {
+    const patchFile = path.join(profileDir, 'cordis.patch.yml')
+    if (fs.existsSync(patchFile)) {
+      let existing: string | null = null
+      try {
+        existing = fs.readFileSync(patchFile, 'utf8')
+      } catch (err) {
+        blockError = `读取 cordis.patch.yml 失败：${err instanceof Error ? err.message : String(err)}`
+      }
+      if (existing !== null) {
+        const residualCount = countBlocksInText(existing)
+        if (residualCount > 0) {
+          const { content: candidate, cleanedBlocks: stripped } = stripAllManagedBlocks(existing)
+          const problems = validatePatchYaml(candidate)
+          if (problems.length > 0) {
+            blocksRemaining = residualCount
+            blockError = `安全校验未通过，未修改 cordis.patch.yml：${problems.join('；')}`
+          } else {
+            try {
+              ensureDir(paths.backupsDir)
+              const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+              const backupFile = path.join(paths.backupsDir, `cordis.patch.${stamp}.bak.yml`)
+              fs.writeFileSync(backupFile, existing, 'utf8')
+              const eol = existing.includes('\r\n') ? '\r\n' : '\n'
+              const toWrite = eol === '\r\n' ? candidate.replace(/\n/g, '\r\n') : candidate
+              writeTextAtomic(patchFile, toWrite)
+              cleanedBlocks = stripped
+            } catch (err) {
+              blocksRemaining = residualCount
+              blockError = `备份或写入 cordis.patch.yml 失败：${err instanceof Error ? err.message : String(err)}`
+            }
+          }
+        }
+      }
     }
   }
 
-  const patchFile = path.join(profileDir, 'cordis.patch.yml')
-  if (!fs.existsSync(patchFile)) {
-    return {
-      declared: true,
-      profileDir,
-      cleanedBlocks: 0,
-      legacyRemaining: 0,
-      note: cleanNote,
-    }
+  const totalRemaining = blocksRemaining + skillResult.remaining
+  const parts: string[] = []
+  if (cleanedBlocks > 0) parts.push(`清理 ${cleanedBlocks} 处旧版预设声明`)
+  if (skillResult.cleanedSkills.length > 0) {
+    parts.push(`清理 ${skillResult.cleanedSkills.length} 个旧版 Skill（${skillResult.cleanedSkills.join('、')}）`)
   }
+  if (blockError) parts.push(blockError)
 
-  let existing: string
-  try {
-    existing = fs.readFileSync(patchFile, 'utf8')
-  } catch (err) {
-    return {
-      declared: true,
-      profileDir,
-      cleanedBlocks: 0,
-      legacyRemaining: 0,
-      note: `读取 cordis.patch.yml 失败，未作修改：${err instanceof Error ? err.message : String(err)}`,
-    }
-  }
-
-  const residualCount = countBlocksInText(existing)
-  if (residualCount === 0) {
-    return {
-      declared: true,
-      profileDir,
-      cleanedBlocks: 0,
-      legacyRemaining: 0,
-      note: cleanNote,
-    }
-  }
-
-  const { content: candidate, cleanedBlocks } = stripAllManagedBlocks(existing)
-  const problems = validatePatchYaml(candidate)
-  if (problems.length > 0) {
-    return {
-      declared: true,
-      profileDir,
-      cleanedBlocks: 0,
-      legacyRemaining: residualCount,
-      note: `安全校验未通过，未修改 cordis.patch.yml：${problems.join('；')}`,
-    }
-  }
-
-  // Backup original file before modifying
-  try {
-    ensureDir(paths.backupsDir)
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const backupFile = path.join(paths.backupsDir, `cordis.patch.${stamp}.bak.yml`)
-    fs.writeFileSync(backupFile, existing, 'utf8')
-  } catch (err) {
-    return {
-      declared: true,
-      profileDir,
-      cleanedBlocks: 0,
-      legacyRemaining: residualCount,
-      note: `备份 cordis.patch.yml 失败，已中止写入：${err instanceof Error ? err.message : String(err)}`,
-    }
-  }
-
-  // Preserve original EOL style if CRLF was used
-  const eol = existing.includes('\r\n') ? '\r\n' : '\n'
-  const toWrite = eol === '\r\n' ? candidate.replace(/\n/g, '\r\n') : candidate
-  writeTextAtomic(patchFile, toWrite)
+  const note =
+    parts.length > 0
+      ? `已完成：${parts.join('；')}（已自动备份原文件）。`
+      : '当前配置干净，无旧版预设或 Skill 残留。'
 
   return {
     declared: true,
     profileDir,
     cleanedBlocks,
-    legacyRemaining: 0,
-    note: `已从 cordis.patch.yml 清理 ${cleanedBlocks} 处旧版预设残留声明（已自动备份原文件）。`,
+    cleanedSkills: skillResult.cleanedSkills,
+    legacyRemaining: totalRemaining,
+    note,
   }
 }
 
