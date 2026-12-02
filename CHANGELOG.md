@@ -1,0 +1,81 @@
+# Changelog
+
+本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
+
+## 3.0.0 — 三合一重构版（2026-12-02）
+
+> 破坏性升级：包结构、数据目录与内部实现均与 v2 不同。v2 线（`2.x`）进入归档状态，仅保留历史版本，不再接收功能更新。
+
+### 一、三合一整合
+
+- **一个包、一套引擎、一个观察器、一个沙盒**：`dsh-tavern@3` 同时提供角色卡、世界书、写作预设、玩家人设、ST 正则、MUV/ERA 变量表、状态栏沙盒、记忆总结与右侧「酒馆状态」页签。
+- 原 `dsh-muv-engine`（状态栏/HUD 渲染）与 `dsh-muv-table`（MUV/ERA 变量表格）的能力已内建，**无需再安装这两个包**；它们的历史版本已在 npm 标记为归档，并指向本包。
+- 旧的三套并发 DOM 观察器、四套正则/渲染管线合并为**唯一一条**消息观察器与显示管线，消除状态栏叠层、重渲染死循环与思维链误美化。
+- 旧版 `!important` 全局样式、跨包 CSS 污染全部移除；所有样式收敛在 `.tv3-*` 命名空间。
+- 旧客户端 13,000+ 行 ES5 字符串拼接重写为 React 18 + TypeScript 的四层架构。
+
+### 二、全新四层架构
+
+```
+src/core/     纯领域引擎（零 Node FS / 零 DOM，100% 纯函数可单测）
+src/storage/  磁盘读写与旧版迁移（原子写入，绝不改写 DSH 会话日志）
+src/host/     Cordis 宿主插件（systemPrompt 段 + /api/tavern 路由）
+src/client/   DSH 原生 React 18 TSX 前端（仅用 --dsw-alias-* 令牌）
+```
+
+- **统一入口**：左侧边栏「酒馆」= 全屏工作台；设置 →「酒馆」= 摘要卡片；会话顶栏「酒馆胶囊」= 单会话绑定；右侧边栏「酒馆状态」= 实时变量/记忆/开场白。
+- **三层作用域**：全局素材库（角色卡/世界书/写作预设/人设/正则）→ 单会话装配（绑定与开关）→ 实时状态（变量树、楼层快照、记忆）。
+- **非酒馆会话零干预**：`binding.enabled === false` 时零提示词注入、零 DOM 装饰。
+- **兼容旧数据**：支持从旧版 `~/.dsh/.agent-presets/` 与 `global-regex.json` 只读迁移，并在插件内提供「DSH 集成与迁移」页签。
+
+### 三、提示词宏引擎（完整 SillyTavern 顺序求值）
+
+- **平衡花括号求值器**：按 `{{ ... }}` 从左到右顺序求值，支持嵌套宏、多行文本、值内包含 `::` 与单个 `}`，不会提前截断。
+- **递归深度上限 8 层**，防止 `{{setvar}}` / `{{getvar}}` 自引用死循环。
+- 支持的标准 ST 宏：
+  - `{{// 注释}}`（可多行，内容不执行）
+  - `{{persona}}`（递归展开，内部 `{{user}}` / `{{char}}` 正常生效）
+  - `{{user}}` / `{{char}}` / `{{lastUserMessage}}` / `{{lastCharMessage}}`
+  - `{{newline}}` / `{{noop}}` / `{{trim}}`（精确 ST trim 语义，折叠前后空白）
+  - `{{random::a::b}}` / `{{random:a,b}}`、`{{roll::2d6+3}}` / `{{roll:1d100}}`（非法表达式原样保留）
+  - `{{setvar}}` / `{{addvar}}` / `{{incvar}}` / `{{decvar}}` / `{{getvar}}`
+  - 全局变量版：`{{setglobalvar}}` / `{{addglobalvar}}` / `{{incglobalvar}}` / `{{decglobalvar}}` / `{{getglobalvar}}`（未命中时回退到普通变量）
+- 变量读写使用 `Map`，杜绝 `__proto__` / `constructor` 原型污染；数值累加与字符串拼接自动区分。
+- 保留 MUV 交互宏：`{[random::...]}`、`{[pick::...]}`、`{[roll::...]}`（`pick` 按 key 稳定）。
+- 未知宏原样保留，由 `sanitizePromptText` 幂等转义为 `\{\{...\}\}`，DSH 系统提示词不再抛 `unknown prompt variable`。
+- `sanitizePromptText` 同时清理残留的多行 `{{// ...}}` 注释与未展开的变量指令。
+
+### 四、写作预设（大型 ST 预设完整支持）
+
+- 单套写作预设的**模块导入上限从 200 提升到 1000**，200+ 开关模块的 ST 大型预设不再被截断。
+- 模块按原数组顺序逐条求值；**纯开关模块**（展开后为空，如 `{{setvar::文风::...}}{{trim}}`）不再输出空的 `## 模块名` 标题。
+- 若全部启用模块展开后为空，则整段「写作预设」标题也不会输出。
+- **求值顺序**：写作预设先于角色卡、世界书、文风附加要求、作者注释、Post-History 与 NSFW 段求值，因此预设中设置的变量可被后续所有段落读取。
+- 保留占位符/分隔符/空内容过滤与 `(名称, 内容)` 精确去重。
+
+### 五、角色卡、世界书与变量
+
+- **角色卡**：完整解析 PNG（tEXt / zTXt / iTXt，`ccv3` 优先于 `chara`）与 JSON；保留 `regexScripts`、`extensions.tavern_helper`、`initvar`、多段备选开场白；支持导出 ST `chara_card_v2`。
+- **世界书**：ST v2 格式规范化，支持关键词触发与全量注入；`[initvar]` 条目跳过注入并自动作为变量初值。
+- **变量引擎**：统一承接 `<initvar>`、ERA Insert/Edit/Delete（含零宽字符）、`_.set` / `_.add`、RFC-6902 JSONPatch；楼层快照可回溯，防原型污染。
+- **记忆总结**：复用 DSH 已配置模型或自定义 OpenAI 兼容接口；原生 `fetch` 同时兼容 HTTP/HTTPS；自动总结带轮次闸门、失败冷却与取消。
+
+### 六、渲染与安全
+
+- **唯一 ST 正则引擎**：函数式替换，杜绝 `$'` 注入与 >64KB 脚本截断；对齐 `placement` / `markdownOnly` / `promptOnly` / `minDepth` / `maxDepth` / `trimStrings`。
+- **HUD 沙盒**：`sandbox="allow-scripts allow-forms"`，**永不**使用 `allow-same-origin`；卡内 CSS/JS 不外溢。
+- **高度收敛**：自引用 `+8px` 反馈环会被锁定，真实内容增长/收缩仍即时生效。
+- **存储垫片**：沙盒内 `localStorage` / `sessionStorage` 被拦截时自动降级，卡脚本不再崩溃。
+- **思维链免疫**：渲染器跳过 `[data-variant="think"]` 祖先块。
+- **NSFW 段**：默认关闭且正文为空，只有用户显式开启并填写正文才会注入。
+
+### 七、从 v2 升级
+
+1. 安装 `dsh-tavern@3.0.0`，重启 DSH（服务端路由需重启生效）。
+2. 如果装有 `dsh-muv-engine` / `dsh-muv-table`，可以卸载；功能已内建。
+3. 首次打开酒馆工作台时按提示执行「一键迁移」，旧版数据只读导入，不会修改原文件。
+4. v2 的 Agent 预设机制不再维护；v3 内置「酒馆模式」预设，随插件安装/卸载零残留。
+
+---
+
+历史版本（v2 及更早）的变更记录见归档仓库 `chen731215-dev/dsh-tavern-v2`。

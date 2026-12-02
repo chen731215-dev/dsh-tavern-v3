@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "酒馆",
+    "description": "三合一角色扮演套件（合并原 dsh-tavern、dsh-muv-engine 与 dsh-muv-table）：统一管理角色卡、世界书、写作预设、玩家人设、ST 正则与安全沙盒状态栏、实时 MUV/ERA 变量表及会话记忆总结。入口：左侧边栏「酒馆」进入完整工作台，设置 →「酒馆」查看摘要与跳转，会话顶栏胶囊快速切换本局角色，右侧边栏「酒馆状态」实时查看和编辑变量与记忆。"
+  },
+  "panel": {
+    "title": "酒馆",
+    "rightTabTitle": "酒馆状态",
+    "rightGuideTitle": "酒馆状态与变量",
+    "rightGuideDesc": "实时查看与编辑本会话的 MUV/ERA 变量表、本轮变化、开场白与记忆总结。"
+  }
+}

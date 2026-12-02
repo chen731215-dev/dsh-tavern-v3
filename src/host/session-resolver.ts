@@ -1,0 +1,443 @@
+/**
+ * Layer 3 — Session normalization, effective binding resolution, and resource lookup.
+ *
+ * Guarantees:
+ *  - Handles BOTH DSH 0.2.2-rc.5 `{ header, revision }` snapshots AND legacy flat headers (fixes #22)
+ *  - Drops malformed session records lacking an `id`
+ *  - Enforces strict isolation: ordinary coding sessions default to `enabled: false` (zero injection)
+ *  - Supports automatic activation under `tavern` / legacy tavern DSH Agent Presets and subagent inheritance
+ */
+
+import type {
+  CharacterCard,
+  DshSessionSummary,
+  PlayerPersona,
+  RegexRule,
+  SessionBinding,
+  Worldbook,
+  WritingPreset,
+} from '../core/index'
+import {
+  getCtxService,
+  readSessionAgentPresetId,
+  type LibraryStore,
+  type SessionStore,
+  type TavernPaths,
+} from '../storage/index'
+
+export interface NormalizedSessionEntry {
+  id: string
+  title: string
+  cwd?: string
+  updatedAt?: number
+  agentPresetId?: string | null
+  parentSessionId?: string | null
+}
+
+export interface ResolvedSessionResources {
+  card: CharacterCard | null
+  writingPreset: WritingPreset | null
+  persona: PlayerPersona | null
+  worldbooks: Worldbook[]
+  activeRegexRules: RegexRule[]
+}
+
+const BUILTIN_NON_TAVERN_PRESETS = new Set([
+  'standard',
+  'ptc',
+  'minimal',
+  'cordis',
+  'default',
+  'preset-standard',
+  'preset-ptc',
+  'preset-minimal',
+  'preset-cordis',
+])
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
+function parseTimestamp(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val)
+    if (Number.isFinite(ms)) return ms
+  }
+  return undefined
+}
+
+/**
+ * Normalize DSH session listings across DSH versions:
+ *  - DSH 0.2.2-rc.5 `{ header: { id, title, cwd, updatedAt, ... }, revision }` snapshots
+ *  - Legacy flat `{ id, title, cwd, updatedAt, ... }` header objects
+ * Drops any malformed item without a non-empty string `id`.
+ */
+export function normalizeSessionEntries(rawList: unknown): NormalizedSessionEntry[] {
+  let items: unknown[] = []
+  if (Array.isArray(rawList)) {
+    items = rawList
+  } else if (isPlainObject(rawList)) {
+    for (const key of ['items', 'sessions', 'list', 'rows']) {
+      if (Array.isArray(rawList[key])) {
+        items = rawList[key] as unknown[]
+        break
+      }
+    }
+  }
+
+  const out: NormalizedSessionEntry[] = []
+  const seen = new Set<string>()
+
+  for (const raw of items) {
+    if (!isPlainObject(raw)) continue
+    const header = isPlainObject(raw.header) ? raw.header : raw
+    const idRaw = header.id ?? raw.id ?? header.sessionId ?? raw.sessionId
+    if (typeof idRaw !== 'string' || !idRaw.trim()) continue
+
+    const id = idRaw.trim()
+    if (seen.has(id)) continue
+    seen.add(id)
+
+    const titleRaw = header.title ?? raw.title ?? header.name ?? raw.name
+    const title = typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw.trim() : id
+
+    const cwdRaw = header.cwd ?? raw.cwd
+    const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? cwdRaw.trim() : undefined
+
+    const updatedAt =
+      parseTimestamp(raw.updatedAt) ??
+      parseTimestamp(header.updatedAt) ??
+      parseTimestamp(header.createdAt) ??
+      parseTimestamp(raw.createdAt)
+
+    const presetRaw =
+      header.agentPreset ??
+      header.agentPresetId ??
+      header.presetId ??
+      raw.agentPreset ??
+      raw.presetId
+    const agentPresetId =
+      typeof presetRaw === 'string' && presetRaw.trim() ? presetRaw.trim() : null
+
+    const parentRaw =
+      header.parentSessionId ??
+      header.parentId ??
+      raw.parentSessionId ??
+      raw.parentId
+    const parentSessionId =
+      typeof parentRaw === 'string' && parentRaw.trim() ? parentRaw.trim() : null
+
+    out.push({ id, title, cwd, updatedAt, agentPresetId, parentSessionId })
+  }
+
+  return out
+}
+
+/** Check whether a DSH Agent Preset ID identifies a Tavern mode preset. */
+export function isTavernAgentPresetId(presetId: string | null | undefined): boolean {
+  if (!presetId || typeof presetId !== 'string') return false
+  const id = presetId.trim().toLowerCase()
+  if (!id || BUILTIN_NON_TAVERN_PRESETS.has(id)) return false
+  return (
+    id === 'tavern' ||
+    id === 'tavern-lite' ||
+    id === 'preset-tavern' ||
+    id.startsWith('tavern-') ||
+    id.startsWith('tavern_')
+  )
+}
+
+/**
+ * Inspect live DSH services (`agentPresets`, `sessionProjections`, `sessions`) and
+ * fall back to the read-only session log to detect the session's active DSH Agent Preset ID.
+ */
+export function detectSessionAgentPreset(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionId: string,
+): string | null {
+  if (!sessionId) return null
+
+  // Resolve live Session object first when `ctx.sessions.get` is available
+  let liveSession: unknown = undefined
+  let hasSessionsGet = false
+  try {
+    const sessions = getCtxService<Record<string, unknown>>(ctx, 'sessions')
+    if (sessions && typeof sessions.get === 'function') {
+      hasSessionsGet = true
+      liveSession = (sessions.get as (sid: string) => unknown)(sessionId)
+    }
+  } catch {
+    // ignore optional service errors
+  }
+
+  // 1. ctx.agentPresets?.presetForSession
+  try {
+    const agentPresets = getCtxService<Record<string, unknown>>(ctx, 'agentPresets')
+    if (agentPresets && typeof agentPresets.presetForSession === 'function') {
+      const target = hasSessionsGet ? liveSession : sessionId
+      if (target !== undefined && target !== null) {
+        const res = (agentPresets.presetForSession as (arg: unknown) => unknown)(target)
+        if (typeof res === 'string' && res.trim()) return res.trim()
+        if (isPlainObject(res) && typeof res.id === 'string' && res.id.trim()) return res.id.trim()
+      }
+    }
+  } catch {
+    // ignore optional service errors
+  }
+
+  // 2. Native projection (`sessionProjections.stateOf(sessions.get(sid), 'agentPreset')`)
+  try {
+    const projections = getCtxService<Record<string, unknown>>(ctx, 'sessionProjections')
+    if (liveSession && projections && typeof projections.stateOf === 'function') {
+      const val = (projections.stateOf as (s: unknown, key: string) => unknown)(
+        liveSession,
+        'agentPreset',
+      )
+      if (typeof val === 'string' && val.trim()) return val.trim()
+    }
+    if (isPlainObject(liveSession) && isPlainObject(liveSession.header)) {
+      const hPreset =
+        liveSession.header.agentPreset ??
+        liveSession.header.agentPresetId ??
+        liveSession.header.presetId
+      if (typeof hPreset === 'string' && hPreset.trim()) return hPreset.trim()
+    }
+  } catch {
+    // ignore optional service errors
+  }
+
+  // 3. Read-only DSH session log fallback
+  try {
+    return readSessionAgentPresetId(paths.sessionsRoot, sessionId)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the effective SessionBinding for `sessionId`:
+ *  1. Explicit `binding.json` if saved for this session
+ *  2. Auto-enable with library defaults if running under `tavern` / legacy tavern DSH Agent Preset
+ *  3. Inherit from `parentSessionId` if this is a subagent session without its own binding
+ *  4. Otherwise `{ enabled: false, ... }` (100% zero injection for ordinary coding sessions)
+ */
+export function resolveEffectiveBinding(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionStore: SessionStore,
+  libraryStore: LibraryStore,
+  sessionId: string,
+  parentSessionId?: string | null,
+  visited = new Set<string>(),
+): SessionBinding {
+  const emptyDisabled: SessionBinding = {
+    sessionId: sessionId || '',
+    enabled: false,
+    cardId: null,
+    writingPresetId: null,
+    disabledWritingModuleIds: [],
+    personaId: null,
+    worldbookIds: [],
+    worldbookSelectionExplicit: false,
+    disabledWorldbookEntryIds: [],
+    worldbookMode: 'inherit',
+    greetingIndex: 0,
+    authorNote: '',
+    updatedAt: 0,
+  }
+
+  if (!sessionId || visited.has(sessionId)) {
+    return emptyDisabled
+  }
+  visited.add(sessionId)
+
+  // 1. Explicit per-session binding always wins (including explicit disable!)
+  if (sessionStore.hasBinding(sessionId)) {
+    return sessionStore.getBinding(sessionId)
+  }
+
+  // 2. Check DSH Agent Preset (tavern / tavern-lite / preset-tavern)
+  const agentPresetId = detectSessionAgentPreset(ctx, paths, sessionId)
+  if (isTavernAgentPresetId(agentPresetId)) {
+    const cfg = libraryStore.getConfig()
+    return {
+      sessionId,
+      enabled: true,
+      cardId: cfg.defaultCardId,
+      writingPresetId: cfg.defaultWritingPresetId,
+      disabledWritingModuleIds: [],
+      personaId: cfg.defaultPersonaId,
+      worldbookIds: [],
+      worldbookSelectionExplicit: false,
+      disabledWorldbookEntryIds: [],
+      worldbookMode: 'inherit',
+      greetingIndex: 0,
+      authorNote: '',
+      updatedAt: 0,
+    }
+  }
+
+  // 3. Subagent inheritance from parent session
+  if (parentSessionId && parentSessionId !== sessionId) {
+    const parentBinding = resolveEffectiveBinding(
+      ctx,
+      paths,
+      sessionStore,
+      libraryStore,
+      parentSessionId,
+      null,
+      visited,
+    )
+    if (parentBinding.enabled) {
+      return {
+        ...parentBinding,
+        disabledWritingModuleIds: [...(parentBinding.disabledWritingModuleIds ?? [])],
+        worldbookIds: [...(parentBinding.worldbookIds ?? [])],
+        disabledWorldbookEntryIds: [...(parentBinding.disabledWorldbookEntryIds ?? [])],
+        sessionId,
+      }
+    }
+  }
+
+  // 4. Ordinary coding session: strictly disabled
+  return emptyDisabled
+}
+
+/**
+ * Resolve all library resources referenced by a SessionBinding:
+ * active card, writing preset (with per-session disabled modules applied on a clone),
+ * persona, strictly decoupled per-session worldbooks (with per-session disabled entries
+ * applied on a clone), and ordered regex rules.
+ */
+export function resolveSessionResources(
+  binding: SessionBinding,
+  libraryStore: LibraryStore,
+): ResolvedSessionResources {
+  const cfg = libraryStore.getConfig()
+  const card = binding.cardId ? libraryStore.getCard(binding.cardId) : null
+  const rawWritingPreset = binding.writingPresetId
+    ? libraryStore.getPreset(binding.writingPresetId)
+    : null
+  const disabledModSet = new Set(binding.disabledWritingModuleIds ?? [])
+  const writingPreset: WritingPreset | null =
+    rawWritingPreset && disabledModSet.size > 0
+      ? {
+          ...rawWritingPreset,
+          modules: rawWritingPreset.modules.map((m) =>
+            disabledModSet.has(m.id) ? { ...m, enabled: false } : m,
+          ),
+        }
+      : rawWritingPreset
+  const persona = binding.personaId ? libraryStore.getPersona(binding.personaId) : null
+
+  // Per-session decoupled worldbooks: NEVER auto-inject global library worldbooks!
+  const selectedIds = new Set<string>(binding.worldbookIds || [])
+  if (binding.worldbookSelectionExplicit !== true && card?.embeddedWorldbookId) {
+    selectedIds.add(card.embeddedWorldbookId)
+  }
+
+  const disabledEntrySet = new Set<string>(binding.disabledWorldbookEntryIds ?? [])
+  const worldbooks: Worldbook[] = []
+
+  if (selectedIds.size > 0) {
+    const seenWbIds = new Set<string>()
+    const booksById = new Map(libraryStore.listWorldbooks().map((b) => [b.id, b]))
+    const pushBook = (id: string) => {
+      if (!id || seenWbIds.has(id)) return
+      const book = booksById.get(id)
+      if (!book) return
+      seenWbIds.add(id)
+      const entries =
+        disabledEntrySet.size > 0
+          ? book.entries.map((e) =>
+              disabledEntrySet.has(`${book.id}:${e.id}`) || disabledEntrySet.has(e.id)
+                ? { ...e, enabled: false }
+                : e,
+            )
+          : book.entries
+      worldbooks.push({
+        ...book,
+        enabled: true,
+        entries,
+      })
+    }
+
+    if (binding.worldbookSelectionExplicit !== true && card?.embeddedWorldbookId) {
+      pushBook(card.embeddedWorldbookId)
+    }
+    for (const id of selectedIds) {
+      pushBook(id)
+    }
+  }
+
+  // Ordered regex rules (global/display rules first, then active card scripts)
+  const activeRegexRules: RegexRule[] = [
+    ...(cfg.enableDisplayRegex ? libraryStore.listRegexRules() : []),
+    ...(card?.regexScripts ?? []),
+  ]
+
+  return { card, writingPreset, persona, worldbooks, activeRegexRules }
+}
+
+/**
+ * List DSH sessions from `ctx.sessionPersistence?.list?.()` (plus live `ctx.sessions`),
+ * normalized across DSH versions and enriched with Tavern binding status and card name.
+ */
+export async function listSessions(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionStore: SessionStore,
+  libraryStore: LibraryStore,
+): Promise<DshSessionSummary[]> {
+  const rawEntries: unknown[] = []
+
+  try {
+    const persistence = getCtxService<Record<string, unknown>>(ctx, 'sessionPersistence')
+    if (persistence && typeof persistence.list === 'function') {
+      const persisted = await (persistence.list as () => Promise<unknown> | unknown)()
+      if (Array.isArray(persisted)) rawEntries.push(...persisted)
+      else if (persisted) rawEntries.push(persisted)
+    }
+  } catch {
+    // Graceful degradation when sessionPersistence is unavailable
+  }
+
+  try {
+    const sessions = getCtxService<Record<string, unknown>>(ctx, 'sessions')
+    if (sessions && typeof sessions.list === 'function') {
+      const live = (sessions.list as () => unknown)()
+      if (Array.isArray(live)) rawEntries.push(...live)
+    }
+  } catch {
+    // ignore optional sessions service error
+  }
+
+  const normalized = normalizeSessionEntries(rawEntries)
+  normalized.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+
+  const cardsById = new Map(libraryStore.listCards().map((c) => [c.id, c.name]))
+
+  return normalized.map((entry): DshSessionSummary => {
+    const binding = resolveEffectiveBinding(
+      ctx,
+      paths,
+      sessionStore,
+      libraryStore,
+      entry.id,
+      entry.parentSessionId,
+    )
+    const presetId = entry.agentPresetId ?? detectSessionAgentPreset(ctx, paths, entry.id)
+    const cardName = binding.enabled && binding.cardId ? (cardsById.get(binding.cardId) ?? null) : null
+    return {
+      id: entry.id,
+      title: entry.title,
+      cwd: entry.cwd,
+      updatedAt: entry.updatedAt,
+      agentPresetId: presetId,
+      tavernEnabled: binding.enabled,
+      cardName,
+    }
+  })
+}

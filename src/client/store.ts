@@ -1,0 +1,373 @@
+/**
+ * Lightweight useSyncExternalStore singleton store for dsh-tavern v3.
+ *
+ * Session identity flows cleanly from DSH slot props (`sessionId`) —
+ * zero fetch/XHR monkey-patching.
+ */
+
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
+import type { BootstrapPayload, SessionDetailResponse } from '../core/api-contract'
+import { api } from './api'
+import type { ToastItem } from './components/ui'
+
+export type WorkspaceTabId = 'cards' | 'worldbooks' | 'presets' | 'personas' | 'rules'
+export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'integration'
+
+export interface DshInputActionsLike {
+  setDraft?: (text: string) => void
+  captureInsertion?: () => unknown
+  insertText?: (text: string, span: unknown) => boolean
+  submit?: () => void
+}
+
+export interface TavernStoreState {
+  bootstrap: BootstrapPayload | null
+  loading: boolean
+  error: string | null
+  sessions: Map<string, SessionDetailResponse>
+  sessionLoading: Set<string>
+  sessionErrors: Map<string, string>
+  activeSessionId: string | null
+  bindingModalSessionId: string | null
+  workspaceTab: WorkspaceTabId
+  rulesSubTab: RulesSubTabId
+  toasts: ToastItem[]
+}
+
+interface HostBridge {
+  openWorkspaceTab?: (tab?: WorkspaceTabId, rulesSub?: RulesSubTabId) => void
+  openConversation?: () => void
+  openRightSidebar?: () => void
+}
+
+class TavernStore {
+  private state: TavernStoreState = {
+    bootstrap: null,
+    loading: false,
+    error: null,
+    sessions: new Map(),
+    sessionLoading: new Set(),
+    sessionErrors: new Map(),
+    activeSessionId: null,
+    bindingModalSessionId: null,
+    workspaceTab: 'cards',
+    rulesSubTab: 'regex',
+    toasts: [],
+  }
+
+  private listeners = new Set<() => void>()
+  private bootstrapPromise: Promise<BootstrapPayload | null> | null = null
+  private sessionPromises = new Map<string, Promise<SessionDetailResponse | null>>()
+  private inputActionsBySession = new Map<string, DshInputActionsLike>()
+  private hostBridge: HostBridge = {}
+  private toastSeq = 0
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  getSnapshot = (): TavernStoreState => this.state
+
+  private emit(patch: Partial<TavernStoreState>): void {
+    this.state = { ...this.state, ...patch }
+    for (const fn of this.listeners) {
+      try {
+        fn()
+      } catch {
+        // Ignore subscriber error
+      }
+    }
+  }
+
+  setHostBridge(bridge: HostBridge): void {
+    this.hostBridge = { ...this.hostBridge, ...bridge }
+  }
+
+  openWorkspaceTab(tab?: WorkspaceTabId, rulesSub?: RulesSubTabId): void {
+    const patch: Partial<TavernStoreState> = {}
+    if (tab && this.state.workspaceTab !== tab) patch.workspaceTab = tab
+    if (rulesSub && this.state.rulesSubTab !== rulesSub) patch.rulesSubTab = rulesSub
+    if (Object.keys(patch).length > 0) {
+      this.emit(patch)
+    }
+    this.hostBridge.openWorkspaceTab?.(tab, rulesSub)
+  }
+
+  openConversation(): void {
+    this.hostBridge.openConversation?.()
+  }
+
+  openRightSidebar(): void {
+    this.hostBridge.openRightSidebar?.()
+  }
+
+  openBindingModal(sessionId?: string | null): void {
+    const sid = (sessionId && sessionId.trim()) || this.state.activeSessionId
+    if (!sid) return
+    this.emit({ bindingModalSessionId: sid })
+    if (!this.state.sessions.has(sid)) {
+      void this.loadSession(sid)
+    }
+  }
+
+  closeBindingModal(): void {
+    if (this.state.bindingModalSessionId !== null) {
+      this.emit({ bindingModalSessionId: null })
+    }
+  }
+
+  setWorkspaceTab(tab: WorkspaceTabId, rulesSub?: RulesSubTabId): void {
+    const patch: Partial<TavernStoreState> = {}
+    if (this.state.workspaceTab !== tab) patch.workspaceTab = tab
+    if (rulesSub && this.state.rulesSubTab !== rulesSub) patch.rulesSubTab = rulesSub
+    if (Object.keys(patch).length > 0) {
+      this.emit(patch)
+    }
+  }
+
+  setRulesSubTab(sub: RulesSubTabId): void {
+    if (this.state.rulesSubTab !== sub) {
+      this.emit({ rulesSubTab: sub })
+    }
+  }
+
+  setActiveSessionId(sessionId: string | null): void {
+    const clean = sessionId && sessionId.trim() ? sessionId.trim() : null
+    if (this.state.activeSessionId !== clean) {
+      this.emit({ activeSessionId: clean })
+    }
+    if (clean && !this.state.sessions.has(clean)) {
+      void this.loadSession(clean)
+    }
+  }
+
+  getActiveSessionDetail(): SessionDetailResponse | null {
+    const sid = this.state.activeSessionId
+    return sid ? this.state.sessions.get(sid) ?? null : null
+  }
+
+  registerInputActions(sessionId: string, actions: DshInputActionsLike | null | undefined): () => void {
+    if (!sessionId || !actions) return () => {}
+    this.inputActionsBySession.set(sessionId, actions)
+    return () => {
+      if (this.inputActionsBySession.get(sessionId) === actions) {
+        this.inputActionsBySession.delete(sessionId)
+      }
+    }
+  }
+
+  /**
+   * Deliver text cleanly into the active DSH composer (Lexical InputActions first,
+   * falling back to focused `[contenteditable="true"]` insertion).
+   */
+  deliverTextToComposer(text: string, sessionId?: string | null, replace = false): boolean {
+    const clean = String(text ?? '')
+    if (!clean.trim()) return false
+    const sid = sessionId || this.state.activeSessionId
+    const actions = sid ? this.inputActionsBySession.get(sid) : undefined
+
+    if (actions) {
+      try {
+        if (replace && typeof actions.setDraft === 'function') {
+          actions.setDraft(clean)
+          return true
+        }
+        if (typeof actions.captureInsertion === 'function' && typeof actions.insertText === 'function') {
+          const span = actions.captureInsertion()
+          if (actions.insertText(clean, span)) return true
+        }
+        if (typeof actions.setDraft === 'function') {
+          actions.setDraft(clean)
+          return true
+        }
+      } catch {
+        // Fall through to DOM insertion
+      }
+    }
+
+    if (typeof document === 'undefined') return false
+    const editables = Array.from(document.querySelectorAll<HTMLElement>('[contenteditable="true"]'))
+    const target = editables.find((el) => el.offsetParent !== null && !el.closest('.tv3-modal')) ?? editables[0]
+    if (target) {
+      try {
+        target.focus()
+        if (replace) {
+          const sel = window.getSelection()
+          const range = document.createRange()
+          range.selectNodeContents(target)
+          sel?.removeAllRanges()
+          sel?.addRange(range)
+        }
+        if (document.execCommand('insertText', false, clean)) {
+          return true
+        }
+        target.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: clean, bubbles: true, cancelable: true }))
+        return true
+      } catch {
+        // Fall through to textarea
+      }
+    }
+
+    const ta = document.querySelector<HTMLTextAreaElement>('textarea:not(.tv3-textarea)')
+    if (ta) {
+      ta.focus()
+      const nextVal = replace ? clean : ta.value ? `${ta.value}\n${clean}` : clean
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      if (setter) setter.call(ta, nextVal)
+      else ta.value = nextVal
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
+    }
+
+    return false
+  }
+
+  toast(text: string, kind: ToastItem['kind'] = 'info'): void {
+    const id = `tv3-t-${++this.toastSeq}`
+    const next = [...this.state.toasts.slice(-3), { id, text, kind }]
+    this.emit({ toasts: next })
+    window.setTimeout(() => {
+      this.dismissToast(id)
+    }, 3400)
+  }
+
+  dismissToast(id: string): void {
+    if (!this.state.toasts.some((t) => t.id === id)) return
+    this.emit({ toasts: this.state.toasts.filter((t) => t.id !== id) })
+  }
+
+  async loadBootstrap(force = false): Promise<BootstrapPayload | null> {
+    if (!force && this.state.bootstrap) return this.state.bootstrap
+    if (this.bootstrapPromise) return this.bootstrapPromise
+
+    this.emit({ loading: true, error: null })
+    this.bootstrapPromise = api
+      .bootstrap()
+      .then((data) => {
+        this.emit({ bootstrap: data, loading: false, error: null })
+        return data
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.emit({ loading: false, error: msg })
+        return null
+      })
+      .finally(() => {
+        this.bootstrapPromise = null
+      })
+
+    return this.bootstrapPromise
+  }
+
+  async refreshAll(): Promise<void> {
+    await this.loadBootstrap(true)
+    const sid = this.state.activeSessionId
+    if (sid) {
+      await this.loadSession(sid, true)
+    }
+  }
+
+  setSessionDetail(detail: SessionDetailResponse): void {
+    const nextMap = new Map(this.state.sessions)
+    nextMap.set(detail.sessionId, detail)
+    this.emit({ sessions: nextMap })
+  }
+
+  async loadSession(sessionId: string, force = false): Promise<SessionDetailResponse | null> {
+    if (!sessionId) return null
+    if (!force && this.state.sessions.has(sessionId)) {
+      return this.state.sessions.get(sessionId) ?? null
+    }
+    const pending = this.sessionPromises.get(sessionId)
+    if (pending) return pending
+
+    const loadingSet = new Set(this.state.sessionLoading)
+    loadingSet.add(sessionId)
+    const clearedErrors = new Map(this.state.sessionErrors)
+    clearedErrors.delete(sessionId)
+    this.emit({ sessionLoading: loadingSet, sessionErrors: clearedErrors })
+
+    const p = api
+      .getSessionDetail(sessionId)
+      .then((detail) => {
+        const nextMap = new Map(this.state.sessions)
+        nextMap.set(sessionId, detail)
+        const nextLoading = new Set(this.state.sessionLoading)
+        nextLoading.delete(sessionId)
+        const nextErrors = new Map(this.state.sessionErrors)
+        nextErrors.delete(sessionId)
+        this.emit({ sessions: nextMap, sessionLoading: nextLoading, sessionErrors: nextErrors })
+        return detail
+      })
+      .catch((err: unknown) => {
+        const nextLoading = new Set(this.state.sessionLoading)
+        nextLoading.delete(sessionId)
+        const nextErrors = new Map(this.state.sessionErrors)
+        nextErrors.set(sessionId, err instanceof Error ? err.message : String(err))
+        this.emit({ sessionLoading: nextLoading, sessionErrors: nextErrors })
+        return null
+      })
+      .finally(() => {
+        this.sessionPromises.delete(sessionId)
+      })
+
+    this.sessionPromises.set(sessionId, p)
+    return p
+  }
+}
+
+export const tavernStore = new TavernStore()
+
+export function useTavernStore(): TavernStoreState {
+  return useSyncExternalStore(tavernStore.subscribe, tavernStore.getSnapshot, tavernStore.getSnapshot)
+}
+
+export function useBootstrap() {
+  const state = useTavernStore()
+
+  useEffect(() => {
+    if (!state.bootstrap && !state.loading && !state.error) {
+      void tavernStore.loadBootstrap()
+    }
+  }, [state.bootstrap, state.loading, state.error])
+
+  const refresh = useCallback(() => tavernStore.loadBootstrap(true), [])
+
+  return {
+    bootstrap: state.bootstrap,
+    loading: state.loading,
+    error: state.error,
+    refresh,
+  }
+}
+
+export function useSessionDetail(sessionId: string | null | undefined) {
+  const state = useTavernStore()
+  const cleanId = sessionId && sessionId.trim() ? sessionId.trim() : null
+
+  useEffect(() => {
+    if (cleanId) {
+      tavernStore.setActiveSessionId(cleanId)
+      const snap = tavernStore.getSnapshot()
+      if (!snap.sessions.has(cleanId) && !snap.sessionLoading.has(cleanId) && !snap.sessionErrors.has(cleanId)) {
+        void tavernStore.loadSession(cleanId)
+      }
+    }
+  }, [cleanId])
+
+  const refresh = useCallback(
+    () => (cleanId ? tavernStore.loadSession(cleanId, true) : Promise.resolve(null)),
+    [cleanId],
+  )
+
+  return {
+    sessionId: cleanId,
+    detail: cleanId ? state.sessions.get(cleanId) ?? null : null,
+    loading: cleanId ? state.sessionLoading.has(cleanId) : false,
+    error: cleanId ? state.sessionErrors.get(cleanId) ?? null : null,
+    refresh,
+  }
+}

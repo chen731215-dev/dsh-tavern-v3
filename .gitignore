@@ -1,0 +1,6 @@
+node_modules/
+.pnpm-store/
+_scratch/
+*.log
+*.tgz
+.DS_Store

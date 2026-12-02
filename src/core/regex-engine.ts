@@ -1,0 +1,322 @@
+/**
+ * Unified ST Regex & Display Rule Engine.
+ *
+ * Replaces 4 competing regex engines from v2 / muv-engine:
+ *  - Uses function-based String.prototype.replace (NEVER corrupts $' / $& in embedded JS)
+ *  - NO arbitrary 64 KB cap (supports full 200 KB+ HTML card status skins)
+ *  - Supports placement (1=user, 2=AI), markdownOnly, promptOnly, minDepth/maxDepth, trimStrings
+ *  - Classifies rendered fragments into safe rendering dialects (document | fragment | media | details | text)
+ */
+
+import type { RegexRule } from './types'
+import { expandMacros, type MacroContext } from './macro-engine'
+
+export interface RegexApplyOptions {
+  placement: 1 | 2
+  mode: 'display' | 'prompt'
+  depth?: number
+  macros?: MacroContext
+}
+
+export interface RegexApplyResult {
+  text: string
+  appliedCount: number
+  appliedIds: string[]
+  statusBarHtml: string | null
+}
+
+/** Built-in default display rule: decode literal \uXXXX escapes in display text. */
+export const DEFAULT_DISPLAY_RULES: RegexRule[] = [
+  {
+    id: 'builtin-unicode-unescape',
+    name: '反解 \\uXXXX 转义字符',
+    findRegex: '/\\\\u([0-9a-fA-F]{4})/g',
+    replaceString: '__UNICODE_UNESCAPE__',
+    placement: [2],
+    disabled: false,
+    markdownOnly: true,
+    promptOnly: false,
+    scope: 'display',
+  },
+]
+
+/**
+ * Parse a regex pattern written either as `/pattern/flags` or bare `pattern`.
+ * Always ensures `g` flag (aligned with tavern/muv-engine convention) and drops
+ * invalid patterns safely without throwing.
+ */
+export function compileRegexPattern(raw: string): RegExp | null {
+  const s = String(raw || '').trim()
+  if (!s) return null
+  try {
+    const slashMatch = /^\/([\s\S]*)\/([dgimsuvy]*)$/.exec(s)
+    if (slashMatch) {
+      const pattern = slashMatch[1] ?? ''
+      let flags = slashMatch[2] ?? ''
+      if (!flags.includes('g')) flags += 'g'
+      return new RegExp(pattern, flags)
+    }
+    return new RegExp(s, 'g')
+  } catch {
+    return null
+  }
+}
+
+function shouldRunRule(rule: RegexRule, opts: RegexApplyOptions): boolean {
+  if (!rule || rule.disabled) return false
+  if (!rule.findRegex || !String(rule.findRegex).trim()) return false
+
+  // Placement check (default to [2] AI output if omitted)
+  const placements = Array.isArray(rule.placement) && rule.placement.length > 0 ? rule.placement : [2]
+  if (!placements.includes(opts.placement)) return false
+
+  // Mode check
+  if (opts.mode === 'display') {
+    if (rule.promptOnly && !rule.markdownOnly) return false
+  } else {
+    if (rule.markdownOnly && !rule.promptOnly) return false
+    if (!rule.promptOnly) return false
+  }
+
+  // Depth check
+  if (typeof opts.depth === 'number') {
+    if (typeof rule.minDepth === 'number' && opts.depth < rule.minDepth) return false
+    if (typeof rule.maxDepth === 'number' && opts.depth > rule.maxDepth) return false
+  }
+
+  return true
+}
+
+function applyTrimStrings(value: string, trimStrings?: string[]): string {
+  if (!Array.isArray(trimStrings) || trimStrings.length === 0) return value
+  let out = value
+  for (const t of trimStrings) {
+    if (typeof t === 'string' && t.length > 0) {
+      out = out.split(t).join('')
+    }
+  }
+  return out
+}
+
+/**
+ * Substitute `$&`, `$1..$99`, `$<name>`, `{{match}}` inside `replaceString`
+ * WITHOUT interpreting special JS replacement sequences (`$'`, `` $` ``) inside
+ * captured groups or embedded JS scripts!
+ */
+function buildReplacement(
+  template: string,
+  fullMatch: string,
+  captures: (string | undefined)[],
+  namedGroups: Record<string, string | undefined> | undefined,
+  trimStrings: string[] | undefined,
+  macros?: MacroContext,
+): string {
+  if (template === '__UNICODE_UNESCAPE__') {
+    const hex = captures[0]
+    if (hex && /^[0-9a-fA-F]{4}$/.test(hex)) {
+      return String.fromCharCode(parseInt(hex, 16))
+    }
+    return fullMatch
+  }
+
+  const trimmedFull = applyTrimStrings(fullMatch, trimStrings)
+  const trimmedCaptures = captures.map((c) => (typeof c === 'string' ? applyTrimStrings(c, trimStrings) : ''))
+
+  // Expand {{match}} and optional macros inside template
+  let tpl = template.replace(/\{\{\s*match\s*\}\}/gi, () => trimmedFull)
+  if (macros) {
+    tpl = expandMacros(tpl, macros)
+  }
+
+  // Replace $&, $1..$99, $<name> in a single left-to-right pass so values containing `$` are never re-expanded
+  return tpl.replace(/\$(?:\$|&|<([^>]+)>|(\d{1,2}))/g, (token, groupName: string | undefined, digitStr: string | undefined) => {
+    if (token === '$$') return '$'
+    if (token === '$&') return trimmedFull
+    if (groupName !== undefined) {
+      const val = namedGroups ? namedGroups[groupName] : undefined
+      return typeof val === 'string' ? applyTrimStrings(val, trimStrings) : ''
+    }
+    if (digitStr !== undefined) {
+      const idx = Number(digitStr)
+      if (idx >= 1 && idx <= trimmedCaptures.length) {
+        return trimmedCaptures[idx - 1] ?? ''
+      }
+      return ''
+    }
+    return token
+  })
+}
+
+/**
+ * Detect whether a string contains a complete HTML document (including fenced ```html blocks)
+ * suitable for sandboxed HUD rendering.
+ */
+export function extractHtmlDocument(text: string): string | null {
+  if (!text) return null
+  const fence = /```html\s*\n([\s\S]*?)```/i.exec(text)
+  if (fence && fence[1]) {
+    const inner = fence[1].trim()
+    if (/<!doctype\s+html|<html\b|<style\b|<script\b/i.test(inner)) {
+      return inner
+    }
+  }
+  const trimmed = text.trim()
+  if (/^(?:<!doctype\s+html|<html\b)/i.test(trimmed)) {
+    return trimmed
+  }
+  return null
+}
+
+/**
+ * Apply an ordered list of RegexRules (typically global rules followed by active card scripts).
+ */
+export function applyRegexRules(
+  input: string,
+  rules: RegexRule[],
+  opts: RegexApplyOptions,
+): RegexApplyResult {
+  let text = String(input ?? '')
+  let appliedCount = 0
+  const appliedIds: string[] = []
+  let statusBarHtml: string | null = null
+
+  if (!text || !Array.isArray(rules) || rules.length === 0) {
+    return { text, appliedCount, appliedIds, statusBarHtml }
+  }
+
+  for (const rule of rules) {
+    if (!shouldRunRule(rule, opts)) continue
+    const re = compileRegexPattern(rule.findRegex)
+    if (!re) continue
+
+    let matched = false
+    const next = text.replace(re, (...args: unknown[]) => {
+      matched = true
+      const fullMatch = String(args[0] ?? '')
+      const lastArg = args[args.length - 1]
+      const hasNamed = lastArg !== null && typeof lastArg === 'object'
+      const captureEnd = hasNamed ? args.length - 3 : args.length - 2
+      const captures: (string | undefined)[] = []
+      for (let i = 1; i < captureEnd; i++) {
+        const cap = args[i]
+        captures.push(typeof cap === 'string' ? cap : undefined)
+      }
+      const named = hasNamed ? (lastArg as Record<string, string | undefined>) : undefined
+      return buildReplacement(
+        String(rule.replaceString ?? ''),
+        fullMatch,
+        captures,
+        named,
+        rule.trimStrings,
+        opts.macros,
+      )
+    })
+
+    if (matched && next !== text) {
+      text = next
+      appliedCount++
+      appliedIds.push(rule.id)
+      const doc = extractHtmlDocument(text)
+      if (doc) statusBarHtml = doc
+    }
+  }
+
+  return { text, appliedCount, appliedIds, statusBarHtml }
+}
+
+// ── Rendering Dialect Classification ─────────────────────────────────────────
+
+export type HtmlDialect = 'document' | 'fragment' | 'media' | 'details' | 'text'
+
+export const MEDIA_MAX_CHARS = 2400
+
+/**
+ * Classify rendered output cleanly so the client routes it to the right surface:
+ *  - 'document': full HTML document -> HUD sandbox iframe
+ *  - 'media':    short pure media snippet (<video>/<audio>/<img>, no script/style) -> native DOM nodes
+ *  - 'details':  simple collapsible <details><summary> block (no script/style) -> native collapsible card
+ *  - 'fragment': rich HTML/CSS/JS fragment -> wrapped into HUD sandbox iframe
+ *  - 'text':     plain text / Markdown
+ */
+export function detectHtmlDialect(raw: string): HtmlDialect {
+  const s = String(raw || '').trim()
+  if (!s) return 'text'
+
+  // Unwrap optional ```html fence for detection
+  const unwrapped = /^```html\s*\n([\s\S]*?)```$/i.exec(s)?.[1]?.trim() ?? s
+
+  if (/^(?:<!doctype\s+html|<html\b)/i.test(unwrapped)) {
+    return 'document'
+  }
+
+  const hasScriptOrStyle = /<(?:script|style|link|iframe)\b/i.test(unwrapped)
+  if (!hasScriptOrStyle && unwrapped.length <= MEDIA_MAX_CHARS && /<(?:video|audio|img)\b/i.test(unwrapped)) {
+    return 'media'
+  }
+
+  if (!hasScriptOrStyle && /^<details\b[\s\S]*<\/details>$/i.test(unwrapped)) {
+    return 'details'
+  }
+
+  if (hasScriptOrStyle || /<(?:div|section|article|table|header|main|nav|form|svg)\b/i.test(unwrapped)) {
+    return 'fragment'
+  }
+
+  return 'text'
+}
+
+export interface SafeMediaElement {
+  tag: 'video' | 'audio' | 'img'
+  src: string
+  attrs: Record<string, string | boolean>
+}
+
+const ALLOWED_MEDIA_PROTOCOLS = /^https?:\/\//i
+const ALLOWED_MEDIA_BOOL_ATTRS = new Set(['autoplay', 'controls', 'loop', 'muted', 'playsinline'])
+const ALLOWED_MEDIA_VAL_ATTRS = new Set(['alt', 'poster', 'preload', 'title', 'width', 'height'])
+
+/**
+ * Safely parse short card media snippets into whitelisted descriptors (blocks javascript:/data:).
+ */
+export function parseSafeMediaElements(html: string): SafeMediaElement[] {
+  const out: SafeMediaElement[] = []
+  const tagRe = /<(video|audio|img)\b([^>]*)>/gi
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(html)) !== null) {
+    const tag = (m[1] || '').toLowerCase() as 'video' | 'audio' | 'img'
+    const rawAttrs = m[2] || ''
+    let src = ''
+    const attrs: Record<string, string | boolean> = {}
+
+    // Key="value" or key='value' attributes
+    const kvRe = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
+    let am: RegExpExecArray | null
+    while ((am = kvRe.exec(rawAttrs)) !== null) {
+      const k = (am[1] || '').toLowerCase()
+      const v = (am[2] ?? am[3] ?? am[4] ?? '').trim()
+      if (k === 'src') {
+        src = v
+      } else if (k === 'poster') {
+        if (ALLOWED_MEDIA_PROTOCOLS.test(v)) attrs[k] = v
+      } else if (ALLOWED_MEDIA_VAL_ATTRS.has(k)) {
+        attrs[k] = v
+      } else if (ALLOWED_MEDIA_BOOL_ATTRS.has(k)) {
+        attrs[k] = v !== 'false'
+      }
+    }
+
+    // Bare boolean attributes (autoplay muted loop controls playsinline)
+    const stripped = rawAttrs.replace(kvRe, ' ')
+    for (const token of stripped.split(/\s+/)) {
+      const k = token.trim().toLowerCase()
+      if (ALLOWED_MEDIA_BOOL_ATTRS.has(k) && !(k in attrs)) {
+        attrs[k] = true
+      }
+    }
+
+    if (src && ALLOWED_MEDIA_PROTOCOLS.test(src)) {
+      out.push({ tag, src, attrs })
+    }
+  }
+  return out
+}

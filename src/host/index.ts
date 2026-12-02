@@ -1,0 +1,144 @@
+/**
+ * Layer 3 — Cordis Host Plugin Entry (`dsh-tavern` v3.0.0).
+ *
+ * Ultra-thin composition shell:
+ *   resolvePaths -> LibraryStore -> SessionStore -> registerPromptHooks (resilient)
+ *                -> ctx.effect(() => registerRoutes(...)) (guaranteed!)
+ */
+
+import {
+  LibraryStore,
+  SessionStore,
+  appendPluginLog,
+  resolvePaths,
+  type TavernPaths,
+} from '../storage/index'
+import { registerPromptHooks, registerSessionLifecycleHooks } from './prompt-hooks'
+import { createTavernRequestHandler, registerRoutes } from './routes'
+
+export const name = 'tavern'
+
+/**
+ * In Cordis 4.1 every key in `inject` is required.
+ * Keep only `webServer` required here so `/api/tavern` routes ALWAYS mount;
+ * optional services (`systemPrompt`, `dshHomePath`, `sessionPersistence`, `agentPresets`, `sessions`)
+ * are probed dynamically via `ctx.get()` / `ctx.inject(['systemPrompt'], ...)`.
+ */
+export const inject = ['webServer'] as const
+
+export interface TavernHostConfig {
+  dshHome?: string
+}
+
+export interface CordisLikeContext {
+  effect?: (callback: () => (() => void) | void, label?: string) => (() => void) | void
+  inject?: (deps: string[], callback: (subCtx: CordisLikeContext) => void) => unknown
+  get?: (name: string) => unknown
+  [key: string]: unknown
+}
+
+export interface TavernHostInstance {
+  paths: TavernPaths
+  libraryStore: LibraryStore
+  sessionStore: SessionStore
+  requestHandler: ReturnType<typeof createTavernRequestHandler>
+  dispose: () => void
+}
+
+/**
+ * Construct and mount a complete Tavern host instance against a Cordis (or mock) context.
+ * Convenient for unit and integration tests with tmpdir `dshHome` paths.
+ */
+export function createTavernHost(
+  ctx: CordisLikeContext,
+  config: TavernHostConfig = {},
+): TavernHostInstance {
+  const paths = resolvePaths(ctx, config.dshHome)
+  const libraryStore = new LibraryStore(paths)
+  const sessionStore = new SessionStore(paths)
+  const deps = { ctx, paths, libraryStore, sessionStore }
+  const requestHandler = createTavernRequestHandler(deps)
+
+  const disposers: Array<() => void> = []
+
+  // 1. Prompt sections inside resilient shell (never blocks route registration)
+  const mountPromptHooks = (targetCtx: CordisLikeContext) => {
+    try {
+      const disposeHooks = registerPromptHooks(targetCtx, { paths, libraryStore, sessionStore })
+      if (typeof targetCtx.effect === 'function') {
+        try {
+          const offHooks = targetCtx.effect(() => disposeHooks, 'tavern.prompt-hooks')
+          if (typeof offHooks === 'function') disposers.push(offHooks)
+          else disposers.push(disposeHooks)
+        } catch (err) {
+          appendPluginLog(paths, 'WARN', 'ctx.effect for prompt hooks failed; keeping direct disposer', err)
+          disposers.push(disposeHooks)
+        }
+      } else {
+        disposers.push(disposeHooks)
+      }
+    } catch (err) {
+      appendPluginLog(paths, 'ERROR', 'Failed to initialize prompt hooks', err)
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['systemPrompt'], (subCtx) => mountPromptHooks(subCtx))
+    } catch (err) {
+      appendPluginLog(paths, 'WARN', 'ctx.inject(systemPrompt) failed; falling back to direct hook mount', err)
+      mountPromptHooks(ctx)
+    }
+  } else {
+    mountPromptHooks(ctx)
+  }
+
+  // 2. Session lifecycle hooks (`session/event` auto-summary) mounted directly on `ctx`,
+  //    independent of optional `systemPrompt` injection
+  try {
+    const disposeLifecycle = registerSessionLifecycleHooks(ctx, { paths, libraryStore, sessionStore })
+    if (typeof ctx.effect === 'function') {
+      try {
+        const offLifecycle = ctx.effect(() => disposeLifecycle, 'tavern.lifecycle-hooks')
+        if (typeof offLifecycle === 'function') disposers.push(offLifecycle)
+        else disposers.push(disposeLifecycle)
+      } catch (err) {
+        appendPluginLog(paths, 'WARN', 'ctx.effect for lifecycle hooks failed; keeping direct disposer', err)
+        disposers.push(disposeLifecycle)
+      }
+    } else {
+      disposers.push(disposeLifecycle)
+    }
+  } catch (err) {
+    appendPluginLog(paths, 'ERROR', 'Failed to initialize session lifecycle hooks', err)
+  }
+
+  // 3. Guaranteed `/api/tavern` prefix route registration owned by Cordis effect lifecycle
+  const registerAndTrackRoutes = () => registerRoutes(ctx, deps)
+  if (typeof ctx.effect === 'function') {
+    const offEffect = ctx.effect(registerAndTrackRoutes, 'tavern.routes')
+    if (typeof offEffect === 'function') {
+      disposers.push(offEffect)
+    }
+  } else {
+    disposers.push(registerAndTrackRoutes())
+  }
+
+  const dispose = () => {
+    while (disposers.length > 0) {
+      const fn = disposers.pop()
+      try {
+        fn?.()
+      } catch {
+        // ignore disposal errors
+      }
+    }
+  }
+
+  return { paths, libraryStore, sessionStore, requestHandler, dispose }
+}
+
+/** Standard Cordis Host plugin entrypoint. */
+export function apply(ctx: CordisLikeContext, config: TavernHostConfig = {}): void {
+  createTavernHost(ctx, config)
+}

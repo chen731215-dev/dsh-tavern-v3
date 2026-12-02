@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "Tavern",
+    "description": "All-in-one roleplay suite combining character cards, worldbooks, writing presets, player personas, unified ST regex & sandbox HUD rendering, live MUV/ERA variable tables, and session memory summaries. Open the full workspace from the left sidebar (Tavern) or Settings -> Tavern; bind cards per session from the chat header chip; inspect live variables and memory in the right sidebar (Tavern State)."
+  },
+  "panel": {
+    "title": "Tavern",
+    "rightTabTitle": "Tavern State",
+    "rightGuideTitle": "Tavern state & variables",
+    "rightGuideDesc": "Inspect and edit live MUV/ERA variables, turn diffs, greetings, and session memory."
+  }
+}

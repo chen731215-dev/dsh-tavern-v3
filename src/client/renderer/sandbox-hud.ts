@@ -1,0 +1,385 @@
+/**
+ * Secure Sandboxed HUD Manager (inline & floating).
+ *
+ * Hard security & stability invariants:
+ *  - Iframe sandbox is strictly `allow-scripts allow-forms` (opaque origin).
+ *  - Every postMessage verifies `e.source === record.frame.contentWindow`.
+ *  - Convergent offset-delta height lock prevents endless 1..40px resize oscillation.
+ *  - All host chrome is constructed strictly with createElement + textContent.
+ */
+
+import { toMvuCompatPayload } from '../../core/var-engine'
+import { api } from '../api'
+import { tavernStore } from '../store'
+import { applyConvergentHeight, buildCardSandboxDocument } from './card-compat-shim'
+
+export interface HudMountOptions {
+  title?: string
+  sessionId: string
+  charName: string
+  userName: string
+  initialVars?: Record<string, unknown> | null
+  messageText?: string
+}
+
+interface HudRecord {
+  uid: string
+  sessionId: string
+  frame: HTMLIFrameElement
+  curHeight: number
+  lastSmallDelta: number
+  steadyHits: number
+  locked: boolean
+  isFloat: boolean
+  dispose: () => void
+}
+
+const registry = new Map<string, HudRecord>()
+let uidSeq = 0
+let bridgeInstalled = false
+
+function kvStorageKey(sessionId: string): string {
+  return `tv3.cardkv.${sessionId || 'global'}`
+}
+
+function readKvSeed(sessionId: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(kvStorageKey(sessionId))
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {}
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'string') out[k] = v
+      }
+      return out
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return {}
+}
+
+function writeKvAction(sessionId: string, action: string, key?: string, value?: string): void {
+  try {
+    const storageKey = kvStorageKey(sessionId)
+    if (action === 'clear') {
+      window.localStorage.removeItem(storageKey)
+      return
+    }
+    const cur = readKvSeed(sessionId)
+    if (action === 'remove' && typeof key === 'string') {
+      delete cur[key]
+    } else if (action === 'set' && typeof key === 'string' && typeof value === 'string') {
+      // Bound per-session card KV store cleanly
+      const keys = Object.keys(cur)
+      if (keys.length >= 120 && !(key in cur)) return
+      cur[key] = value.slice(0, 8192)
+    }
+    window.localStorage.setItem(storageKey, JSON.stringify(cur))
+  } catch {
+    // Ignore quota/security failures
+  }
+}
+
+function pushVarsToFrame(rec: HudRecord, state: Record<string, unknown>): void {
+  try {
+    rec.frame.contentWindow?.postMessage(
+      {
+        __tvHudHost: rec.uid,
+        op: 'vars',
+        vars: toMvuCompatPayload(state),
+      },
+      '*',
+    )
+  } catch {
+    // Ignore detached iframe
+  }
+}
+
+/**
+ * Broadcast updated session variables to all mounted HUD iframes for a session.
+ */
+export function pushVarsToSessionHuds(sessionId: string, state: Record<string, unknown>): void {
+  for (const rec of registry.values()) {
+    if (rec.sessionId === sessionId) {
+      pushVarsToFrame(rec, state)
+    }
+  }
+}
+
+export { applyConvergentHeight }
+
+function onWindowMessage(e: MessageEvent): void {
+  const data = e.data as Record<string, unknown> | null
+  if (!data || typeof data !== 'object') return
+  const uid = typeof data.__tvHud === 'string' ? data.__tvHud : ''
+  if (!uid) return
+
+  const rec = registry.get(uid)
+  if (!rec) return
+
+  // Hard security invariant: verify message source matches exact iframe contentWindow
+  if (!rec.frame.contentWindow || e.source !== rec.frame.contentWindow) return
+
+  const op = String(data.op || '')
+  if (op === 'ready') {
+    const detail = tavernStore.getSnapshot().sessions.get(rec.sessionId)
+    if (detail?.variables?.state) {
+      pushVarsToFrame(rec, detail.variables.state)
+    }
+    return
+  }
+
+  if (op === 'height') {
+    applyConvergentHeight(rec, Number(data.h))
+    return
+  }
+
+  if (op === 'kv') {
+    writeKvAction(
+      rec.sessionId,
+      String(data.action || ''),
+      typeof data.key === 'string' ? data.key : undefined,
+      typeof data.value === 'string' ? data.value : undefined,
+    )
+    return
+  }
+
+  if (op === 'send') {
+    const text = typeof data.text === 'string' ? data.text.trim() : ''
+    if (text) {
+      const ok = tavernStore.deliverTextToComposer(text, rec.sessionId)
+      tavernStore.toast(ok ? '已将角色卡指令填入输入框' : '已复制指令，请手动粘贴发送', ok ? 'ok' : 'info')
+    }
+    return
+  }
+
+  if (op === 'varWrite' && rec.sessionId) {
+    const mode = data.mode === 'merge' ? 'merge' : 'replace'
+    const patch =
+      data.patch && typeof data.patch === 'object' && !Array.isArray(data.patch)
+        ? (data.patch as Record<string, unknown>)
+        : undefined
+    const state =
+      data.state && typeof data.state === 'object' && !Array.isArray(data.state)
+        ? (data.state as Record<string, unknown>)
+        : undefined
+
+    void api
+      .editSessionVariables(rec.sessionId, {
+        mode,
+        patch,
+        state,
+        source: 'card-write',
+      })
+      .then((res) => {
+        void tavernStore.loadSession(rec.sessionId, true)
+        pushVarsToSessionHuds(rec.sessionId, res.variables.state)
+      })
+      .catch(() => {
+        // Ignore background write error
+      })
+  }
+}
+
+function ensureBridgeInstalled(): void {
+  if (bridgeInstalled || typeof window === 'undefined') return
+  window.addEventListener('message', onWindowMessage)
+  bridgeInstalled = true
+}
+
+export function disposeAllHuds(): void {
+  for (const rec of Array.from(registry.values())) {
+    rec.dispose()
+  }
+  registry.clear()
+  if (bridgeInstalled && typeof window !== 'undefined') {
+    window.removeEventListener('message', onWindowMessage)
+    bridgeInstalled = false
+  }
+}
+
+function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: boolean): {
+  uid: string
+  frame: HTMLIFrameElement
+  record: HudRecord
+} {
+  ensureBridgeInstalled()
+  const uid = `tv3-hud-${++uidSeq}-${Math.random().toString(36).slice(2, 6)}`
+  const frame = document.createElement('iframe')
+  frame.className = 'tv3-hud-frame'
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms')
+  frame.setAttribute('referrerpolicy', 'no-referrer')
+  frame.setAttribute('loading', 'lazy')
+  frame.title = opts.title || `${opts.charName || '角色'} 状态栏`
+  if (!isFloat) {
+    frame.style.height = '120px'
+  }
+
+  const srcdoc = buildCardSandboxDocument(html, {
+    uid,
+    charName: opts.charName,
+    userName: opts.userName,
+    sessionId: opts.sessionId,
+    initialVars: opts.initialVars,
+    kvSeed: readKvSeed(opts.sessionId),
+    messageText: opts.messageText,
+  })
+  frame.srcdoc = srcdoc
+
+  const record: HudRecord = {
+    uid,
+    sessionId: opts.sessionId,
+    frame,
+    curHeight: 120,
+    lastSmallDelta: 0,
+    steadyHits: 0,
+    locked: false,
+    isFloat,
+    dispose: () => {
+      registry.delete(uid)
+      frame.remove()
+    },
+  }
+  registry.set(uid, record)
+  return { uid, frame, record }
+}
+
+/**
+ * Open a draggable, resizable floating HUD window.
+ */
+export function openHudFloat(title: string, html: string, opts: HudMountOptions): () => void {
+  const host = document.createElement('div')
+  host.className = 'tv3-hud-float'
+  host.style.width = '460px'
+  host.style.height = '540px'
+  host.style.right = '28px'
+  host.style.bottom = '28px'
+
+  const header = document.createElement('div')
+  header.className = 'tv3-hud-float-hd'
+
+  const label = document.createElement('span')
+  label.textContent = title || `${opts.charName || '角色'} 状态浮窗`
+
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'tv3-btn tv3-btn-ghost tv3-btn-sm'
+  closeBtn.textContent = '关闭'
+
+  header.appendChild(label)
+  header.appendChild(closeBtn)
+
+  const body = document.createElement('div')
+  body.className = 'tv3-hud-float-bd'
+  const { frame, record } = createSandboxedFrame(html, { ...opts, title }, true)
+  body.appendChild(frame)
+
+  host.appendChild(header)
+  host.appendChild(body)
+  document.body.appendChild(host)
+
+  // Dragging support on title bar
+  let dragStartX = 0
+  let dragStartY = 0
+  let origLeft = 0
+  let origTop = 0
+  let dragging = false
+
+  const onMove = (ev: PointerEvent) => {
+    if (!dragging) return
+    const nx = Math.max(8, Math.min(window.innerWidth - 120, origLeft + (ev.clientX - dragStartX)))
+    const ny = Math.max(8, Math.min(window.innerHeight - 60, origTop + (ev.clientY - dragStartY)))
+    host.style.left = `${nx}px`
+    host.style.top = `${ny}px`
+    host.style.right = 'auto'
+    host.style.bottom = 'auto'
+  }
+
+  const onUp = () => {
+    dragging = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+
+  header.addEventListener('pointerdown', (ev) => {
+    if ((ev.target as HTMLElement)?.closest('button')) return
+    const rect = host.getBoundingClientRect()
+    dragStartX = ev.clientX
+    dragStartY = ev.clientY
+    origLeft = rect.left
+    origTop = rect.top
+    dragging = true
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  })
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') cleanup()
+  }
+  window.addEventListener('keydown', onKeyDown)
+
+  const baseDispose = record.dispose
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    dragging = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('keydown', onKeyDown)
+    baseDispose()
+    host.remove()
+  }
+  record.dispose = cleanup
+
+  closeBtn.addEventListener('click', cleanup)
+  return cleanup
+}
+
+/**
+ * Mount a sandboxed HTML status card inline inside `container`, with a float-out control.
+ */
+export function mountHudInline(
+  container: HTMLElement,
+  html: string,
+  opts: HudMountOptions,
+): () => void {
+  const wrapper = document.createElement('div')
+  wrapper.className = 'tv3-hud-host'
+
+  const bar = document.createElement('div')
+  bar.className = 'tv3-hud-bar'
+
+  const left = document.createElement('span')
+  left.textContent = opts.title || `${opts.charName || '角色'} · 沙盒状态栏`
+
+  const floatBtn = document.createElement('button')
+  floatBtn.type = 'button'
+  floatBtn.className = 'tv3-btn tv3-btn-ghost tv3-btn-sm'
+  floatBtn.textContent = '浮窗打开'
+  floatBtn.addEventListener('click', () => {
+    openHudFloat(opts.title || `${opts.charName || '角色'} 状态栏`, html, opts)
+  })
+
+  bar.appendChild(left)
+  bar.appendChild(floatBtn)
+
+  const { frame, record } = createSandboxedFrame(html, opts, false)
+
+  wrapper.appendChild(bar)
+  wrapper.appendChild(frame)
+  container.appendChild(wrapper)
+
+  const baseDispose = record.dispose
+  let cleaned = false
+  const disposeInline = () => {
+    if (cleaned) return
+    cleaned = true
+    baseDispose()
+    wrapper.remove()
+  }
+  record.dispose = disposeInline
+  return disposeInline
+}
