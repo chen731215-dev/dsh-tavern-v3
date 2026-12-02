@@ -121,6 +121,8 @@ export interface WritingPreset {
   name: string
   description?: string
   modules: WritingModule[]
+  /** Optional ST structural slot order (module IDs interleaved with `@slot:charDescription`, `@slot:worldInfoBefore`, etc.) */
+  slotOrder?: string[]
   updatedAt: number
 }
 

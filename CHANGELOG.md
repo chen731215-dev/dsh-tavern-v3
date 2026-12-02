@@ -2,6 +2,13 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.0.2 — SillyTavern 原生槽位顺序与纯净正文组装（2026-12-03）
+
+- **纯净正文输出**：写作预设组装不再向模型发送 `# 写作预设（...）` 壳子或 `## 模块名` 等作者侧 UI 标签，与 SillyTavern 一致仅输出展开后的纯 `content` 正文。
+- **ST 结构槽位保留（`slotOrder`）**：导入 ST Chat Completion 预设时完整保留 `@slot:worldInfoBefore`、`@slot:personaDescription`、`@slot:charDescription`、`@slot:charPersonality`、`@slot:scenario`、`@slot:worldInfoAfter`、`@slot:chatHistory` 位置；对已导入的带 `char` / `/char` 模块对的预设亦自动识别并包裹角色卡与世界书。
+- **DSH 系统提示词顺序优化**：`tavern:core` 调整至 `order: 100`（位于 DSH 默认身份段之后），`tavern:nsfw` 调整至 `order: 20000`；在零工具的「酒馆模式」预设下自动省略冗余的编程工具限制说明。
+- **测试覆盖升级**：新增 ST 原生槽位顺序、隐式 `char`/`/char` 包裹、零 UI 标题泄漏与零工具静默回归测试（23/23 全绿）。
+
 ## 3.0.1 — 角色扮演上下文净化、旧版 Skill 一键清理与 CI 加固（2026-12-03）
 
 - **「酒馆模式」预设净化（[cordis.patch.yml](./cordis.patch.yml)）**：为内置 `preset-tavern` 增加 `includeRuntimeContext: false`，在扮演会话中屏蔽冗余的沙盒/审批/宿主源码等可选 `runtime-context`，减少模型出戏。

@@ -62,7 +62,13 @@ import {
   type TavernPaths,
 } from '../storage/index'
 import { listDshProviders } from './dsh-connections'
-import { listSessions, resolveEffectiveBinding, resolveSessionResources } from './session-resolver'
+import {
+  detectSessionAgentPreset,
+  isTavernAgentPresetId,
+  listSessions,
+  resolveEffectiveBinding,
+  resolveSessionResources,
+} from './session-resolver'
 import { summarizeSessionMemory } from './summary-service'
 
 const MAX_BODY_DEFAULT = 2 * 1024 * 1024 // 2 MB
@@ -226,6 +232,7 @@ function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionDetailRe
     recentText,
     lastUserMessage,
     lastCharMessage,
+    isZeroToolPreset: isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId)),
   })
 
   return {
@@ -590,7 +597,7 @@ export function createTavernRequestHandler(
       // ── Bootstrap & Providers ────────────────────────────────────────────
       if (segments.length === 1 && segments[0] === 'bootstrap' && method === 'GET') {
         const payload: BootstrapPayload = {
-          version: '3.0.1',
+          version: '3.0.2',
           cards: libraryStore.listCards(),
           worldbooks: libraryStore.listWorldbooks(),
           presets: libraryStore.listPresets(),

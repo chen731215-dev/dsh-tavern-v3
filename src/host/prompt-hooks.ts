@@ -25,7 +25,12 @@ import {
   type SessionTextMessage,
   type TavernPaths,
 } from '../storage/index'
-import { resolveEffectiveBinding, resolveSessionResources } from './session-resolver'
+import {
+  detectSessionAgentPreset,
+  isTavernAgentPresetId,
+  resolveEffectiveBinding,
+  resolveSessionResources,
+} from './session-resolver'
 import { summarizeSessionMemory } from './summary-service'
 
 const AUTO_SUMMARY_RETRY_COOLDOWN_MS = 60_000
@@ -264,12 +269,12 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
 
   const systemPrompt = getCtxService<SystemPromptServiceLike>(ctx, 'systemPrompt')
   if (systemPrompt && typeof systemPrompt.section === 'function') {
-    // 1. Core Tavern system prompt section (order: -900000)
+    // 1. Core Tavern system prompt section (order: 100 — placed AFTER DSH HARNESS_IDENTITY (-1000) & DEPLOYMENT_PERSONA_PREFIX (0))
     disposers.push(
       safeRegister(paths, 'systemPrompt:tavern:core', () =>
         systemPrompt.section!({
           name: 'tavern:core',
-          order: -900000,
+          order: 100,
           text(context: unknown): string {
             try {
               const { sessionId, parentSessionId, sessionObj } = extractSessionIdsFromContext(context)
@@ -300,6 +305,7 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
                 messages,
               )
               const memory = sessionStore.getMemory(sessionId)
+              const isZeroToolPreset = isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId))
 
               const assembled = buildSystemPrompt({
                 card: resources.card,
@@ -313,6 +319,7 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
                 recentText,
                 lastUserMessage,
                 lastCharMessage,
+                isZeroToolPreset,
               })
               return assembled.cardSection
             } catch (err) {
@@ -324,12 +331,12 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
       ),
     )
 
-    // 2. User-owned NSFW slot (order: -1, strictly OFF unless enabled & non-empty)
+    // 2. User-owned NSFW slot (order: 20000 — end of system prompt; strictly OFF unless enabled & non-empty)
     disposers.push(
       safeRegister(paths, 'systemPrompt:tavern:nsfw', () =>
         systemPrompt.section!({
           name: 'tavern:nsfw',
-          order: -1,
+          order: 20000,
           text(context: unknown): string {
             try {
               const { sessionId, parentSessionId, sessionObj } = extractSessionIdsFromContext(context)

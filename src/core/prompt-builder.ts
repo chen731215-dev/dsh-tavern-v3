@@ -49,6 +49,8 @@ export interface PromptBuildInput {
   recentText: string
   lastUserMessage?: string
   lastCharMessage?: string
+  /** True when the active DSH Agent Preset is already a zero-tool Tavern preset (omits redundant coding-tool restraint note) */
+  isZeroToolPreset?: boolean
 }
 
 function createMacroContext(input: PromptBuildInput): MacroContext {
@@ -112,27 +114,47 @@ function buildCardBlock(card: CharacterCard | null, macros: MacroContext): strin
   return parts.join('\n\n')
 }
 
-function buildWritingPresetBlock(preset: WritingPreset | null, macros: MacroContext): string {
-  if (!preset) return ''
-  const enabled = preset.modules.filter((m) => m.enabled && m.content.trim())
-  if (enabled.length === 0) return ''
-  const lines: string[] = []
-  for (const mod of enabled) {
-    const body = expandMacros(mod.content, macros).trim()
-    if (!body) continue
-    if (mod.role === 'user') {
-      lines.push(`## [用户侧指令] ${mod.name}\n${body}`)
-    } else if (mod.role === 'assistant') {
-      lines.push(`## [助手侧约定] ${mod.name}\n${body}`)
-    } else {
-      lines.push(`## ${mod.name}\n${body}`)
-    }
-  }
-  if (lines.length === 0) return ''
-  return [`# 写作预设（${preset.name}）`, ...lines].join('\n\n')
+interface EvaluatedModule {
+  id: string
+  name: string
+  body: string
 }
 
-function buildStyleBlock(config: TavernConfig, macros: MacroContext): string {
+function evaluateWritingModules(preset: WritingPreset | null, macros: MacroContext): EvaluatedModule[] {
+  if (!preset) return []
+  const out: EvaluatedModule[] = []
+  for (const mod of preset.modules) {
+    if (!mod.enabled || !mod.content.trim()) continue
+    const body = expandMacros(mod.content, macros).trim()
+    if (!body) continue
+    out.push({ id: mod.id, name: mod.name, body })
+  }
+  return out
+}
+
+function findImplicitCharWrapperPair(mods: EvaluatedModule[]): { openIdx: number; closeIdx: number } | null {
+  for (let i = 0; i < mods.length - 1; i++) {
+    const open = mods[i]!
+    const openName = open.name.trim().toLowerCase()
+    const isCharOpen =
+      openName === 'char' ||
+      /^<char(?:acter)?\b[^>]*>$/i.test(open.body.trim()) ||
+      /<char(?:acter)?\b[^>]*>\s*$/i.test(open.body)
+    if (!isCharOpen) continue
+    for (let j = i + 1; j < mods.length; j++) {
+      const close = mods[j]!
+      const closeName = close.name.trim().toLowerCase()
+      const isCharClose =
+        closeName === '/char' ||
+        /^<\/char(?:acter)?>$/i.test(close.body.trim()) ||
+        /^\s*<\/char(?:acter)?>/i.test(close.body)
+      if (isCharClose) return { openIdx: i, closeIdx: j }
+    }
+  }
+  return null
+}
+
+function buildStyleBlock(config: TavernConfig, macros: MacroContext, isZeroToolPreset?: boolean): string {
   const parts: string[] = []
   if (config.extraPrompt.trim()) {
     parts.push(`# 全局附加要求\n${expandMacros(config.extraPrompt, macros).trim()}`)
@@ -144,7 +166,7 @@ function buildStyleBlock(config: TavernConfig, macros: MacroContext): string {
   if (banned.length > 0) {
     parts.push(`禁用词/避免表达：${banned.join('、')}`)
   }
-  if (config.restrictCodingTools) {
+  if (config.restrictCodingTools && !isZeroToolPreset) {
     parts.push(RESTRICT_TOOLS_NOTE)
   }
   if (config.allowWebSearchHint) {
@@ -164,13 +186,21 @@ function buildMemoryBlock(memory: SessionMemory | null): string {
 
 /**
  * Assemble the complete system prompt sections + stats for a Tavern session.
+ *
+ * Aligns cleanly with SillyTavern prompt structure:
+ *  - Emits ONLY pure writing-module `content` (never leaks UI module names like `## （不要关）...`)
+ *  - Evaluates all enabled modules in exact array order first so `{{setvar}}` / `{{setglobalvar}}`
+ *    populate shared `macroVars` before card, worldbooks, style, authorNote, and nsfwPrompt
+ *  - Respects explicit ST `slotOrder` (or implicit `char`/`/char` wrapper pairs) so presets wrap
+ *    character card & worldbooks in the exact ST order
  */
 export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
   const macros = createMacroContext(input)
 
   // 1. Evaluate writingPreset FIRST in exact module order so {{setvar}} / {{setglobalvar}}
   //    switch modules populate shared macroVars before card, worldbooks, style, authorNote, and nsfwPrompt.
-  const writingPresetText = buildWritingPresetBlock(input.writingPreset, macros)
+  const evaluatedModules = evaluateWritingModules(input.writingPreset, macros)
+  const writingPresetChars = evaluatedModules.reduce((sum, m) => sum + m.body.length, 0)
 
   // 2. Worldbook selection
   const wbResult = selectWorldbookEntries(
@@ -188,8 +218,17 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
 
   // 3. Remaining blocks (single deterministic system-prompt assembly)
   const cardText = buildCardBlock(input.card, macros)
+  const cardDescText = input.card?.description.trim()
+    ? expandMacros(input.card.description, macros).trim()
+    : ''
+  const cardPersonalityText = input.card?.personality.trim()
+    ? expandMacros(input.card.personality, macros).trim()
+    : ''
+  const cardScenarioText = input.card?.scenario.trim()
+    ? expandMacros(input.card.scenario, macros).trim()
+    : ''
   const personaText = buildPersonaBlock(input.persona, macros)
-  const styleText = buildStyleBlock(input.config, macros)
+  const styleText = buildStyleBlock(input.config, macros, input.isZeroToolPreset)
   const memoryText = buildMemoryBlock(input.memory)
   const variablesText =
     input.config.injectVariablesToPrompt && input.variables && Object.keys(input.variables).length > 0
@@ -202,19 +241,123 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     ? expandMacros(input.card.postHistoryInstructions, macros).trim()
     : ''
 
-  // 3. Ordered segments with persona position / depth splicing (0 = top, 4 = end)
+  // 4. Assemble segments using ST-native slotOrder (if present), implicit char//char wrapper, or clean fallback
   const segments: string[] = []
-  if (wbBeforeText) segments.push(`# 世界书设定（前置）\n${wbBeforeText}`)
-  if (personaText && input.persona?.position === 'before') segments.push(personaText)
-  if (cardText) segments.push(cardText)
-  if (personaText && (!input.persona || input.persona.position === 'after')) segments.push(personaText)
-  if (wbAfterText) segments.push(`# 世界书设定\n${wbAfterText}`)
-  if (writingPresetText) segments.push(writingPresetText)
-  if (styleText) segments.push(styleText)
-  if (memoryText) segments.push(memoryText)
-  if (variablesText) segments.push(variablesText)
-  if (authorNoteText) segments.push(authorNoteText)
-  if (postHistoryText) segments.push(postHistoryText)
+  const slotOrder = input.writingPreset?.slotOrder
+  const hasExplicitSlots =
+    Array.isArray(slotOrder) && slotOrder.some((token) => token.startsWith('@slot:'))
+
+  if (hasExplicitSlots && slotOrder) {
+    const modById = new Map(evaluatedModules.map((m) => [m.id, m]))
+    const placedModIds = new Set<string>()
+    const hasSplitCardSlots =
+      slotOrder.includes('@slot:charPersonality') || slotOrder.includes('@slot:scenario')
+    let placedWbBefore = false
+    let placedWbAfter = false
+    let placedCard = false
+    let placedPersona = false
+
+    const appendCardBundle = () => {
+      if (placedCard || !cardText) return
+      placedCard = true
+      segments.push(cardText)
+    }
+
+    for (const token of slotOrder) {
+      if (token === '@slot:worldInfoBefore') {
+        if (wbBeforeText && !placedWbBefore) {
+          placedWbBefore = true
+          segments.push(wbBeforeText)
+        }
+      } else if (token === '@slot:worldInfoAfter') {
+        if (wbAfterText && !placedWbAfter) {
+          placedWbAfter = true
+          segments.push(wbAfterText)
+        }
+      } else if (token === '@slot:personaDescription') {
+        if (personaText && input.persona?.position !== 'depth' && !placedPersona) {
+          placedPersona = true
+          segments.push(personaText)
+        }
+      } else if (token === '@slot:charDescription') {
+        if (hasSplitCardSlots) {
+          placedCard = true
+          if (cardDescText) segments.push(cardDescText)
+          if (input.card?.systemPrompt?.trim()) {
+            segments.push(expandMacros(input.card.systemPrompt, macros).trim())
+          }
+        } else {
+          appendCardBundle()
+        }
+      } else if (token === '@slot:charPersonality') {
+        if (cardPersonalityText) segments.push(cardPersonalityText)
+      } else if (token === '@slot:scenario') {
+        if (cardScenarioText) segments.push(cardScenarioText)
+      } else if (token === '@slot:chatHistory') {
+        // Place session memory & variables right at the chat-history boundary
+        if (memoryText) segments.push(memoryText)
+        if (variablesText) segments.push(variablesText)
+      } else {
+        const mod = modById.get(token)
+        if (mod && !placedModIds.has(mod.id)) {
+          placedModIds.add(mod.id)
+          segments.push(mod.body)
+        }
+      }
+    }
+
+    // Append any unplaced resources cleanly so nothing configured by user is ever silently dropped
+    if (wbBeforeText && !placedWbBefore) segments.unshift(wbBeforeText)
+    if (personaText && !placedPersona && input.persona?.position !== 'depth') segments.push(personaText)
+    if (cardText && !placedCard) segments.push(cardText)
+    if (wbAfterText && !placedWbAfter) segments.push(wbAfterText)
+    for (const mod of evaluatedModules) {
+      if (!placedModIds.has(mod.id)) segments.push(mod.body)
+    }
+    if (!slotOrder.includes('@slot:chatHistory')) {
+      if (memoryText) segments.push(memoryText)
+      if (variablesText) segments.push(variablesText)
+    }
+    if (styleText) segments.push(styleText)
+    if (authorNoteText) segments.push(authorNoteText)
+    if (postHistoryText) segments.push(postHistoryText)
+  } else {
+    const charPair = findImplicitCharWrapperPair(evaluatedModules)
+    if (charPair) {
+      // Already-imported ST preset with explicit <char> / </char> wrapper modules (e.g. Meowssiah):
+      // wrap worldbooks + card cleanly between the opener and closer in ST order!
+      for (let i = 0; i <= charPair.openIdx; i++) {
+        segments.push(evaluatedModules[i]!.body)
+      }
+      if (wbBeforeText) segments.push(wbBeforeText)
+      if (personaText && input.persona?.position === 'before') segments.push(personaText)
+      if (cardText) segments.push(cardText)
+      if (personaText && (!input.persona || input.persona.position === 'after')) segments.push(personaText)
+      if (wbAfterText) segments.push(wbAfterText)
+      for (let i = charPair.openIdx + 1; i < evaluatedModules.length; i++) {
+        segments.push(evaluatedModules[i]!.body)
+      }
+      if (memoryText) segments.push(memoryText)
+      if (variablesText) segments.push(variablesText)
+      if (styleText) segments.push(styleText)
+      if (authorNoteText) segments.push(authorNoteText)
+      if (postHistoryText) segments.push(postHistoryText)
+    } else {
+      // Standard fallback assembly (pure writing-preset content without UI headings)
+      const writingPresetText = evaluatedModules.map((m) => m.body).join('\n\n')
+      if (wbBeforeText) segments.push(`# 世界书设定（前置）\n${wbBeforeText}`)
+      if (personaText && input.persona?.position === 'before') segments.push(personaText)
+      if (cardText) segments.push(cardText)
+      if (personaText && (!input.persona || input.persona.position === 'after')) segments.push(personaText)
+      if (wbAfterText) segments.push(`# 世界书设定\n${wbAfterText}`)
+      if (writingPresetText) segments.push(writingPresetText)
+      if (styleText) segments.push(styleText)
+      if (memoryText) segments.push(memoryText)
+      if (variablesText) segments.push(variablesText)
+      if (authorNoteText) segments.push(authorNoteText)
+      if (postHistoryText) segments.push(postHistoryText)
+    }
+  }
 
   if (personaText && input.persona?.position === 'depth') {
     const depth = clampPersonaDepth(input.persona.depth)
@@ -223,23 +366,23 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     segments.splice(insertIdx, 0, personaText)
   }
 
-  const rawCardSection = segments.filter(Boolean).join('\n\n---\n\n')
+  const rawCardSection = segments.filter(Boolean).join('\n\n')
   const cardSection = sanitizePromptText(rawCardSection)
 
-  // 4. User-owned NSFW slot (strictly OFF by default)
+  // 5. User-owned NSFW slot (strictly OFF by default)
   const rawNsfw =
     input.config.nsfwEnabled && input.config.nsfwPrompt.trim()
       ? expandMacros(input.config.nsfwPrompt, macros).trim()
       : ''
   const nsfwSection = sanitizePromptText(rawNsfw)
 
-  // 5. Truthful section stats matching promptPreview 1:1
+  // 6. Truthful section stats matching promptPreview 1:1
   const totalChars = cardSection.length + nsfwSection.length
   const stats: PromptSectionStats = {
     card: cardText.length,
     persona: personaText.length,
     worldbook: wbCombinedChars,
-    writingPreset: writingPresetText.length,
+    writingPreset: writingPresetChars,
     memory: memoryText.length,
     variables: variablesText.length,
     style: styleText.length,

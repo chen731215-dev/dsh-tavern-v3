@@ -7,15 +7,19 @@
 
 import type { WritingModule, WritingPreset } from './types'
 
-const STRUCTURAL_PLACEHOLDERS = new Set([
+const PRESERVED_SLOTS = new Set([
   'worldInfoBefore',
   'worldInfoAfter',
   'personaDescription',
   'charDescription',
   'charPersonality',
   'scenario',
-  'dialogueExamples',
   'chatHistory',
+])
+
+const STRUCTURAL_PLACEHOLDERS = new Set([
+  ...PRESERVED_SLOTS,
+  'dialogueExamples',
   'jailbreak',
   'enhanceDefinitions',
 ])
@@ -71,7 +75,16 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
         order: typeof m.order === 'number' ? m.order : idx,
       }))
       .filter((m) => m.content.trim().length > 0)
-    return { id, name: presetName, modules, updatedAt: now }
+    const slotOrder = Array.isArray(obj.slotOrder)
+      ? obj.slotOrder.map((s) => String(s || '').trim()).filter(Boolean)
+      : undefined
+    return {
+      id,
+      name: presetName,
+      modules,
+      ...(slotOrder && slotOrder.length > 0 ? { slotOrder } : {}),
+      updatedAt: now,
+    }
   }
 
   // SillyTavern Chat Completion Preset shape: { prompts: [...], prompt_order?: [...] }
@@ -96,13 +109,27 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
   }
 
   const modules: WritingModule[] = []
+  const slotOrder: string[] = []
+  const seenSlots = new Set<string>()
   const seen = new Set<string>()
   const maxModules = 1000
 
-  const addPrompt = (item: StPromptItem | undefined, enabledOverride?: boolean) => {
+  const recordSlot = (ident: string) => {
+    if (!PRESERVED_SLOTS.has(ident)) return
+    const token = `@slot:${ident}`
+    if (seenSlots.has(token)) return
+    seenSlots.add(token)
+    slotOrder.push(token)
+  }
+
+  const addPrompt = (item: StPromptItem | undefined, enabledOverride?: boolean, orderIdent?: string) => {
+    const ident = String(item?.identifier || orderIdent || '')
+    if (ident && PRESERVED_SLOTS.has(ident)) {
+      recordSlot(ident)
+      return
+    }
     if (!item || modules.length >= maxModules) return
     if (item.marker === true) return
-    const ident = String(item.identifier || '')
     if (ident && STRUCTURAL_PLACEHOLDERS.has(ident)) return
     const content = String(item.content || '').trim()
     if (!content) return
@@ -114,26 +141,28 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
 
     const role = item.role === 'user' || item.role === 'assistant' ? item.role : 'system'
     const enabled = enabledOverride !== undefined ? enabledOverride : item.enabled !== false
+    const modId = ident || `mod-${modules.length + 1}`
 
     modules.push({
-      id: ident || `mod-${modules.length + 1}`,
+      id: modId,
       name,
       content,
       enabled,
       role,
       order: modules.length,
     })
+    slotOrder.push(modId)
   }
 
   if (chosenOrder && chosenOrder.length > 0) {
     for (const row of chosenOrder) {
       if (!row || !row.identifier) continue
       const item = byId.get(row.identifier)
-      addPrompt(item, row.enabled)
+      addPrompt(item, row.enabled, row.identifier)
     }
   } else {
     for (const p of prompts) {
-      addPrompt(p, p.enabled)
+      addPrompt(p, p.enabled, p.identifier)
     }
   }
 
@@ -142,6 +171,7 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
     name: presetName,
     description: `导入自 ST 预设（共 ${modules.length} 条模块，${modules.filter((m) => m.enabled).length} 条启用）`,
     modules,
+    ...(seenSlots.size > 0 ? { slotOrder } : {}),
     updatedAt: now,
   }
 }

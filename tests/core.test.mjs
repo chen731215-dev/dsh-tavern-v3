@@ -135,6 +135,87 @@ test('ST Preset Converter: supports >200 modules cleanly (up to 1000 cap)', () =
   assert.equal(converted.modules.filter((m) => m.enabled).length, 50)
 })
 
+test('ST Native Prompt Assembly: pure content (no UI labels), explicit slotOrder & implicit char//char wrapping, zero-tool clean', () => {
+  // 1. Explicit ST slotOrder preserved by convertStPreset
+  const stRaw = {
+    name: 'ST-Ordered',
+    prompts: [
+      { identifier: 'p-pre', name: '（不要关）前置声明', content: 'PRE_FRAMING_BODY', role: 'system', enabled: true },
+      { identifier: 'worldInfoBefore', name: 'World Info (before)', marker: true },
+      { identifier: 'charDescription', name: 'Char Description', marker: true },
+      { identifier: 'worldInfoAfter', name: 'World Info (after)', marker: true },
+      { identifier: 'p-post', name: '【别关】末尾要求', content: 'POST_TAIL_BODY', role: 'system', enabled: true },
+    ],
+    prompt_order: [
+      {
+        character_id: 100001,
+        order: [
+          { identifier: 'p-pre', enabled: true },
+          { identifier: 'worldInfoBefore', enabled: true },
+          { identifier: 'charDescription', enabled: true },
+          { identifier: 'worldInfoAfter', enabled: true },
+          { identifier: 'p-post', enabled: true },
+        ],
+      },
+    ],
+  }
+  const preset = core.convertStPreset(stRaw)
+  assert.ok(Array.isArray(preset.slotOrder) && preset.slotOrder.includes('@slot:charDescription'))
+
+  const baseCfg = {
+    defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null, defaultWorldbookMode: 'full',
+    extraPrompt: '', antiClicheEnabled: false, bannedWords: [], restrictCodingTools: true, allowWebSearchHint: false,
+    injectVariablesToPrompt: false, nsfwEnabled: false, nsfwPrompt: '', enableCardHtmlSandbox: true,
+    enableStatusFallback: true, enableDisplayRegex: true, greetingRotation: 0,
+    summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 20 },
+  }
+  const card = {
+    id: 'c1', name: '测试角色', description: 'CARD_BODY_CONTENT', personality: '', scenario: '',
+    firstMessage: '', alternateGreetings: [], tags: [], worldbookIds: [], regexScripts: [], updatedAt: 1,
+  }
+  const wb = {
+    id: 'wb1', name: '世界书', enabled: true, entries: [
+      { id: 'e1', name: '前置词条', keys: [], secondaryKeys: [], content: 'WB_BEFORE_TEXT', enabled: true, constant: true, selective: false, position: 'before', order: 0 },
+      { id: 'e2', name: '后置词条', keys: [], secondaryKeys: [], content: 'WB_AFTER_TEXT', enabled: true, constant: true, selective: false, position: 'after', order: 1 },
+    ], updatedAt: 1,
+  }
+  const binding = { sessionId: 's', enabled: true, cardId: 'c1', writingPresetId: preset.id, personaId: null, worldbookIds: ['wb1'], worldbookMode: 'full', greetingIndex: 0, authorNote: '', updatedAt: 1 }
+
+  const res1 = core.buildSystemPrompt({
+    card, persona: null, worldbooks: [wb], writingPreset: preset, binding, config: baseCfg,
+    memory: null, variables: null, recentText: '', isZeroToolPreset: true,
+  })
+  assert.ok(!res1.cardSection.includes('（不要关）'), 'Must NEVER leak UI module names into system prompt')
+  assert.ok(!res1.cardSection.includes('【别关】'), 'Must NEVER leak UI module names into system prompt')
+  assert.ok(!res1.cardSection.includes('# 写作预设'), 'Must NEVER emit wrapper preset header')
+  assert.ok(!res1.cardSection.includes('【扮演模式说明】'), 'Zero-tool Tavern preset must omit redundant coding-tool note')
+  assert.ok(res1.cardSection.indexOf('PRE_FRAMING_BODY') < res1.cardSection.indexOf('WB_BEFORE_TEXT'))
+  assert.ok(res1.cardSection.indexOf('WB_BEFORE_TEXT') < res1.cardSection.indexOf('CARD_BODY_CONTENT'))
+  assert.ok(res1.cardSection.indexOf('CARD_BODY_CONTENT') < res1.cardSection.indexOf('WB_AFTER_TEXT'))
+  assert.ok(res1.cardSection.indexOf('WB_AFTER_TEXT') < res1.cardSection.indexOf('POST_TAIL_BODY'))
+
+  // 2. Implicit char // /char wrapper (already-imported presets like Meowssiah without slotOrder)
+  const legacyPreset = {
+    id: 'wp-meow',
+    name: 'MeowLike',
+    modules: [
+      { id: 'm0', name: '（必看）前置', content: 'INIT_BLOCK', enabled: true, role: 'system', order: 0 },
+      { id: 'm1', name: 'char', content: '<char>', enabled: true, role: 'system', order: 1 },
+      { id: 'm2', name: '/char', content: '</char>', enabled: true, role: 'system', order: 2 },
+      { id: 'm3', name: '末尾规则', content: 'TAIL_RULES', enabled: true, role: 'system', order: 3 },
+    ],
+    updatedAt: 1,
+  }
+  const res2 = core.buildSystemPrompt({
+    card, persona: null, worldbooks: [wb], writingPreset: legacyPreset, binding, config: baseCfg,
+    memory: null, variables: null, recentText: '', isZeroToolPreset: true,
+  })
+  assert.ok(res2.cardSection.indexOf('INIT_BLOCK') < res2.cardSection.indexOf('<char>'))
+  assert.ok(res2.cardSection.indexOf('<char>') < res2.cardSection.indexOf('CARD_BODY_CONTENT'))
+  assert.ok(res2.cardSection.indexOf('CARD_BODY_CONTENT') < res2.cardSection.indexOf('</char>'))
+  assert.ok(res2.cardSection.indexOf('</char>') < res2.cardSection.indexOf('TAIL_RULES'))
+})
+
 test('PNG Card Parser: supports tEXt, zTXt, and iTXt (prefers ccv3 over chara)', () => {
   const sampleCard = {
     spec: 'chara_card_v2',
