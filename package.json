@@ -59,7 +59,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-isolation=none tests/*.test.mjs",
+    "test": "node scripts/test.mjs",
     "check": "npm run typecheck && npm run build && npm test",
     "prepublishOnly": "npm run check"
   },
