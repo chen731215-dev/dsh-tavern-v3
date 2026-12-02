@@ -60,7 +60,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test --test-isolation=none tests/*.test.mjs",
-    "check": "npm run typecheck && npm run build && npm test"
+    "check": "npm run typecheck && npm run build && npm test",
+    "prepublishOnly": "npm run check"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

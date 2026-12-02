@@ -59,6 +59,82 @@ test('Macro Engine: expands {{persona}} before {{user}}/{{char}} and escapes sur
   assert.ok(safe.includes('\\{\\{unknown_var\\}\\}'))
 })
 
+test('ST Sequential Macros: setvar/addvar/incvar/decvar/getvar, nested braces, trim, roll, lastUserMessage, comments & empty switch suppression', () => {
+  const vars = new Map()
+  const rng = () => 0.99
+
+  const out = core.expandMacros(
+    [
+      '{{// 这是多行\nST 注释}}',
+      '{{setvar::tone::细腻白描\n含单个花括号 } 不截断}}',
+      '{{trim}}',
+      '{{setvar::nested::{{getvar::tone}} + {{random::甲::乙}}}}',
+      '{{setvar::cnt::10}}{{addvar::cnt::5}}{{incvar::cnt}}',
+      '{{addvar::label::前}}{{addvar::label::后}}',
+      '结果={{getvar::nested}}|计数={{getvar::cnt}}|拼接={{getvar::label}}|骰子={{roll:2d6+3}}|上句={{lastUserMessage}}|回复={{lastCharMessage}}',
+    ].join('\n'),
+    {
+      vars,
+      rng,
+      lastUserMessage: '推开木门',
+      lastCharMessage: '掌柜抬头',
+    },
+  )
+
+  assert.ok(!out.includes('ST 注释'))
+  assert.ok(out.includes('结果=细腻白描\n含单个花括号 } 不截断 + 乙'))
+  assert.ok(out.includes('计数=16'))
+  assert.ok(out.includes('拼接=前后'))
+  assert.ok(out.includes('骰子=15'))
+  assert.ok(out.includes('上句=推开木门'))
+  assert.ok(out.includes('回复=掌柜抬头'))
+
+  // WritingPreset switch modules populate vars for later modules & nsfwSection, and empty switch modules emit no heading
+  const preset = {
+    id: 'wp-st',
+    name: '开关预设',
+    modules: [
+      { id: 'sw1', name: '文风开关', content: '{{setvar::style::冷峻写实}}{{trim}}', enabled: true, role: 'system', order: 0 },
+      { id: 'sw2', name: '总装框架', content: '当前文风：{{getvar::style}}；玩家输入：{{lastUserMessage}}', enabled: true, role: 'system', order: 1 },
+    ],
+    updatedAt: 1,
+  }
+  const assembled = core.buildSystemPrompt({
+    card: null,
+    persona: null,
+    worldbooks: [],
+    writingPreset: preset,
+    binding: { sessionId: 's', enabled: true, cardId: null, writingPresetId: 'wp-st', personaId: null, worldbookIds: [], worldbookMode: 'keyword', greetingIndex: 0, authorNote: '', updatedAt: 1 },
+    config: {
+      defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null, defaultWorldbookMode: 'keyword',
+      extraPrompt: '', antiClicheEnabled: false, bannedWords: [], restrictCodingTools: false, allowWebSearchHint: false,
+      injectVariablesToPrompt: false, nsfwEnabled: true, nsfwPrompt: '沿用{{getvar::style}}', enableCardHtmlSandbox: true,
+      enableStatusFallback: true, enableDisplayRegex: true, greetingRotation: 0,
+      summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 20 },
+    },
+    memory: null,
+    variables: null,
+    recentText: '',
+    lastUserMessage: '你好',
+  })
+
+  assert.ok(!assembled.cardSection.includes('## 文风开关'), 'Pure setvar switch module must not emit an empty heading')
+  assert.ok(assembled.cardSection.includes('当前文风：冷峻写实；玩家输入：你好'))
+  assert.equal(assembled.nsfwSection, '沿用冷峻写实', 'nsfwSection must share writingPreset macroVars')
+})
+
+test('ST Preset Converter: supports >200 modules cleanly (up to 1000 cap)', () => {
+  const prompts = []
+  const order = []
+  for (let i = 1; i <= 260; i++) {
+    prompts.push({ identifier: `id-${i}`, name: `模块${i}`, content: `规则正文 ${i}`, role: 'system', enabled: true })
+    order.push({ identifier: `id-${i}`, enabled: i <= 50 })
+  }
+  const converted = core.convertStPreset({ name: '大型预设', prompts, prompt_order: [{ character_id: 100001, order }] })
+  assert.equal(converted.modules.length, 260, 'Must NOT truncate at legacy 200-module cap')
+  assert.equal(converted.modules.filter((m) => m.enabled).length, 50)
+})
+
 test('PNG Card Parser: supports tEXt, zTXt, and iTXt (prefers ccv3 over chara)', () => {
   const sampleCard = {
     spec: 'chara_card_v2',

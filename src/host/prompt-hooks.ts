@@ -14,12 +14,7 @@
  * inbox batch persisted into the session log).
  */
 
-import {
-  buildSystemPrompt,
-  expandMacros,
-  sanitizePromptText,
-  type MacroContext,
-} from '../core/index'
+import { buildSystemPrompt } from '../core/index'
 import {
   appendPluginLog,
   extractTextBlocks,
@@ -356,14 +351,20 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
               const resources = resolveSessionResources(binding, libraryStore)
               const messages = gatherSessionMessages(ctx, paths, sessionId, sessionObj)
               const { lastUserMessage, lastCharMessage } = extractLastMessages(messages)
-              const macros: MacroContext = {
-                user: resources.persona?.name || '用户',
-                char: resources.card?.name || '角色',
-                persona: resources.persona?.description || '',
+              const assembled = buildSystemPrompt({
+                card: resources.card,
+                persona: resources.persona,
+                worldbooks: [],
+                writingPreset: resources.writingPreset,
+                binding,
+                config,
+                memory: null,
+                variables: null,
+                recentText: '',
                 lastUserMessage,
                 lastCharMessage,
-              }
-              return sanitizePromptText(expandMacros(config.nsfwPrompt, macros).trim())
+              })
+              return assembled.nsfwSection
             } catch (err) {
               appendPluginLog(paths, 'ERROR', 'tavern:nsfw prompt assembly failed', err)
               return ''
