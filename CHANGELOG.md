@@ -2,6 +2,22 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.1.0 — SillyTavern 前端美化、分支自动继承与会话配置热生效（2026-12-03）
+
+- **SillyTavern 级前端美化与三层正则管线**：
+  - 完整对齐 `全局 → 写作预设 → 角色卡` 三层正则作用域，支持写作预设 `extensions.regex_scripts` 导入/同步与开关、`substituteRegex`（原样 / 转义）、裸代码围栏 ` ``` ` HTML 拆包、多产物渲染分流与消息 `depth` 深度计算。
+- **内置语义标签渲染与多节点无损折叠**：
+  - 支持 `<think_nya>` / `<thinking>` / `<draft_notes>`、`<summary>` / `<recap>` / `<theater>` / `<background>` / `<details>`、`<comment>`、`<options>` / `<choice>` / `<SUOT>`、`<VariableThink>` / `<era_data>` / `<UpdateVariable>` / `<VariableEdit>` 等标签的原生卡片/交互按钮美化与多节点 DOM 无损折叠。
+  - 正文中的行内 `<code>` 与普通代码块完整保留不被误伤；同时支持折叠 `<think_nya>` 内行内代码标签、`<UpdateVariable>` 内缩进 `.md-code-block` 及折叠区内部孤立 `<hr>`，消除原始标签与代码溢出。
+- **HUD 沙盒兼容层升级**：
+  - 补齐顶层 `getAllVariables` / `getVariables` / `replaceVariables` / `insertOrAssignVariables` / `updateVariablesWith` / `deleteVariable` / `getChatMessages` / `substituteParams` / `waitGlobalInitialized` / `errorCatched`、防原型污染 `window._`、`window.$`（支持混合 HTML 片段插入）、虚拟 `#send_textarea` / `#send_but` 桥接、`resizeIframe` 与可折叠状态栏；最新楼层自动挂载 `<StatusPlaceHolderImpl/>` 状态栏 HUD。
+- **分支（Fork）自动继承与隔离**：
+  - 自动识别 DSH `isSeeded` / `session/end-seed { inherited: true }` 分支并匹配父会话前缀，在 `session/created` 与会话加载时自动落盘独立 `binding.json`、克隆 `memory.json` 并按分支截断点重放 `variables.json`，分支后续修改与父会话完全隔离。
+- **会话中途改配置即时生效与上下文防膨胀**：
+  - 通过非侵入式 `agent/pre-step`（严格不修改 `decision.messages`）在酒馆绑定/配置变更或历史冗余系统节点累积时触发 `startsRequestSeries: true`，立即刷新第 0 号系统提示词。
+  - 监听 `agent/inbox/claimed` 消除世界书关键词与 `{{lastUserMessage}}` 的 1 轮延迟；系统提示词中的 `{{random::...}}` 使用会话级确定性随机种子，防止无意义抖动触发重复 `in-history` 追加；未配置会话选卡/预设/世界书时自动开启总开关。
+- **测试覆盖升级**：新增分支继承、热配置重基线、多节点折叠与行内代码免疫回归测试，32/32 全部通过。
+
 ## 3.0.2 — SillyTavern 原生槽位顺序与纯净正文组装（2026-12-03）
 
 - **纯净正文输出**：写作预设组装不再向模型发送 `# 写作预设（...）` 壳子或 `## 模块名` 等作者侧 UI 标签，与 SillyTavern 一致仅输出展开后的纯 `content` 正文。

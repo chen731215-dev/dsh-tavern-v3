@@ -23,18 +23,25 @@ export function extractInteractiveOptions(text: string): string[] {
   const pushOpt = (raw: string) => {
     const clean = raw
       .replace(/<[^>]+>/g, '')
-      .replace(/^(?:[A-Ha-h]|\d{1,2})\s*[.、．:：)）]\s*/, '')
+      .replace(/^(?:选项\s*)?(?:[A-Ha-h]|\d{1,2})\s*[.、．:：)）]\s*/, '')
       .trim()
     if (!clean || clean.length > 220 || seen.has(clean)) return
     seen.add(clean)
     options.push(clean)
   }
 
-  // 1. Explicit <option> / <choice> tags inside <options> or <choices>
-  const containerRe = /<(?:options|choices)\b[^>]*>([\s\S]*?)<\/(?:options|choices)>/gi
+  const cleanSource = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/``(?:(?!``)[^\n])+``/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/<(think_nya~?|thinking|think|draft_notes)\b[^>]*>(?:(?!<\1\b)[\s\S])*?<\/\1>/gi, ' ')
+
+  // 1. Explicit <option> / <choice> tags inside <options>, <choices>, <choice>, <SUOT>, or <行动选项>
+  const containerRe =
+    /<(options|choices|choice|SUOT|行动选项)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi
   let cm: RegExpExecArray | null
-  while ((cm = containerRe.exec(text)) !== null) {
-    const body = cm[1] ?? ''
+  while ((cm = containerRe.exec(cleanSource)) !== null) {
+    const body = cm[2] ?? ''
     const itemRe = /<(?:option|choice)\b[^>]*>([\s\S]*?)<\/(?:option|choice)>/gi
     let im: RegExpExecArray | null
     let foundTag = false
@@ -45,7 +52,7 @@ export function extractInteractiveOptions(text: string): string[] {
     if (!foundTag) {
       for (const line of body.split(/\r?\n/)) {
         const trimmed = line.trim()
-        if (/^(?:[A-Ha-h]|\d{1,2}|[-*•·])\s*[.、．:：)）]?\s*\S/.test(trimmed)) {
+        if (/^(?:选项\s*)?(?:[A-Ha-h]|\d{1,2}|[-*•·])\s*[.、．:：)）]?\s*\S/.test(trimmed)) {
           pushOpt(trimmed.replace(/^[-*•·]\s*/, ''))
         }
       }

@@ -20,6 +20,8 @@ export interface HudMountOptions {
   userName: string
   initialVars?: Record<string, unknown> | null
   messageText?: string
+  collapsible?: boolean
+  defaultOpen?: boolean
 }
 
 interface HudRecord {
@@ -149,7 +151,7 @@ function onWindowMessage(e: MessageEvent): void {
   if (op === 'send') {
     const text = typeof data.text === 'string' ? data.text.trim() : ''
     if (text) {
-      const ok = tavernStore.deliverTextToComposer(text, rec.sessionId)
+      const ok = tavernStore.deliverTextToComposer(text, rec.sessionId, Boolean(data.replace))
       tavernStore.toast(ok ? '已将角色卡指令填入输入框' : '已复制指令，请手动粘贴发送', ok ? 'ok' : 'info')
     }
     return
@@ -363,10 +365,34 @@ export function mountHudInline(
     openHudFloat(opts.title || `${opts.charName || '角色'} 状态栏`, html, opts)
   })
 
-  bar.appendChild(left)
-  bar.appendChild(floatBtn)
-
   const { frame, record } = createSandboxedFrame(html, opts, false)
+
+  if (opts.collapsible) {
+    let open = opts.defaultOpen === true
+    frame.hidden = !open
+    const toggleBtn = document.createElement('button')
+    toggleBtn.type = 'button'
+    toggleBtn.className = 'tv3-btn tv3-btn-ghost tv3-btn-sm'
+    const syncToggle = () => {
+      toggleBtn.textContent = open ? '收起' : '展开'
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+      frame.hidden = !open
+    }
+    syncToggle()
+    toggleBtn.addEventListener('click', () => {
+      open = !open
+      syncToggle()
+    })
+    const btnGroup = document.createElement('div')
+    btnGroup.className = 'tv3-row'
+    btnGroup.appendChild(toggleBtn)
+    btnGroup.appendChild(floatBtn)
+    bar.appendChild(left)
+    bar.appendChild(btnGroup)
+  } else {
+    bar.appendChild(left)
+    bar.appendChild(floatBtn)
+  }
 
   wrapper.appendChild(bar)
   wrapper.appendChild(frame)

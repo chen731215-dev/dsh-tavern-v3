@@ -465,3 +465,188 @@ test('Status Fallback & Options Parser: extracts structured status and options w
   assert.equal(fb.fields.length, 2)
   assert.deepEqual(fb.options, ['走进酒馆', '观察码头'])
 })
+
+test('ST Preset Regex Preservation, Multi-Artifact Extraction, Depth & substituteRegex', () => {
+  const stPreset = {
+    name: 'TestPreset',
+    prompts: [{ identifier: 'style', name: '文风', content: '细腻文风', enabled: true }],
+    prompt_order: [{ character_id: 100001, order: [{ identifier: 'style', enabled: true }] }],
+    extensions: {
+      regex_scripts: [
+        {
+          id: 'p-cot',
+          scriptName: '思维链折叠',
+          findRegex: '/<think_nya~?>([\\s\\S]*?)<\\/think_nya~?>/g',
+          replaceString: '```\n<!DOCTYPE html><html><body><div>$1</div></body></html>```',
+          placement: [2],
+          markdownOnly: true,
+          promptOnly: false,
+        },
+        {
+          id: 'p-opt-hide',
+          scriptName: '旧楼层隐藏选项',
+          findRegex: '/(<options>[\\s\\S]*?<\\/options>)/g',
+          replaceString: '',
+          placement: [2],
+          markdownOnly: true,
+          minDepth: 1,
+        },
+        {
+          id: 'p-sub',
+          scriptName: '宏查找替换',
+          findRegex: '{{user}}',
+          replaceString: '【玩家】',
+          placement: [2],
+          markdownOnly: true,
+          substituteRegex: 2,
+        },
+      ],
+    },
+  }
+  const wp = core.convertStPreset(stPreset)
+  assert.equal(wp.regexScripts?.length, 3)
+  assert.equal(wp.regexScripts[0].scope, 'preset')
+  assert.equal(wp.regexScripts[1].minDepth, 1)
+  assert.equal(wp.regexScripts[2].substituteRegex, 2)
+
+  const sampleMsg = [
+    '<think_nya>角色推演</think_nya>',
+    '普通剧情：阿明[test] 推开门。',
+    '<options><option>推门进入</option></options>',
+  ].join('\n')
+
+  // Depth 0: CoT artifact extracted (top), macro-escaped regex matches "阿明[test]", minDepth:1 rule skipped!
+  const d0 = core.applyRegexRules(sampleMsg, wp.regexScripts, {
+    placement: 2,
+    mode: 'display',
+    depth: 0,
+    macros: { user: '阿明[test]', char: '艾琳' },
+  })
+  assert.equal(d0.renderedArtifacts.length, 1)
+  assert.equal(d0.renderedArtifacts[0].dialect, 'document')
+  assert.equal(d0.renderedArtifacts[0].position, 'top')
+  assert.ok(d0.renderedArtifacts[0].html.startsWith('<!DOCTYPE html>'))
+  assert.ok(d0.text.includes('【玩家】'))
+  assert.ok(d0.text.includes('<options>'), 'minDepth:1 rule must not run at depth 0')
+
+  // Depth 2: minDepth:1 rule hides <options>
+  const d2 = core.applyRegexRules(sampleMsg, wp.regexScripts, {
+    placement: 2,
+    mode: 'display',
+    depth: 2,
+    macros: { user: '阿明[test]', char: '艾琳' },
+  })
+  assert.ok(d2.hiddenMatches.some((h) => h.ruleId === 'p-opt-hide' && h.matchedText.includes('<options>')))
+})
+
+test('Semantic Tag Extractor & Extended Options Parser: handles Meowssiah and card envelopes without cutting code blocks', () => {
+  const meowMsg = [
+    '<think_nya>\n内部推演1\n\n内部推演2\n</think_nya>',
+    '<game>\n这是正文里的 `<think_nya>` 代码示例。\n\n故事继续推进。\n</game>',
+    '<options>\n<option>😏 选项一</option>\n<option>😈 选项二</option>\n</options>',
+    '<summary>\n- 时间：清晨\n</summary>',
+    '<comment>\n作者留言内容\n</comment>',
+  ].join('\n')
+
+  const sem = core.extractSemanticTags(meowMsg)
+  assert.equal(sem.cotBlocks.length, 1)
+  assert.ok(sem.cotBlocks[0].body.includes('内部推演2'))
+  assert.equal(sem.detailsBlocks.length, 1)
+  assert.equal(sem.detailsBlocks[0].kind, 'summary')
+  assert.equal(sem.commentBlocks.length, 1)
+  assert.equal(sem.commentBlocks[0].body, '作者留言内容')
+  assert.deepEqual(sem.wrapperTags, ['<game>', '</game>'])
+  assert.ok(sem.silentDirectiveBlocks.some((s) => s.includes('<options>')))
+
+  const cardMsg = [
+    '<content>\n开场正文。\n</content>',
+    '<recap><details><summary>小总结</summary>\n地点：客厅\n</details></recap>',
+    '<theater><details><summary>🎭 小剧场</summary>\n对话内容\n</details></theater>',
+    '<choice>\n1. 正常推进剧情\n2. 支线探索\n</choice>',
+    '<UpdateVariable><Analysis>思考</Analysis>_.set("hp", 90)</UpdateVariable>',
+    '<tableEdit><!-- insertRow(0, {}) --></tableEdit>',
+    '<StatusPlaceHolderImpl/>',
+  ].join('\n')
+
+  const sem2 = core.extractSemanticTags(cardMsg)
+  assert.equal(sem2.detailsBlocks.length, 2, 'recap + theater without duplicate inner <details>')
+  assert.equal(sem2.detailsBlocks[0].title, '小总结')
+  assert.equal(sem2.detailsBlocks[1].title, '🎭 小剧场')
+  assert.deepEqual(sem2.wrapperTags, ['<content>', '</content>'])
+  assert.ok(sem2.silentDirectiveBlocks.some((s) => s.includes('<UpdateVariable>')))
+  assert.ok(sem2.silentDirectiveBlocks.some((s) => s.includes('<tableEdit>')))
+  assert.ok(sem2.silentDirectiveBlocks.some((s) => s.includes('<StatusPlaceHolderImpl/>')))
+
+  assert.deepEqual(core.extractInteractiveOptions(cardMsg), ['正常推进剧情', '支线探索'])
+})
+
+test('extractSemanticTags & extractInteractiveOptions: inline code or bare tag mentions inside CoT never swallow subsequent blocks', () => {
+  // Reproduces inline-code tag mentions inside <think_nya> (e.g., `<game>`, `<options>`, `<summary>`, `<comment>`)
+  const msgWithInlineCode = [
+    '<think_nya>',
+    '1. 构思场景。',
+    '6. **格式检查**：`<game>` 包裹，`<options>` 行动，`<summary>` 状态卡，`<comment>` 结尾。',
+    '准备开始！',
+    '</think_nya>',
+    '',
+    '<game>',
+    '第一段剧情正文。',
+    '第二段剧情正文，顺便提及 `<game>` 和 `<summary>` 的代码写法。',
+    '</game>',
+    '',
+    '<options>',
+    '<option>行动一</option>',
+    '<option>行动二</option>',
+    '</options>',
+    '',
+    '<summary>',
+    '【时空与在场】：测试时间。测试地点。',
+    '</summary>',
+    '',
+    '<comment>',
+    '本轮点评',
+    '</comment>',
+  ].join('\n')
+
+  const sem1 = core.extractSemanticTags(msgWithInlineCode)
+  assert.equal(sem1.cotBlocks.length, 1)
+  assert.ok(sem1.cotBlocks[0].body.includes('格式检查'))
+  assert.equal(sem1.detailsBlocks.length, 1)
+  assert.equal(sem1.detailsBlocks[0].kind, 'summary')
+  assert.equal(sem1.detailsBlocks[0].body, '【时空与在场】：测试时间。测试地点。')
+  assert.equal(sem1.commentBlocks.length, 1)
+  assert.equal(sem1.commentBlocks[0].body, '本轮点评')
+  assert.deepEqual(sem1.wrapperTags, ['<game>', '</game>'])
+  assert.equal(sem1.silentDirectiveBlocks.length, 1)
+  assert.ok(sem1.silentDirectiveBlocks[0].includes('<options>'))
+  assert.deepEqual(core.extractInteractiveOptions(msgWithInlineCode), ['行动一', '行动二'])
+
+  // Even WITHOUT backticks inside <think_nya>, blanking claimed CoT spans must stop later stages from crossing
+  const msgWithoutBackticksInCot = msgWithInlineCode.replace(
+    /<think_nya>[\s\S]*?<\/think_nya>/,
+    (m) => m.replace(/`/g, ''),
+  )
+  const sem2 = core.extractSemanticTags(msgWithoutBackticksInCot)
+  assert.equal(sem2.cotBlocks.length, 1)
+  assert.equal(sem2.detailsBlocks.length, 1)
+  assert.equal(sem2.detailsBlocks[0].body, '【时空与在场】：测试时间。测试地点。')
+  assert.equal(sem2.commentBlocks.length, 1)
+  assert.equal(sem2.commentBlocks[0].body, '本轮点评')
+  assert.deepEqual(sem2.wrapperTags, ['<game>', '</game>'])
+  assert.deepEqual(core.extractInteractiveOptions(msgWithoutBackticksInCot), ['行动一', '行动二'])
+
+  // Also test <update>, <status_current_variables>, <VariableThink>, <era_data>, and trailing unclosed <comment>
+  const edgeMsg = [
+    '<status_current_variables>{ "hp": 100 }</status_current_variables>',
+    '<update>_.set("hp", 95)</update>',
+    '<VariableThink>推演变量</VariableThink>',
+    '<era_data>{"turn":1}</era_data>',
+    '<game>正文段落</game>',
+    '<comment>\n结尾截断留言',
+  ].join('\n')
+  const sem3 = core.extractSemanticTags(edgeMsg)
+  assert.equal(sem3.silentDirectiveBlocks.length, 4)
+  assert.deepEqual(sem3.wrapperTags, ['<game>', '</game>'])
+  assert.equal(sem3.commentBlocks.length, 1)
+  assert.equal(sem3.commentBlocks[0].body, '结尾截断留言')
+})

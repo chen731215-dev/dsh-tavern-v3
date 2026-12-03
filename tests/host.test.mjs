@@ -16,6 +16,8 @@ function makeMockCtx(opts = {}) {
   const sections = []
   const preStepListeners = []
   const sessionEventListeners = []
+  const sessionCreatedListeners = []
+  const inboxClaimedListeners = []
   const registeredRoutes = []
 
   const ctx = {
@@ -54,10 +56,15 @@ function makeMockCtx(opts = {}) {
         }
       : undefined,
     on(event, fn) {
-      if (event === 'agent/pre-step') preStepListeners.push(fn)
-      if (event === 'session/event') sessionEventListeners.push(fn)
+      const map = {
+        'agent/pre-step': preStepListeners,
+        'session/event': sessionEventListeners,
+        'session/created': sessionCreatedListeners,
+        'agent/inbox/claimed': inboxClaimedListeners,
+      }
+      const list = map[event] ?? null
+      if (list) list.push(fn)
       return () => {
-        const list = event === 'agent/pre-step' ? preStepListeners : event === 'session/event' ? sessionEventListeners : null
         if (list) {
           const idx = list.indexOf(fn)
           if (idx >= 0) list.splice(idx, 1)
@@ -72,7 +79,15 @@ function makeMockCtx(opts = {}) {
       return ctx[name]
     },
   }
-  return { ctx, sections, preStepListeners, sessionEventListeners, registeredRoutes }
+  return {
+    ctx,
+    sections,
+    preStepListeners,
+    sessionEventListeners,
+    sessionCreatedListeners,
+    inboxClaimedListeners,
+    registeredRoutes,
+  }
 }
 
 async function invokeApi(handler, method, urlPath, bodyObj) {
@@ -566,8 +581,18 @@ test('Gap #2 & P0-1/P1-6: all writing module roles & @depth persona assemble saf
       worldbookIds: [],
     })
 
-    // 1. ZERO agent/pre-step listeners registered (never crashes DSH ReactLoopAgent or mutates session log)
-    assert.equal(preStepListeners.length, 0, 'Must NOT mutate agent/pre-step inbox messages')
+    // 1. agent/pre-step listener never mutates decision.messages (preserving inbox log purity)
+    const sampleUserMsg = { id: 'msg-1', role: 'user', content: [{ type: 'text', text: '测试消息' }] }
+    const baseMessages = [sampleUserMsg]
+    let stepDecision = { kind: 'enter', messages: baseMessages }
+    for (const fn of preStepListeners) {
+      stepDecision = await fn(
+        { agent: { session: { id: sid, header: { id: sid } } }, messages: baseMessages },
+        async () => stepDecision,
+      )
+    }
+    assert.equal(stepDecision.kind, 'enter')
+    assert.deepEqual(stepDecision.messages, [sampleUserMsg], 'Must NOT mutate agent/pre-step inbox messages')
 
     // 2. tavern:core (order 100, after HARNESS_IDENTITY -1000) & tavern:nsfw (order 20000)
     //    include all enabled modules in exact order as PURE ST content (zero UI label leakage)
@@ -728,6 +753,306 @@ test('Gap #3 & P1-2: autoSummary filters aborted turn/end, runs 1st & 2nd summar
     host.dispose()
   } finally {
     server.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Preset regexScripts persist through LibraryStore & order global -> preset -> card in session detail', async () => {
+  const home = makeTmpHome()
+  try {
+    const { ctx } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+    const handler = host.requestHandler
+
+    const importedPreset = await invokeApi(handler, 'POST', '/api/tavern/presets/import', {
+      name: '带正则预设',
+      jsonText: JSON.stringify({
+        name: '带正则预设',
+        prompts: [{ identifier: 'm1', name: '规则', content: '保持文风', enabled: true }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'm1', enabled: true }] }],
+        extensions: {
+          regex_scripts: [
+            {
+              id: 'prx-1',
+              scriptName: '预设思考折叠',
+              findRegex: '/<think_nya>([\\s\\S]*?)<\\/think_nya>/g',
+              replaceString: '<details><summary>思考</summary>$1</details>',
+              placement: [2],
+              markdownOnly: true,
+            },
+          ],
+        },
+      }),
+    })
+    assert.equal(importedPreset.statusCode, 201)
+    assert.equal(importedPreset.json.data.regexScripts.length, 1)
+
+    const cardRes = await invokeApi(handler, 'POST', '/api/tavern/cards', {
+      name: '卡A',
+      description: '设定',
+      regexScripts: [
+        {
+          id: 'crx-1',
+          name: '卡状态栏',
+          findRegex: '<StatusPlaceHolderImpl/>',
+          replaceString: '<div>HUD</div>',
+          placement: [2],
+          markdownOnly: true,
+        },
+      ],
+    })
+    assert.equal(cardRes.statusCode, 201)
+
+    const sid = 'session-regex-order-test'
+    await invokeApi(handler, 'PUT', `/api/tavern/sessions/${sid}/binding`, {
+      enabled: true,
+      cardId: cardRes.json.data.id,
+      writingPresetId: importedPreset.json.data.id,
+    })
+
+    const detail = await invokeApi(handler, 'GET', `/api/tavern/sessions/${sid}`)
+    assert.equal(detail.statusCode, 200)
+    const names = detail.json.data.activeRegexRules.map((r) => r.name)
+    const presetIdx = names.indexOf('预设思考折叠')
+    const cardIdx = names.indexOf('卡状态栏')
+    assert.ok(presetIdx > 0 && cardIdx > presetIdx, 'Expected global -> preset -> card regex order')
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Fork inheritance: seeded child session inherits parent binding, memory & variables cleanly via both GET detail and session/created', async () => {
+  const home = makeTmpHome()
+  try {
+    const parentId = 'session-parent-1111'
+    const childLazyId = 'session-child-lazy-2222'
+    const childLiveId = 'session-child-live-3333'
+    const unrelatedId = 'session-coding-4444'
+
+    const sessBase = path.join(home, 'sessions', 'proj')
+    for (const d of [parentId, childLazyId, childLiveId, unrelatedId]) {
+      fs.mkdirSync(path.join(sessBase, d), { recursive: true })
+    }
+
+    const prefixEvents = [
+      { type: 'session', version: 4, id: parentId, isSeeded: false },
+      { type: 'permission/preset', seq: 0, time: 1700000001000, data: { preset: 'workspace-write' } },
+      { type: 'user/message', seq: 1, time: 1700000002000, data: { content: [{ type: 'text', text: '进入酒馆' }] } },
+      {
+        type: 'assistant/message',
+        seq: 2,
+        time: 1700000003000,
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: '<UpdateVariable>_.set("hp", 75)</UpdateVariable>\n剧情推进。' }],
+          },
+        },
+      },
+      { type: 'turn/end', seq: 3, time: 1700000003500, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const parentEvents = [
+      ...prefixEvents,
+      { type: 'user/message', seq: 4, time: 1700000005000, data: { content: [{ type: 'text', text: '继续对话' }] } },
+    ]
+    const childLazyEvents = [
+      { type: 'session', version: 4, id: childLazyId, isSeeded: true },
+      ...prefixEvents.slice(1),
+      { type: 'session/end-seed', seq: 4, time: 1700000003500, data: { inherited: true } },
+    ]
+    const unrelatedEvents = [
+      { type: 'session', version: 4, id: unrelatedId, isSeeded: false },
+      { type: 'user/message', seq: 0, time: 1700000099000, data: { content: [{ type: 'text', text: 'fix build error' }] } },
+    ]
+
+    const writeLog = (sid, rows) => {
+      fs.writeFileSync(
+        path.join(sessBase, sid, 'session.v4.jsonl'),
+        rows.map((r) => JSON.stringify(r)).join('\n'),
+        'utf8',
+      )
+    }
+    writeLog(parentId, parentEvents)
+    writeLog(childLazyId, childLazyEvents)
+    writeLog(unrelatedId, unrelatedEvents)
+
+    const { ctx, sessionCreatedListeners } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+    const handler = host.requestHandler
+
+    const cardRes = await invokeApi(handler, 'POST', '/api/tavern/cards', {
+      name: '分支角色',
+      description: '设定描述',
+      initvarData: { hp: 100 },
+    })
+    const presetRes = await invokeApi(handler, 'POST', '/api/tavern/presets', {
+      name: '分支预设',
+      modules: [{ id: 'pm-1', name: '文风', content: 'BRANCH_PRESET_RULE', enabled: true, role: 'system', order: 0 }],
+    })
+    const wbRes = await invokeApi(handler, 'POST', '/api/tavern/worldbooks', {
+      name: '分支世界书',
+      entries: [{ id: 'w1', name: '常驻词条', keys: [], content: 'WB_RULE', enabled: true, constant: true, order: 0, position: 'before' }],
+    })
+
+    await invokeApi(handler, 'PUT', `/api/tavern/sessions/${parentId}/binding`, {
+      enabled: true,
+      cardId: cardRes.json.data.id,
+      writingPresetId: presetRes.json.data.id,
+      worldbookSelectionExplicit: true,
+      worldbookIds: [wbRes.json.data.id],
+    })
+    await invokeApi(handler, 'POST', `/api/tavern/sessions/${parentId}/memory`, {
+      content: '父会话重要前情记忆',
+    })
+
+    // 1. Lazy HTTP detail lookup on forked child automatically inherits & materializes binding/memory/vars
+    const childDetail = await invokeApi(handler, 'GET', `/api/tavern/sessions/${childLazyId}`)
+    assert.equal(childDetail.statusCode, 200)
+    assert.equal(childDetail.json.data.binding.enabled, true)
+    assert.equal(childDetail.json.data.binding.cardId, cardRes.json.data.id)
+    assert.equal(childDetail.json.data.binding.writingPresetId, presetRes.json.data.id)
+    assert.deepEqual(childDetail.json.data.binding.worldbookIds, [wbRes.json.data.id])
+    assert.equal(childDetail.json.data.memory.items.length, 1)
+    assert.equal(childDetail.json.data.memory.items[0].content, '父会话重要前情记忆')
+    assert.equal(childDetail.json.data.variables.state.hp, 75, 'Forked child variables must replay up to fork boundary')
+
+    // 2. Modifying child binding stays isolated from parent
+    await invokeApi(handler, 'PUT', `/api/tavern/sessions/${childLazyId}/binding`, {
+      authorNote: '分支新剧情线',
+    })
+    const parentAfter = await invokeApi(handler, 'GET', `/api/tavern/sessions/${parentId}`)
+    assert.equal(parentAfter.json.data.binding.authorNote, '')
+
+    // 3. Live session/created event immediately materializes inheritance on a fresh fork
+    const liveChildEvents = [
+      ...prefixEvents.slice(1),
+      { type: 'session/end-seed', seq: 4, time: 1700000003500, data: { inherited: true } },
+    ]
+    for (const fn of sessionCreatedListeners) {
+      fn({
+        id: childLiveId,
+        header: { id: childLiveId, isSeeded: true },
+        inheritedEventCount: prefixEvents.length - 1,
+        snapshotEvents: () => liveChildEvents,
+      })
+    }
+    assert.equal(host.sessionStore.hasBinding(childLiveId), true, 'session/created must immediately inherit binding')
+    assert.equal(host.sessionStore.getBinding(childLiveId).cardId, cardRes.json.data.id)
+    assert.equal(host.sessionStore.getMemory(childLiveId).items.length, 1)
+
+    // 4. Ordinary non-seeded coding session remains strictly disabled
+    const unrelatedDetail = await invokeApi(handler, 'GET', `/api/tavern/sessions/${unrelatedId}`)
+    assert.equal(unrelatedDetail.json.data.binding.enabled, false)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Mid-session binding edit triggers startsRequestSeries, current-turn claimed user text triggers keywords immediately, and random macro is deterministic', async () => {
+  const home = makeTmpHome()
+  try {
+    const { ctx, sections, preStepListeners, inboxClaimedListeners, sessionEventListeners } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+    const handler = host.requestHandler
+
+    const cardRes = await invokeApi(handler, 'POST', '/api/tavern/cards', {
+      name: '角色A',
+      description: '随机衣装 {{random::白丝::黑丝::赤足}}',
+    })
+    const wbRes = await invokeApi(handler, 'POST', '/api/tavern/worldbooks', {
+      name: '触发世界书',
+      entries: [
+        {
+          id: 'kw-1',
+          name: '暗香词条',
+          keys: ['触发暗号'],
+          content: 'HIT_KEYWORD_NOW 用户刚才说了：{{lastUserMessage}}',
+          enabled: true,
+          constant: false,
+          order: 0,
+          position: 'after',
+        },
+      ],
+    })
+    const presetB = await invokeApi(handler, 'POST', '/api/tavern/presets', {
+      name: '新预设B',
+      modules: [{ id: 'mb-1', name: '规则', content: 'PRESET_B_ACTIVE', enabled: true, role: 'system', order: 0 }],
+    })
+
+    const sid = 'session-mid-edit-test'
+    await invokeApi(handler, 'PUT', `/api/tavern/sessions/${sid}/binding`, {
+      enabled: true,
+      cardId: cardRes.json.data.id,
+      worldbookSelectionExplicit: true,
+      worldbookIds: [wbRes.json.data.id],
+      worldbookMode: 'keyword',
+    })
+
+    const sysTurn1Event = {
+      type: 'system/message',
+      seq: 2,
+      time: Date.now() + 500,
+      surfaceOp: 'append',
+      data: { turn: 1, step: 1, message: { role: 'system', content: [{ type: 'text', text: 'initial system prompt' }] } },
+    }
+    const mockSessionObj = {
+      id: sid,
+      header: { id: sid },
+      surface: { nodes: [2] },
+      eventAt: (seq) => (seq === 2 ? sysTurn1Event : undefined),
+      deriveMessages: () => [],
+    }
+    const coreSec = sections.find((s) => s.name === 'tavern:core')
+
+    // Turn 1: deterministic prompt generation with {{random::...}}
+    const p1a = await coreSec.text({ agent: { session: mockSessionObj } })
+    const p1b = await coreSec.text({ agent: { session: mockSessionObj } })
+    assert.equal(p1a, p1b, 'Prompt with {{random::...}} must stay deterministic across turns when binding is unchanged')
+    assert.ok(!p1a.includes('{{random::'))
+
+    // Run Turn 1 pre-step to establish initial stamp (not changed yet -> no forced startsRequestSeries)
+    const uMsg1 = { id: 'u-1', role: 'user', content: [{ type: 'text', text: '普通消息' }], source: { kind: 'user-rpc' } }
+    for (const fn of inboxClaimedListeners) {
+      fn({ agent: { id: sid, session: mockSessionObj }, message: uMsg1, turn: 1 })
+    }
+    let d1 = { kind: 'enter', messages: [uMsg1] }
+    for (const fn of preStepListeners) {
+      d1 = await fn({ agent: { session: mockSessionObj }, messages: [uMsg1] }, async () => d1)
+    }
+    assert.equal(d1.startsRequestSeries, undefined)
+    for (const fn of sessionEventListeners) {
+      fn(mockSessionObj, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    }
+
+    // Turn 2: Mid-session binding update (switch preset + keep worldbook) + current user message containing keyword
+    await invokeApi(handler, 'PUT', `/api/tavern/sessions/${sid}/binding`, {
+      writingPresetId: presetB.json.data.id,
+    })
+    const uMsg2 = { id: 'u-2', role: 'user', content: [{ type: 'text', text: '现在输入触发暗号继续剧情' }], source: { kind: 'user-rpc' } }
+    for (const fn of inboxClaimedListeners) {
+      fn({ agent: { id: sid, session: mockSessionObj }, message: uMsg2, turn: 2 })
+    }
+
+    const p2 = await coreSec.text({ agent: { session: mockSessionObj } })
+    assert.ok(p2.includes('PRESET_B_ACTIVE'), 'Mid-session writingPreset edit must enter prompt immediately')
+    assert.ok(p2.includes('HIT_KEYWORD_NOW'), 'Worldbook keyword in current turn pending message must trigger immediately without 1-turn lag')
+    assert.ok(p2.includes('现在输入触发暗号继续剧情'), '{{lastUserMessage}} must reflect current turn claimed message')
+
+    let d2 = { kind: 'enter', messages: [uMsg2] }
+    for (const fn of preStepListeners) {
+      d2 = await fn({ agent: { session: mockSessionObj }, messages: [uMsg2] }, async () => d2)
+    }
+    assert.equal(d2.startsRequestSeries, true, 'Mid-session binding change must set startsRequestSeries: true so DSH re-baselines node-0 system prompt')
+    assert.deepEqual(d2.messages, [uMsg2], 'agent/pre-step must NEVER mutate decision.messages')
+
+    host.dispose()
+  } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }
 })

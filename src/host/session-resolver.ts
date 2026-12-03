@@ -8,6 +8,7 @@
  *  - Supports automatic activation under `tavern` / legacy tavern DSH Agent Presets and subagent inheritance
  */
 
+import fs from 'node:fs'
 import type {
   CharacterCard,
   DshSessionSummary,
@@ -18,10 +19,16 @@ import type {
   WritingPreset,
 } from '../core/index'
 import {
+  extractTextBlocks,
+  findSessionLogFile,
   getCtxService,
   readSessionAgentPresetId,
+  readSessionForkProfile,
+  readSessionTextMessages,
   type LibraryStore,
+  type SessionForkProfile,
   type SessionStore,
+  type SessionTextMessage,
   type TavernPaths,
 } from '../storage/index'
 
@@ -216,11 +223,210 @@ export function detectSessionAgentPreset(
   }
 }
 
+const forkProfileCache = new Map<string, { mtimeMs: number; profile: SessionForkProfile | null }>()
+
+function getLiveSessionObject(ctx: unknown, sessionId: string): Record<string, unknown> | null {
+  if (!sessionId) return null
+  try {
+    const sessions = getCtxService<Record<string, unknown>>(ctx, 'sessions')
+    if (sessions && typeof sessions.get === 'function') {
+      const live = (sessions.get as (sid: string) => unknown)(sessionId)
+      if (isPlainObject(live)) return live
+    }
+  } catch {
+    // ignore optional service errors
+  }
+  return null
+}
+
+function getCachedCandidateForkProfile(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionId: string,
+): SessionForkProfile | null {
+  const live = getLiveSessionObject(ctx, sessionId)
+  if (live) {
+    const liveProfile = readSessionForkProfile(paths.sessionsRoot, sessionId, live)
+    if (liveProfile) return liveProfile
+  }
+
+  const logFile = findSessionLogFile(paths.sessionsRoot, sessionId)
+  if (!logFile) return null
+  let mtimeMs = 0
+  try {
+    mtimeMs = fs.statSync(logFile).mtimeMs
+  } catch {
+    // ignore stat failure
+  }
+
+  const cacheKey = `${paths.sessionsRoot}:${sessionId}`
+  const cached = forkProfileCache.get(cacheKey)
+  if (cached && cached.mtimeMs === mtimeMs) {
+    return cached.profile
+  }
+
+  const profile = readSessionForkProfile(paths.sessionsRoot, sessionId, null)
+  if (forkProfileCache.size >= 200) {
+    forkProfileCache.clear()
+  }
+  forkProfileCache.set(cacheKey, { mtimeMs, profile })
+  return profile
+}
+
+function readLiveMessagesFromSession(sessionObj: Record<string, unknown> | null): SessionTextMessage[] {
+  if (!sessionObj || typeof sessionObj.deriveMessages !== 'function') return []
+  try {
+    const derived = (sessionObj.deriveMessages as () => unknown)()
+    if (!Array.isArray(derived) || derived.length === 0) return []
+    const out: SessionTextMessage[] = []
+    let floor = 0
+    for (const item of derived) {
+      if (!isPlainObject(item)) continue
+      if (item.role !== 'user' && item.role !== 'assistant') continue
+      if (item.role === 'user' && isPlainObject(item.source)) {
+        const sk = typeof item.source.kind === 'string' ? item.source.kind : ''
+        if (sk === 'runtime-context' || sk === 'time-context') continue
+      }
+      const text = extractTextBlocks(item.content)
+      if (text) {
+        floor++
+        out.push({ role: item.role, text, floor })
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Find the enabled Tavern source session from which `childSessionId` was forked,
+ * by matching the child's `inherited` seed event prefix against bound Tavern sessions.
+ */
+export function findForkParentSessionId(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionStore: SessionStore,
+  childSessionId: string,
+  liveChildSession?: Record<string, unknown> | null,
+): string | null {
+  if (!childSessionId || sessionStore.hasBinding(childSessionId)) return null
+  const liveChild = liveChildSession ?? getLiveSessionObject(ctx, childSessionId)
+  const childProfile = readSessionForkProfile(paths.sessionsRoot, childSessionId, liveChild)
+  if (!childProfile || !childProfile.isSeeded || !childProfile.anchorSignature) {
+    return null
+  }
+
+  const prefixLimit = Math.min(childProfile.inheritedCount, childProfile.eventKeys.length)
+  if (prefixLimit <= 0) return null
+
+  let bestParentId: string | null = null
+  let bestPrefixLen = 0
+  let bestUpdatedAt = -1
+
+  for (const candId of sessionStore.listBoundSessionIds()) {
+    if (!candId || candId === childSessionId) continue
+    const candBinding = sessionStore.getBinding(candId)
+    if (!candBinding.enabled) continue
+
+    const candProfile = getCachedCandidateForkProfile(ctx, paths, candId)
+    if (!candProfile || candProfile.anchorSignature !== childProfile.anchorSignature) {
+      continue
+    }
+
+    const limit = Math.min(prefixLimit, candProfile.eventKeys.length)
+    let commonLen = 0
+    while (commonLen < limit && childProfile.eventKeys[commonLen] === candProfile.eventKeys[commonLen]) {
+      commonLen++
+    }
+    if (commonLen <= 0) continue
+
+    if (
+      commonLen > bestPrefixLen ||
+      (commonLen === bestPrefixLen && candBinding.updatedAt > bestUpdatedAt)
+    ) {
+      bestParentId = candId
+      bestPrefixLen = commonLen
+      bestUpdatedAt = candBinding.updatedAt
+    }
+  }
+
+  return bestParentId
+}
+
+/**
+ * Materialize an independent copy of `parentSessionId`'s Tavern binding, memory,
+ * and fork-point replayed variables for a newly forked `childSessionId`.
+ */
+export function inheritForkSessionState(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionStore: SessionStore,
+  libraryStore: LibraryStore,
+  childSessionId: string,
+  parentSessionId: string,
+  liveChildSession?: Record<string, unknown> | null,
+): SessionBinding | null {
+  if (!childSessionId || !parentSessionId || childSessionId === parentSessionId) return null
+  if (sessionStore.hasBinding(childSessionId)) return null
+
+  const parentBinding = sessionStore.getBinding(parentSessionId)
+  if (!parentBinding.enabled) return null
+
+  const savedBinding = sessionStore.saveBinding(childSessionId, {
+    ...parentBinding,
+    disabledWritingModuleIds: [...(parentBinding.disabledWritingModuleIds ?? [])],
+    worldbookIds: [...(parentBinding.worldbookIds ?? [])],
+    disabledWorldbookEntryIds: [...(parentBinding.disabledWorldbookEntryIds ?? [])],
+    sessionId: childSessionId,
+  })
+
+  sessionStore.cloneMemoryFrom(childSessionId, parentSessionId)
+
+  if (!sessionStore.hasVariables(childSessionId)) {
+    const card = parentBinding.cardId ? libraryStore.getCard(parentBinding.cardId) : null
+    const liveChild = liveChildSession ?? getLiveSessionObject(ctx, childSessionId)
+    const liveMsgs = readLiveMessagesFromSession(liveChild)
+    const childMessages =
+      liveMsgs.length > 0 ? liveMsgs : readSessionTextMessages(paths.sessionsRoot, childSessionId)
+    const seeded = sessionStore.getVariables(
+      childSessionId,
+      card?.initvarData ?? null,
+      childMessages,
+    )
+    if (Object.keys(seeded.state).length === 0 && sessionStore.hasVariables(parentSessionId)) {
+      const parentVars = sessionStore.getVariables(parentSessionId)
+      if (Object.keys(parentVars.state).length > 0) {
+        sessionStore.replaceState(childSessionId, parentVars.state, 'manual', 0)
+      }
+    }
+  }
+
+  return savedBinding
+}
+
+/**
+ * Detect whether `sessionId` is a newly forked DSH child session lacking an explicit
+ * Tavern binding and inherit its parent session's Tavern configuration & state.
+ */
+export function tryInheritForkedSession(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionStore: SessionStore,
+  libraryStore: LibraryStore,
+  sessionId: string,
+  liveSession?: Record<string, unknown> | null,
+): SessionBinding | null {
+  const parentId = findForkParentSessionId(ctx, paths, sessionStore, sessionId, liveSession)
+  if (!parentId) return null
+  return inheritForkSessionState(ctx, paths, sessionStore, libraryStore, sessionId, parentId, liveSession)
+}
+
 /**
  * Resolve the effective SessionBinding for `sessionId`:
  *  1. Explicit `binding.json` if saved for this session
  *  2. Auto-enable with library defaults if running under `tavern` / legacy tavern DSH Agent Preset
- *  3. Inherit from `parentSessionId` if this is a subagent session without its own binding
+ *  3. Inherit from `parentSessionId` (subagent) OR automatically detected DSH fork parent session
  *  4. Otherwise `{ enabled: false, ... }` (100% zero injection for ordinary coding sessions)
  */
 export function resolveEffectiveBinding(
@@ -279,7 +485,7 @@ export function resolveEffectiveBinding(
     }
   }
 
-  // 3. Subagent inheritance from parent session
+  // 3. Subagent inheritance from explicit parent session OR DSH fork-seed parent detection
   if (parentSessionId && parentSessionId !== sessionId) {
     const parentBinding = resolveEffectiveBinding(
       ctx,
@@ -298,6 +504,11 @@ export function resolveEffectiveBinding(
         disabledWorldbookEntryIds: [...(parentBinding.disabledWorldbookEntryIds ?? [])],
         sessionId,
       }
+    }
+  } else {
+    const inherited = tryInheritForkedSession(ctx, paths, sessionStore, libraryStore, sessionId)
+    if (inherited) {
+      return inherited
     }
   }
 
@@ -372,9 +583,10 @@ export function resolveSessionResources(
     }
   }
 
-  // Ordered regex rules (global/display rules first, then active card scripts)
+  // Ordered regex rules (ST order: global/display rules -> active preset rules -> active card scripts)
   const activeRegexRules: RegexRule[] = [
     ...(cfg.enableDisplayRegex ? libraryStore.listRegexRules() : []),
+    ...(cfg.enableDisplayRegex ? (writingPreset?.regexScripts ?? []) : []),
     ...(card?.regexScripts ?? []),
   ]
 

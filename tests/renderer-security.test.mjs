@@ -378,3 +378,466 @@ test('Gap #1 & #4 (P0-2/P1-3): real runtime execution of applyTextDisplayPass on
   assert.equal(dirP.dataset.tv3Folded, undefined, 'Disposer must clear data-tv3-folded')
   assert.equal(fence.dataset.tv3Folded, undefined, 'Disposer must clear data-tv3-folded on .md-code-block')
 })
+
+test('Sandbox Shim: supports lodash (_), jQuery ($), getAllVariables, waitGlobalInitialized, errorCatched, resizeIframe & virtual composer', async () => {
+  const doc = shimMod.buildCardSandboxDocument('<!doctype html><html><head></head><body><div id="sys-date"></div><div id="grid"></div></body></html>', {
+    uid: 'hud-jq',
+    charName: '昔涟',
+    userName: '旅人',
+    sessionId: 's-jq',
+    initialVars: {
+      系统: { 日期: ['2025年04月10日', 'desc'] },
+      昔涟: { 好感度: [30, 'desc'] },
+    },
+  })
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(doc)
+  assert.ok(scriptMatch?.[1])
+
+  const posted = []
+  const mkEl = (id) => {
+    const el = {
+      id,
+      nodeType: 1,
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      style: {},
+      children: [],
+      childNodes: [],
+      classList: new Set(),
+      dataset: {},
+      _listeners: {},
+      appendChild(ch) { this.children.push(ch); this.childNodes.push(ch); return ch },
+      addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn) },
+      dispatchEvent(ev) { (this._listeners[ev.type] || []).forEach((fn) => fn(ev)); return true },
+      focus() {},
+      setSelectionRange() {},
+    }
+    el.classList.contains = (c) => Set.prototype.has.call(el.classList, c)
+    return el
+  }
+  const sysDateEl = mkEl('sys-date')
+  const gridEl = mkEl('grid')
+  const msgListeners = []
+
+  const sandbox = {
+    console,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    Date,
+    RegExp,
+    Error,
+    Event: class { constructor(type) { this.type = type } },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    addEventListener(ev, fn) { if (ev === 'message') msgListeners.push(fn) },
+    removeEventListener: () => {},
+    document: {
+      readyState: 'complete',
+      documentElement: { scrollHeight: 200, style: {} },
+      body: { scrollHeight: 200, offsetHeight: 200, style: {} },
+      addEventListener: () => {},
+      querySelectorAll: (sel) => (sel === '#sys-date' ? [sysDateEl] : sel === '#grid' ? [gridEl] : []),
+      getElementById: (id) => (id === 'sys-date' ? sysDateEl : id === 'grid' ? gridEl : null),
+      createElement: (tag) => mkEl(tag),
+      createTextNode: (txt) => ({ nodeType: 3, textContent: txt }),
+    },
+    parent: { postMessage: (msg) => posted.push(msg) },
+  }
+  sandbox.window = sandbox
+  sandbox.self = sandbox
+  sandbox.top = sandbox.parent
+
+  vm.createContext(sandbox)
+  vm.runInContext(scriptMatch[1], sandbox)
+
+  // Typical ST / MVU card script execution pattern
+  let ranInit = false
+  const initFn = sandbox.errorCatched(async () => {
+    await sandbox.waitGlobalInitialized('Mvu')
+    const allVars = sandbox.getAllVariables()
+    const stat = sandbox._.get(allVars, 'stat_data', {})
+    const dt = sandbox._.get(stat, '系统.日期[0]', '未知')
+    sandbox.$('#sys-date').text(dt)
+    sandbox.$('#grid').empty().append('卡面')
+    ranInit = true
+  })
+  sandbox.$(initFn)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(ranInit, true)
+  assert.equal(sysDateEl.textContent, '2025年04月10日')
+  assert.equal(gridEl.childNodes[0].textContent, '卡面')
+
+  // Virtual #send_textarea + #send_but bridge (Meowssiah pattern)
+  const vTa = sandbox.document.getElementById('send_textarea')
+  const vBtn = sandbox.document.getElementById('send_but')
+  assert.ok(vTa && vBtn)
+  vTa.value = '选择行动A'
+  vBtn.click()
+  assert.ok(posted.some((m) => m && m.op === 'send' && m.text === '选择行动A' && m.replace === true))
+
+  // resizeIframe message bridge
+  for (const fn of msgListeners) fn({ data: { type: 'resizeIframe', height: 480 } })
+  assert.ok(posted.some((m) => m && m.op === 'height' && m.h === 480))
+})
+
+test('Multi-node DOM Span Folding: strips bare DSH HTML Text nodes & multi-paragraph CoT/options/summary while keeping story prose intact', async () => {
+  const pipelineCode = await bundleToString(path.join(rootDir, 'src/client/renderer/display-pipeline.ts'), {
+    format: 'es',
+    external: (id) => id === 'react' || id === 'react-dom' || id.startsWith('node:'),
+  })
+  const runnable = pipelineCode.replace(
+    /import\s+(?:[^;]*from\s+)?['"]react['"];?/g,
+    'const useCallback=x=>x, useEffect=()=>{}, useSyncExternalStore=(_,g)=>g();',
+  )
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(runnable, 'utf8').toString('base64'))
+
+  class FakeNode {
+    constructor(nodeType) { this.nodeType = nodeType; this.parentNode = null; this.childNodes = [] }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child }
+  }
+  class FakeText extends FakeNode {
+    constructor(val) { super(3); this.nodeValue = val }
+    get textContent() { return this.nodeValue }
+  }
+  class FakeEl extends FakeNode {
+    constructor(tag, attrs = {}, cls = '') {
+      super(1)
+      this.tagName = tag.toUpperCase()
+      this.attrs = { ...attrs }
+      const classes = new Set(cls ? cls.split(/\s+/).filter(Boolean) : [])
+      this._classes = classes
+      this.classList = { contains: (c) => classes.has(c) }
+      this.dataset = new Proxy({}, {
+        get: (_t, k) => this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())],
+        set: (_t, k, v) => { this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())] = String(v); return true },
+        deleteProperty: (_t, k) => { delete this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())]; return true },
+      })
+    }
+    get className() { return Array.from(this._classes).join(' ') }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1) }
+    get textContent() { return this.childNodes.map((n) => n.textContent).join('') }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null }
+    matches(sel) {
+      return sel.split(',').some((s) => {
+        s = s.trim()
+        if (s.startsWith('.')) return this._classes.has(s.slice(1))
+        const am = /^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i.exec(s)
+        if (am) return am[2] !== undefined ? this.attrs[am[1]] === am[2] : am[1] in this.attrs
+        return this.tagName.toLowerCase() === s.toLowerCase()
+      })
+    }
+    closest(sel) {
+      let cur = this
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement }
+      return null
+    }
+    querySelector() { return null }
+  }
+
+  // Replicate DSH MarkdownText output (bare Text nodes from case 'html' + <p>/<ul> blocks)
+  const root = new FakeEl('div', { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'response' })
+  const tOpenThink = new FakeText('<think_nya>')
+  const pThink1 = new FakeEl('p'); pThink1.appendChild(new FakeText('第一段思考。'))
+  const pThink2 = new FakeEl('p'); pThink2.appendChild(new FakeText('第二段思考。'))
+  const tCloseThink = new FakeText('</think_nya>')
+  const tOpenGame = new FakeText('<game>')
+  const pStory = new FakeEl('p')
+  pStory.appendChild(new FakeText('阳光洒在客厅里，她轻声提到'))
+  const inlineCode = new FakeEl('code'); inlineCode.appendChild(new FakeText('<game>'))
+  pStory.appendChild(inlineCode)
+  pStory.appendChild(new FakeText('标签。'))
+  const tCloseGame = new FakeText('</game>')
+  const tOpts = new FakeText('<options>\n<option>😏 选项A</option>\n</options>')
+  const tOpenSum = new FakeText('<summary>')
+  const ulSum = new FakeEl('ul')
+  const liSum = new FakeEl('li'); liSum.appendChild(new FakeText('场记条目'))
+  ulSum.appendChild(liSum)
+  const tCloseSum = new FakeText('</summary>')
+
+  for (const n of [tOpenThink, pThink1, pThink2, tCloseThink, tOpenGame, pStory, tCloseGame, tOpts, tOpenSum, ulSum, tCloseSum]) {
+    root.appendChild(n)
+  }
+
+  const dispose = mod.applyTextDisplayPass(root, [], { char: '角色', user: '旅人' }, true, {
+    foldTargets: [
+      '<think_nya>\n第一段思考。\n\n第二段思考。\n</think_nya>',
+      '<options>\n<option>😏 选项A</option>\n</options>',
+      '<summary>\n场记条目\n</summary>',
+    ],
+    stripTagTokens: ['<game>', '</game>'],
+  })
+
+  // Bare Text tags cleared, multi-paragraph <p>/<ul> folded, story prose & inline <code> preserved!
+  assert.equal(tOpenThink.nodeValue, '')
+  assert.equal(tCloseThink.nodeValue, '')
+  assert.equal(tOpenGame.nodeValue, '')
+  assert.equal(tCloseGame.nodeValue, '')
+  assert.equal(tOpts.nodeValue, '')
+  assert.equal(pThink1.dataset.tv3Folded, '1')
+  assert.equal(pThink2.dataset.tv3Folded, '1')
+  assert.equal(ulSum.dataset.tv3Folded, '1')
+  assert.equal(pStory.dataset.tv3Folded, undefined)
+  assert.equal(inlineCode.textContent, '<game>')
+  assert.ok(pStory.textContent.includes('阳光洒在客厅里'))
+
+  // Full clean restore on dispose
+  dispose()
+  assert.equal(tOpenThink.nodeValue, '<think_nya>')
+  assert.equal(tOpenGame.nodeValue, '<game>')
+  assert.equal(tOpts.nodeValue, '<options>\n<option>😏 选项A</option>\n</options>')
+  assert.equal(pThink1.dataset.tv3Folded, undefined)
+  assert.equal(ulSum.dataset.tv3Folded, undefined)
+})
+
+test('End-to-end decorateMessageElement: folds CoT with inline <code> tags, preserves inline <code> in prose, renders summary/comment/options cards & folds internal <hr>', async () => {
+  const pipelineCode = await bundleToString(path.join(rootDir, 'src/client/renderer/display-pipeline.ts'), {
+    format: 'es',
+    external: (id) => id === 'react' || id === 'react-dom' || id.startsWith('node:'),
+  })
+  const runnable = pipelineCode.replace(
+    /import\s+(?:[^;]*from\s+)?['"]react['"];?/g,
+    'const useCallback=x=>x, useEffect=()=>{}, useSyncExternalStore=(_,g)=>g();',
+  )
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(runnable, 'utf8').toString('base64'))
+
+  class FakeNode {
+    constructor(nodeType) { this.nodeType = nodeType; this.parentNode = null; this.childNodes = [] }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null }
+    get firstChild() { return this.childNodes[0] ?? null }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child }
+    insertBefore(child, ref) {
+      child.parentNode = this
+      if (!ref) { this.childNodes.push(child); return child }
+      const idx = this.childNodes.indexOf(ref)
+      if (idx < 0) this.childNodes.push(child)
+      else this.childNodes.splice(idx, 0, child)
+      return child
+    }
+    remove() {
+      if (!this.parentNode) return
+      const idx = this.parentNode.childNodes.indexOf(this)
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1)
+      this.parentNode = null
+    }
+  }
+  class FakeText extends FakeNode {
+    constructor(val) { super(3); this.nodeValue = val }
+    get textContent() { return this.nodeValue }
+  }
+  class FakeEl extends FakeNode {
+    constructor(tag, attrs = {}, cls = '') {
+      super(1)
+      this.tagName = tag.toUpperCase()
+      this.attrs = { ...attrs }
+      this._textOverride = null
+      this.open = false
+      this.type = ''
+      const classes = new Set(cls ? cls.split(/\s+/).filter(Boolean) : [])
+      this._classes = classes
+      this.classList = {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+      }
+      this.dataset = new Proxy({}, {
+        get: (_t, k) => this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())],
+        set: (_t, k, v) => { this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())] = String(v); return true },
+        deleteProperty: (_t, k) => { delete this.attrs['data-' + String(k).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase())]; return true },
+      })
+    }
+    get className() { return Array.from(this._classes).join(' ') }
+    set className(v) {
+      this._classes.clear()
+      for (const tok of String(v || '').split(/\s+/).filter(Boolean)) this._classes.add(tok)
+    }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1) }
+    get childElementCount() { return this.children.length }
+    get textContent() {
+      if (this._textOverride !== null && this.childNodes.length === 0) return this._textOverride
+      return this.childNodes.map((n) => n.textContent).join('')
+    }
+    set textContent(v) {
+      this.childNodes = []
+      this._textOverride = String(v ?? '')
+      if (this._textOverride.length > 0) this.appendChild(new FakeText(this._textOverride))
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v) }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null }
+    addEventListener() {}
+    matches(sel) {
+      return sel.split(',').some((s) => {
+        s = s.trim()
+        if (!s) return false
+        if (s.startsWith('.')) return this._classes.has(s.slice(1))
+        const am = /^\[([a-z0-9-]+)(?:="([^"]*)")?\]$/i.exec(s)
+        if (am) return am[2] !== undefined ? this.attrs[am[1]] === am[2] : am[1] in this.attrs
+        return this.tagName.toLowerCase() === s.toLowerCase()
+      })
+    }
+    closest(sel) {
+      let cur = this
+      while (cur) { if (cur.matches(sel)) return cur; cur = cur.parentElement }
+      return null
+    }
+    contains(other) {
+      let cur = other
+      while (cur) { if (cur === this) return true; cur = cur.parentNode }
+      return false
+    }
+    querySelectorAll(sel) {
+      const out = []
+      const walk = (n) => {
+        for (const ch of n.children) {
+          if (ch.matches(sel)) out.push(ch)
+          walk(ch)
+        }
+      }
+      walk(this)
+      return out
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null }
+  }
+
+  const prevDoc = globalThis.document
+  globalThis.document = {
+    createElement: (tag) => new FakeEl(tag),
+  }
+
+  try {
+    const root = new FakeEl('div', { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'response' })
+    const pThinkHead = new FakeEl('p'); pThinkHead.appendChild(new FakeText('<think_nya>\n计划列表：'))
+    const olThink = new FakeEl('ol')
+    const liThink = new FakeEl('li')
+    liThink.appendChild(new FakeText('格式检查：'))
+    const c1 = new FakeEl('code'); c1.appendChild(new FakeText('<game>')); liThink.appendChild(c1)
+    liThink.appendChild(new FakeText(' 包裹，'))
+    const c2 = new FakeEl('code'); c2.appendChild(new FakeText('<options>')); liThink.appendChild(c2)
+    liThink.appendChild(new FakeText(' 行动，'))
+    const c3 = new FakeEl('code'); c3.appendChild(new FakeText('<summary>')); liThink.appendChild(c3)
+    liThink.appendChild(new FakeText(' 状态卡，'))
+    const c4 = new FakeEl('code'); c4.appendChild(new FakeText('<comment>')); liThink.appendChild(c4)
+    liThink.appendChild(new FakeText(' 结尾。'))
+    olThink.appendChild(liThink)
+    const hrInsideThink = new FakeEl('hr')
+    const pThinkTail = new FakeEl('p'); pThinkTail.appendChild(new FakeText('准备开始！\n</think_nya>'))
+
+    const tGameOpen = new FakeText('<game>\n清晨的阳光照进房间。')
+    const pStory = new FakeEl('p')
+    pStory.appendChild(new FakeText('普通剧情段落，也提到 '))
+    const cStory = new FakeEl('code'); cStory.appendChild(new FakeText('<game>')); pStory.appendChild(cStory)
+    pStory.appendChild(new FakeText(' 示例。'))
+    const hrInStory = new FakeEl('hr')
+    const tGameClose = new FakeText('</game>')
+    const tOptions = new FakeText('<options>\n<option>😏 选项一</option>\n<option>🥺 选项二</option>\n</options>')
+    const tSummary = new FakeText('<summary>\n【时空与在场】：清晨 09:00 客厅\n</summary>')
+    const tComment = new FakeText('<comment>\n喵呜~ 状态总结完毕！\n</comment>')
+
+    for (const n of [pThinkHead, olThink, hrInsideThink, pThinkTail, tGameOpen, pStory, hrInStory, tGameClose, tOptions, tSummary, tComment]) {
+      root.appendChild(n)
+    }
+
+    const detail = {
+      sessionId: 'sess-e2e',
+      binding: { enabled: true },
+      card: { id: 'card-1', name: '角色卡' },
+      persona: { id: 'p-1', name: '旅人', description: '' },
+      activeRegexRules: [],
+      variables: { revision: 1, state: {} },
+    }
+
+    mod.decorateMessageElement(root, detail, 0)
+
+    // 1. Collect all visible (non-folded, non-overlay) text nodes from original host DOM
+    const collectVisibleHostText = (node, out = []) => {
+      if (node.nodeType === 3) { out.push(node.nodeValue); return out }
+      if (node.nodeType !== 1) return out
+      if (node.dataset.tv3Folded === '1' || node.dataset.tv3Trailer === '1') return out
+      for (const ch of node.childNodes) collectVisibleHostText(ch, out)
+      return out
+    }
+    const visibleHostText = collectVisibleHostText(root).join('\n')
+
+    for (const leakedTag of ['<think_nya>', '</think_nya>', '</game>', '<options>', '</options>', '<summary>', '</summary>', '<comment>', '</comment>']) {
+      assert.ok(!visibleHostText.includes(leakedTag), `Leaked tag found in visible DOM: ${leakedTag}\n${visibleHostText}`)
+    }
+    assert.ok(visibleHostText.startsWith('清晨的阳光照进房间。'), 'Leading <game>\\n must trim cleanly')
+    assert.equal(cStory.textContent, '<game>', 'Inline <code><game></code> inside story prose must stay intact')
+    assert.equal(pThinkHead.dataset.tv3Folded, '1')
+    assert.equal(olThink.dataset.tv3Folded, '1')
+    assert.equal(hrInsideThink.dataset.tv3Folded, '1', '<hr> inside folded <think_nya> must be folded')
+    assert.equal(pThinkTail.dataset.tv3Folded, '1')
+    assert.equal(hrInStory.dataset.tv3Folded, undefined, '<hr> in story prose must NOT be folded')
+
+    // 2. Verify native UI cards rendered in topSlot and bottomSlot
+    const cotCard = root.querySelector('.tv3-cot-card')
+    assert.ok(cotCard, 'Top CoT card must be rendered')
+    const summaryCard = root.querySelector('.tv3-details-native')
+    assert.ok(summaryCard, 'Bottom <summary> native details card must NOT be dropped!')
+    assert.ok(summaryCard.textContent.includes('📋 场记状态摘要'))
+    assert.ok(summaryCard.textContent.includes('清晨 09:00 客厅'))
+    const optsBox = root.querySelector('.tv3-options-box')
+    assert.ok(optsBox && optsBox.textContent.includes('选项一') && optsBox.textContent.includes('选项二'))
+    const commentCard = root.querySelector('.tv3-comment-card')
+    assert.ok(commentCard && commentCard.textContent.includes('喵呜~ 状态总结完毕！'))
+
+    // 3. Full clean restore
+    mod.disposeMessageDecoration(root)
+    assert.equal(tGameOpen.nodeValue, '<game>\n清晨的阳光照进房间。')
+    assert.equal(olThink.dataset.tv3Folded, undefined)
+    assert.equal(hrInsideThink.dataset.tv3Folded, undefined)
+    assert.equal(root.querySelector('.tv3-cot-card'), null)
+    assert.equal(root.querySelector('.tv3-details-native'), null)
+
+    // 4. Indented .md-code-block inside <UpdateVariable> folds atomically, while normal prose .md-code-block stays intact
+    const root2 = new FakeEl('div', { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'response' })
+    const mkCodeFence = (lang, code) => {
+      const box = new FakeEl('div', {}, 'md-code-block')
+      const ban = new FakeEl('div', { 'data-code-block-banner': 'true' })
+      ban.appendChild(new FakeText(`${lang} Copy`))
+      const cw = new FakeEl('div', { 'data-code-block-content': 'true' })
+      const pre = new FakeEl('pre')
+      const cd = new FakeEl('code')
+      cd.appendChild(new FakeText(code))
+      pre.appendChild(cd)
+      cw.appendChild(pre)
+      box.appendChild(ban)
+      box.appendChild(cw)
+      return box
+    }
+    const pProse2 = new FakeEl('p'); pProse2.appendChild(new FakeText('教程示例：'))
+    const proseFence = mkCodeFence('xml', '<game>\n示例标签\n</game>')
+    const uvOpen = new FakeText('<UpdateVariable>\n<Analysis>\n分析变量\n</Analysis>')
+    const uvIndentedFence = mkCodeFence('text', '_.set("hp", 90);')
+    const uvClose = new FakeText('</UpdateVariable>')
+
+    for (const n of [pProse2, proseFence, uvOpen, uvIndentedFence, uvClose]) {
+      root2.appendChild(n)
+    }
+
+    mod.decorateMessageElement(root2, detail, 0)
+    const vis2 = collectVisibleHostText(root2).join('\n')
+    assert.ok(!vis2.includes('<UpdateVariable>'), 'Leading <UpdateVariable> must fold completely')
+    assert.ok(!vis2.includes('</UpdateVariable>'), 'Trailing </UpdateVariable> must fold completely')
+    assert.ok(!vis2.includes('<Analysis>'), '<Analysis> must fold completely')
+    assert.equal(uvIndentedFence.dataset.tv3Folded, '1', 'Indented .md-code-block inside <UpdateVariable> must fold atomically')
+    assert.equal(proseFence.dataset.tv3Folded, undefined, 'Normal .md-code-block in story prose must NOT be folded')
+    assert.ok(proseFence.textContent.includes('<game>'), 'Normal code fence content must stay intact')
+
+    mod.disposeMessageDecoration(root2)
+    assert.equal(uvOpen.nodeValue, '<UpdateVariable>\n<Analysis>\n分析变量\n</Analysis>')
+    assert.equal(uvIndentedFence.dataset.tv3Folded, undefined)
+  } finally {
+    globalThis.document = prevDoc
+  }
+})

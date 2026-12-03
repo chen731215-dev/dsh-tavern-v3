@@ -8,7 +8,8 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { estimateTokens } from '../../core/prompt-builder'
-import type { TavernConfig, WritingModule, WritingPreset } from '../../core/types'
+import { convertStPreset } from '../../core/preset-converter'
+import type { RegexRule, TavernConfig, WritingModule, WritingPreset } from '../../core/types'
 import { api } from '../api'
 import {
   IconCheck,
@@ -210,6 +211,34 @@ export function PromptsTab() {
     }
   }
 
+  const handleImportPresetRegex = (payload: DroppedFilePayload) => {
+    if (!draft || !payload.jsonText) {
+      tavernStore.toast('请选择 SillyTavern Chat Completion 预设 JSON 文件', 'err')
+      return
+    }
+    try {
+      const parsed = JSON.parse(payload.jsonText) as unknown
+      const converted = convertStPreset(parsed, draft.name)
+      const rules: RegexRule[] = converted.regexScripts ?? []
+      if (rules.length === 0) {
+        tavernStore.toast('该 ST 预设文件中未包含 extensions.regex_scripts', 'info')
+        return
+      }
+      patchDraft({ regexScripts: rules })
+      tavernStore.toast(`已加载 ${rules.length} 条预设正则（点击底部保存生效）`, 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '解析预设正则失败', 'err')
+    }
+  }
+
+  const togglePresetRegex = (ruleId: string, enabled: boolean) => {
+    if (!draft) return
+    const next = (draft.regexScripts ?? []).map((r) =>
+      r.id === ruleId ? { ...r, disabled: !enabled } : r,
+    )
+    patchDraft({ regexScripts: next })
+  }
+
   const handleCreatePreset = async () => {
     try {
       const created = await api.createPreset({
@@ -390,6 +419,9 @@ export function PromptsTab() {
               启用 {enabledMods.length} / {draft.modules.length} 条 · {formatChars(enabledChars)} · 约{' '}
               {enabledTokens} tokens
             </Badge>
+            {(draft.regexScripts?.length ?? 0) > 0 && (
+              <Badge tone="brand">正则 {draft.regexScripts!.length} 条</Badge>
+            )}
           </div>
           <div className="tv3-row">
             <Button
@@ -690,6 +722,64 @@ export function PromptsTab() {
           </div>
         )}
 
+        {/* Preset Built-in Regex Scripts (ST extensions.regex_scripts) */}
+        <CollapsibleCard
+          title={`预设内置前端正则（${draft.regexScripts?.length ?? 0} 条）`}
+          badge={
+            (draft.regexScripts?.length ?? 0) > 0 ? (
+              <Badge tone="brand">
+                启用 {(draft.regexScripts ?? []).filter((r) => !r.disabled).length} / {draft.regexScripts!.length}
+              </Badge>
+            ) : (
+              <Badge>未配置</Badge>
+            )
+          }
+        >
+          <div className="tv3-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <span className="tv3-field-hint">
+              用于前端美化思维链、行动选项、折叠摘要等（按 ST 全局 → 预设 → 角色卡顺序执行）。
+            </span>
+            <DropZone
+              compact
+              accept=".json,application/json"
+              label="从 ST 预设 JSON 导入/同步正则"
+              onFile={handleImportPresetRegex}
+            />
+          </div>
+          {(draft.regexScripts?.length ?? 0) === 0 ? (
+            <div className="tv3-field-hint">
+              当前写作预设暂未附带内置正则。若原始 ST 预设包含 <code>extensions.regex_scripts</code>，可点击右侧重新导入正则（不会覆盖已编辑模块）。
+            </div>
+          ) : (
+            <div className="tv3-list" style={{ maxHeight: 280, overflowY: 'auto' }}>
+              {(draft.regexScripts ?? []).map((rule) => (
+                <div key={rule.id} className="tv3-list-row" style={{ padding: '8px 10px' }}>
+                  <div className="tv3-list-main">
+                    <div className="tv3-list-title" style={{ gap: 6 }}>
+                      <span>{rule.name}</span>
+                      {rule.markdownOnly && <Badge tone="brand">显示</Badge>}
+                      {rule.promptOnly && <Badge tone="warn">提示词</Badge>}
+                      {(typeof rule.minDepth === 'number' || typeof rule.maxDepth === 'number') && (
+                        <Badge>
+                          深度 {rule.minDepth ?? 0}..{rule.maxDepth ?? '∞'}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="tv3-list-sub tv3-mono" style={{ fontSize: 11 }}>
+                      {rule.findRegex.slice(0, 120)}
+                    </div>
+                  </div>
+                  <Toggle
+                    checked={!rule.disabled}
+                    label={`启用预设正则 ${rule.name}`}
+                    onChange={(enabled) => togglePresetRegex(rule.id, enabled)}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </CollapsibleCard>
+
         {/* Fullscreen Focus Reader / Editor Modal */}
         {activeMod && (
           <Modal
@@ -840,6 +930,9 @@ export function PromptsTab() {
                     <Badge>
                       {enabledCount} / {preset.modules.length} 模块启用 · {formatChars(totalChars)}
                     </Badge>
+                    {(preset.regexScripts?.length ?? 0) > 0 && (
+                      <Badge tone="brand">正则 {preset.regexScripts!.length} 条</Badge>
+                    )}
                   </div>
                   {preset.description && <div className="tv3-list-sub">{preset.description}</div>}
                 </div>

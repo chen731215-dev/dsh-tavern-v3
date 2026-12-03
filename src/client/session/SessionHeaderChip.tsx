@@ -160,6 +160,7 @@ export function SessionBindingModal({
   const [draft, setDraft] = useState<BindingDraft>(EMPTY_DRAFT)
   const [baseline, setBaseline] = useState<BindingDraft | null>(null)
   const initKeyRef = useRef<string>('')
+  const userExplicitlyToggledRef = useRef<boolean>(false)
 
   // Accordion & filter UI state
   const [expandedWbIds, setExpandedWbIds] = useState<Record<string, boolean>>({})
@@ -178,6 +179,9 @@ export function SessionBindingModal({
     if (!sessionOrRevChanged && baseline && !isSameDraft(draft, baseline)) {
       initKeyRef.current = key
       return
+    }
+    if (!initKeyRef.current.startsWith(`${detail.sessionId}:`)) {
+      userExplicitlyToggledRef.current = false
     }
     const next = buildDraftFromDetail(detail, bootstrap)
     initKeyRef.current = key
@@ -225,6 +229,8 @@ export function SessionBindingModal({
   }, [draft, baseline])
 
   const enabled = Boolean(detail?.binding.enabled)
+  const isUnconfiguredSession = Boolean(detail && !detail.binding.enabled && !detail.binding.updatedAt)
+  const shouldAutoEnable = (): boolean => isUnconfiguredSession && !userExplicitlyToggledRef.current
   const stats = detail?.promptPreview.stats
 
   const handleCardChange = (nextCardId: string | null) => {
@@ -240,6 +246,7 @@ export function SessionBindingModal({
       }
       return {
         ...prev,
+        enabled: nextCardId && shouldAutoEnable() ? true : prev.enabled,
         cardId: nextCardId,
         worldbookIds: nextWbIds,
       }
@@ -249,6 +256,7 @@ export function SessionBindingModal({
   const handleWritingPresetChange = (nextPresetId: string | null) => {
     setDraft((prev) => ({
       ...prev,
+      enabled: nextPresetId && shouldAutoEnable() ? true : prev.enabled,
       writingPresetId: nextPresetId,
       disabledWritingModuleIds:
         prev.writingPresetId === nextPresetId ? prev.disabledWritingModuleIds : [],
@@ -261,6 +269,7 @@ export function SessionBindingModal({
       const exists = prev.worldbookIds.includes(wbId)
       return {
         ...prev,
+        enabled: !exists && shouldAutoEnable() ? true : prev.enabled,
         worldbookIds: exists
           ? prev.worldbookIds.filter((id) => id !== wbId)
           : [...prev.worldbookIds, wbId],
@@ -426,7 +435,10 @@ export function SessionBindingModal({
                 <Toggle
                   label="在本对话启用酒馆注入与美化"
                   checked={draft.enabled}
-                  onChange={(next) => setDraft((prev) => ({ ...prev, enabled: next }))}
+                  onChange={(next) => {
+                    userExplicitlyToggledRef.current = true
+                    setDraft((prev) => ({ ...prev, enabled: next }))
+                  }}
                 />
               </div>
             </div>
@@ -466,7 +478,14 @@ export function SessionBindingModal({
                 <select
                   className="tv3-select"
                   value={draft.personaId ?? ''}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, personaId: e.target.value || null }))}
+                  onChange={(e) => {
+                    const val = e.target.value || null
+                    setDraft((prev) => ({
+                      ...prev,
+                      enabled: val && shouldAutoEnable() ? true : prev.enabled,
+                      personaId: val,
+                    }))
+                  }}
                 >
                   <option value="">（默认用户）</option>
                   {(bootstrap?.personas ?? []).map((p) => (

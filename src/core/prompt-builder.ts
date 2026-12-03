@@ -53,7 +53,28 @@ export interface PromptBuildInput {
   isZeroToolPreset?: boolean
 }
 
+function createSeededRng(seedStr: string): () => number {
+  let h = 0x811c9dc5
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  let state = (h >>> 0) || 0x9e3779b9
+  return () => {
+    state = (state + 0x6d2b79f5) | 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
 function createMacroContext(input: PromptBuildInput): MacroContext {
+  const seed = [
+    input.binding.sessionId || 'preview',
+    String(input.binding.updatedAt || 0),
+    input.binding.cardId ?? '',
+    input.binding.writingPresetId ?? '',
+  ].join(':')
   return {
     user: input.persona?.name || '用户',
     char: input.card?.name || '角色',
@@ -62,6 +83,7 @@ function createMacroContext(input: PromptBuildInput): MacroContext {
     lastCharMessage: input.lastCharMessage,
     vars: new Map<string, string>(),
     globalVars: new Map<string, string>(),
+    rng: createSeededRng(seed),
   }
 }
 

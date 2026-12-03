@@ -158,7 +158,14 @@ function normalizeRegexRule(raw: Partial<RegexRule>, existing?: RegexRule): Rege
     : existing?.placement ?? [2]
   const scopeRaw = raw.scope ?? existing?.scope ?? 'global'
   const scope: RegexRule['scope'] =
-    scopeRaw === 'display' || scopeRaw === 'card' || scopeRaw === 'global' ? scopeRaw : 'global'
+    scopeRaw === 'display' || scopeRaw === 'preset' || scopeRaw === 'card' || scopeRaw === 'global'
+      ? scopeRaw
+      : 'global'
+  const subRaw = raw.substituteRegex ?? existing?.substituteRegex
+  const substituteRegex =
+    typeof subRaw === 'number' && (subRaw === 0 || subRaw === 1 || subRaw === 2)
+      ? subRaw
+      : undefined
 
   return {
     id: raw.id || existing?.id || makeId('rx'),
@@ -178,6 +185,7 @@ function normalizeRegexRule(raw: Partial<RegexRule>, existing?: RegexRule): Rege
     promptOnly: raw.promptOnly !== undefined ? raw.promptOnly === true : existing?.promptOnly === true,
     minDepth: raw.minDepth !== undefined ? raw.minDepth : existing?.minDepth ?? null,
     maxDepth: raw.maxDepth !== undefined ? raw.maxDepth : existing?.maxDepth ?? null,
+    ...(substituteRegex !== undefined ? { substituteRegex } : {}),
     scope,
   }
 }
@@ -407,11 +415,15 @@ export class LibraryStore {
 
   savePreset(preset: WritingPreset): WritingPreset {
     const list = this.listPresets()
+    const regexScripts = Array.isArray(preset.regexScripts)
+      ? preset.regexScripts.map((r) => normalizeRegexRule({ ...r, scope: 'preset' }))
+      : undefined
     const normalized: WritingPreset = {
       ...preset,
       id: preset.id || makeId('wp'),
       name: String(preset.name || '未命名写作预设').trim() || '未命名写作预设',
       modules: Array.isArray(preset.modules) ? preset.modules : [],
+      ...(regexScripts && regexScripts.length > 0 ? { regexScripts } : { regexScripts: undefined }),
       updatedAt: Date.now(),
     }
     const idx = list.findIndex((p) => p.id === normalized.id)
@@ -427,6 +439,9 @@ export class LibraryStore {
       name: String(input.name || '新建写作预设').trim() || '新建写作预设',
       description: input.description,
       modules: Array.isArray(input.modules) ? input.modules : [],
+      ...(Array.isArray(input.regexScripts) && input.regexScripts.length > 0
+        ? { regexScripts: input.regexScripts }
+        : {}),
       updatedAt: Date.now(),
     })
   }

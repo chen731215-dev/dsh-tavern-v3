@@ -7,14 +7,17 @@
  *      - `tavern:core`  (order: -900000) — full card/persona/worldbook/preset/memory/variables prompt
  *      - `tavern:nsfw`  (order: -1)      — user-owned NSFW slot (strictly OFF unless enabled & non-empty)
  *  - `registerSessionLifecycleHooks`:
- *      - `session/event` (`turn/end`)    — non-blocking background `autoSummary` trigger with reason gate,
- *                                          re-entrancy guard, failure cooldown, and disposal cancellation
+ *      - `session/created`               — automatic inheritance of binding/memory/variables on forked sessions
+ *      - `agent/inbox/claimed`           — captures current turn's pending user text before `systemPrompt.assemble`
+ *      - `agent/pre-step`                — sets `startsRequestSeries: true` ONLY when binding/config changed or stale
+ *                                          system nodes accumulated (NEVER mutates `decision.messages`!)
+ *      - `session/event` (`turn/end`)    — non-blocking background `autoSummary` trigger & pending-input cleanup
  *
  * NOTE: Never mutates `agent/pre-step` `decision.messages` (which in DSH 0.2.2-rc.5 is the pending
  * inbox batch persisted into the session log).
  */
 
-import { buildSystemPrompt } from '../core/index'
+import { buildSystemPrompt, type SessionBinding, type TavernConfig } from '../core/index'
 import {
   appendPluginLog,
   extractTextBlocks,
@@ -30,10 +33,31 @@ import {
   isTavernAgentPresetId,
   resolveEffectiveBinding,
   resolveSessionResources,
+  tryInheritForkedSession,
 } from './session-resolver'
 import { summarizeSessionMemory } from './summary-service'
 
 const AUTO_SUMMARY_RETRY_COOLDOWN_MS = 60_000
+const PENDING_CLAIM_TTL_MS = 60_000
+
+interface HookRuntimeState {
+  pendingClaimedBySession: Map<string, { text: string; at: number }>
+  lastAppliedPromptStamp: Map<string, string>
+}
+
+const runtimeStateByStore = new WeakMap<SessionStore, HookRuntimeState>()
+
+function getHookRuntimeState(store: SessionStore): HookRuntimeState {
+  let state = runtimeStateByStore.get(store)
+  if (!state) {
+    state = {
+      pendingClaimedBySession: new Map(),
+      lastAppliedPromptStamp: new Map(),
+    }
+    runtimeStateByStore.set(store, state)
+  }
+  return state
+}
 
 export interface PromptHooksDeps {
   paths: TavernPaths
@@ -207,6 +231,129 @@ function gatherSessionMessages(
   return readSessionTextMessages(paths.sessionsRoot, sessionId)
 }
 
+function withPendingClaimedUserMessage(
+  messages: SessionTextMessage[],
+  runtime: HookRuntimeState,
+  sessionId: string,
+): SessionTextMessage[] {
+  const pending = runtime.pendingClaimedBySession.get(sessionId)
+  if (!pending || !pending.text) return messages
+  if (Date.now() - pending.at > PENDING_CLAIM_TTL_MS) {
+    runtime.pendingClaimedBySession.delete(sessionId)
+    return messages
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === 'user') {
+      if (messages[i]!.text === pending.text) return messages
+      break
+    }
+  }
+  const nextFloor = (messages[messages.length - 1]?.floor ?? messages.length) + 1
+  return [...messages, { role: 'user', text: pending.text, floor: nextFloor }]
+}
+
+function computeBindingPromptStamp(binding: SessionBinding, config: TavernConfig): string {
+  return JSON.stringify({
+    enabled: binding.enabled,
+    updatedAt: binding.updatedAt,
+    cardId: binding.cardId,
+    writingPresetId: binding.writingPresetId,
+    personaId: binding.personaId,
+    worldbookIds: binding.worldbookIds,
+    disabledWritingModuleIds: binding.disabledWritingModuleIds,
+    disabledWorldbookEntryIds: binding.disabledWorldbookEntryIds,
+    worldbookMode: binding.worldbookMode,
+    authorNote: binding.authorNote,
+    nsfwEnabled: config.nsfwEnabled,
+    nsfwPrompt: config.nsfwPrompt,
+    extraPrompt: config.extraPrompt,
+    antiClicheEnabled: config.antiClicheEnabled,
+    bannedWords: config.bannedWords,
+    restrictCodingTools: config.restrictCodingTools,
+    injectVariablesToPrompt: config.injectVariablesToPrompt,
+  })
+}
+
+function inspectExistingSystemNodes(sessionObj: Record<string, unknown> | null): {
+  total: number
+  nonEmpty: number
+  latestTime: number
+} {
+  if (!sessionObj) return { total: 0, nonEmpty: 0, latestTime: 0 }
+
+  const recordInfo = (ev: unknown): { nonEmpty: boolean; time: number } | null => {
+    if (!isPlainObject(ev) || ev.type !== 'system/message') return null
+    const data = isPlainObject(ev.data) ? ev.data : null
+    const msg = data && isPlainObject(data.message) ? data.message : null
+    const text = extractTextBlocks(msg?.content)
+    const time = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
+    return { nonEmpty: text.length > 0, time }
+  }
+
+  const surface = isPlainObject(sessionObj.surface) ? sessionObj.surface : null
+  const surfaceNodes = surface && Array.isArray(surface.nodes) ? surface.nodes : null
+  if (surfaceNodes && typeof sessionObj.eventAt === 'function') {
+    let total = 0
+    let nonEmpty = 0
+    let latestTime = 0
+    for (const seq of surfaceNodes) {
+      try {
+        const info = recordInfo((sessionObj.eventAt as (s: unknown) => unknown)(seq))
+        if (!info) continue
+        total++
+        if (info.nonEmpty) nonEmpty++
+        if (info.time > latestTime) latestTime = info.time
+      } catch {
+        // ignore lookup failure
+      }
+    }
+    return { total, nonEmpty, latestTime }
+  }
+
+  const evList =
+    typeof sessionObj.snapshotEvents === 'function'
+      ? (() => {
+          try {
+            const res = (sessionObj.snapshotEvents as () => unknown)()
+            return Array.isArray(res) ? res : []
+          } catch {
+            return []
+          }
+        })()
+      : Array.isArray(sessionObj.events)
+        ? sessionObj.events
+        : Array.isArray(sessionObj.log)
+          ? sessionObj.log
+          : []
+
+  const surviving = new Map<number, { nonEmpty: boolean; time: number }>()
+  let syntheticSeq = 1
+  for (const ev of evList) {
+    const info = recordInfo(ev)
+    if (!info || !isPlainObject(ev)) continue
+    const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : -syntheticSeq++
+    const op = ev.surfaceOp
+    if (isPlainObject(op) && op.op === 'replace') {
+      const start = typeof op.startSeq === 'number' ? op.startSeq : seq
+      const end = typeof op.endSeq === 'number' ? op.endSeq : start
+      for (const existingSeq of Array.from(surviving.keys())) {
+        if (existingSeq >= start && existingSeq <= end) {
+          surviving.delete(existingSeq)
+        }
+      }
+    }
+    surviving.set(seq, info)
+  }
+
+  let nonEmpty = 0
+  let latestTime = 0
+  for (const info of surviving.values()) {
+    if (info.nonEmpty) nonEmpty++
+    if (info.time > latestTime) latestTime = info.time
+  }
+  return { total: surviving.size, nonEmpty, latestTime }
+}
+
 function extractLastMessages(messages: SessionTextMessage[]): {
   lastUserMessage: string
   lastCharMessage: string
@@ -265,6 +412,7 @@ function isSummarizableTurnEndReason(reason: unknown): boolean {
  */
 export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => void {
   const { paths, libraryStore, sessionStore } = deps
+  const runtime = getHookRuntimeState(sessionStore)
   const disposers: Array<() => void> = []
 
   const systemPrompt = getCtxService<SystemPromptServiceLike>(ctx, 'systemPrompt')
@@ -292,7 +440,8 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
 
               const config = libraryStore.getConfig()
               const resources = resolveSessionResources(binding, libraryStore)
-              const messages = gatherSessionMessages(ctx, paths, sessionId, sessionObj)
+              const historyMessages = gatherSessionMessages(ctx, paths, sessionId, sessionObj)
+              const messages = withPendingClaimedUserMessage(historyMessages, runtime, sessionId)
               const { lastUserMessage, lastCharMessage } = extractLastMessages(messages)
               const recentText = messages
                 .slice(-12)
@@ -356,7 +505,8 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
               if (!config.nsfwEnabled || !config.nsfwPrompt.trim()) return ''
 
               const resources = resolveSessionResources(binding, libraryStore)
-              const messages = gatherSessionMessages(ctx, paths, sessionId, sessionObj)
+              const historyMessages = gatherSessionMessages(ctx, paths, sessionId, sessionObj)
+              const messages = withPendingClaimedUserMessage(historyMessages, runtime, sessionId)
               const { lastUserMessage, lastCharMessage } = extractLastMessages(messages)
               const assembled = buildSystemPrompt({
                 card: resources.card,
@@ -397,18 +547,15 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
 }
 
 /**
- * Register session lifecycle hooks (`session/event` `turn/end` background auto-summary) directly on
- * the host context, independent of optional `systemPrompt` injection.
- *
- * Guarantees:
- *  - Gates `turn/end` strictly on `!reason || reason.kind === 'completed' || reason.kind === 'max-tokens'`
- *  - Best-effort flushes `ctx.sessions.flush(subjectObj)` before reading on-disk messages so floor
- *    numbering aligns 100% with `summary-service.ts` even after DSH compaction
- *  - Enforces per-session re-entrancy guard + 60s failure retry cooldown
- *  - Aborts in-flight summary tasks on disposal and never persists after plugin unload
+ * Register session & agent lifecycle hooks directly on the host context:
+ *  - `session/created`: inherits binding/memory/variables on newly forked sessions
+ *  - `agent/inbox/claimed`: captures current turn's pending user message for immediate keyword triggering
+ *  - `agent/pre-step`: signals `startsRequestSeries: true` on binding/config updates (never mutates messages)
+ *  - `session/event` (`turn/end`): cleans up pending turn text & runs non-blocking background `autoSummary`
  */
 export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDeps): () => void {
   const { paths, libraryStore, sessionStore } = deps
+  const runtime = getHookRuntimeState(sessionStore)
   const disposers: Array<() => void> = []
   const inFlightSummaries = new Set<string>()
   const activeControllers = new Map<string, AbortController>()
@@ -417,6 +564,160 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
 
   const eventCtx = ctx as EventContextLike | null
   if (eventCtx && typeof eventCtx.on === 'function') {
+    // A. Auto-inherit binding/memory/variables immediately when DSH forks a seeded session
+    disposers.push(
+      safeRegister(paths, 'event:session/created', () =>
+        eventCtx.on!('session/created', (session: unknown) => {
+          if (disposed || !isPlainObject(session)) return
+          try {
+            const header = isPlainObject(session.header) ? session.header : null
+            const isSeeded = header?.isSeeded === true || session.isSeeded === true
+            const sid =
+              typeof session.id === 'string' && session.id.trim()
+                ? session.id.trim()
+                : typeof header?.id === 'string'
+                  ? header.id.trim()
+                  : ''
+            if (!isSeeded || !sid) return
+            const inherited = tryInheritForkedSession(
+              ctx,
+              paths,
+              sessionStore,
+              libraryStore,
+              sid,
+              session,
+            )
+            if (inherited) {
+              appendPluginLog(
+                paths,
+                'INFO',
+                `Inherited Tavern binding/state onto forked session ${sid} (card=${inherited.cardId ?? 'none'})`,
+              )
+            }
+          } catch (err) {
+            appendPluginLog(paths, 'WARN', 'session/created fork inheritance check failed', err)
+          }
+        }),
+      ),
+    )
+
+    // B. Capture claimed user input BEFORE systemPrompt.assemble() so worldbook keywords trigger on the exact turn
+    disposers.push(
+      safeRegister(paths, 'event:agent/inbox/claimed', () =>
+        eventCtx.on!('agent/inbox/claimed', (arg: unknown) => {
+          if (disposed || !isPlainObject(arg)) return
+          try {
+            const agentObj = isPlainObject(arg.agent) ? arg.agent : null
+            const sessionObj =
+              agentObj && isPlainObject(agentObj.session) ? agentObj.session : null
+            const header =
+              sessionObj && isPlainObject(sessionObj.header) ? sessionObj.header : null
+            const sidRaw = sessionObj?.id ?? header?.id ?? agentObj?.id ?? arg.sessionId ?? ''
+            const sessionId = typeof sidRaw === 'string' ? sidRaw.trim() : ''
+            if (!sessionId) return
+
+            const msg = isPlainObject(arg.message) ? arg.message : null
+            if (!msg) return
+            const source = isPlainObject(msg.source) ? msg.source : null
+            const sourceKind = typeof source?.kind === 'string' ? source.kind : ''
+            if (
+              sourceKind === 'runtime-context' ||
+              sourceKind === 'time-context' ||
+              sourceKind === 'skill-catalog'
+            ) {
+              return
+            }
+
+            const text = extractTextBlocks(msg.content)
+            if (text) {
+              runtime.pendingClaimedBySession.set(sessionId, { text, at: Date.now() })
+            }
+          } catch {
+            // Non-fatal
+          }
+        }),
+      ),
+    )
+
+    // C. Request a fresh request series (replacing node-0 system prompt) ONLY when Tavern binding/config changed
+    //    or duplicate in-history system nodes exist. Strictly NEVER mutates `decision.messages`!
+    disposers.push(
+      safeRegister(paths, 'event:agent/pre-step', () =>
+        eventCtx.on!('agent/pre-step', async (stepCtx: unknown, next?: unknown) => {
+          const invokeNext =
+            typeof next === 'function'
+              ? (next as () => Promise<unknown>)
+              : async () => ({ kind: 'enter', messages: [] })
+
+          if (disposed || !isPlainObject(stepCtx)) {
+            return invokeNext()
+          }
+
+          let needsRebaseline = false
+          try {
+            const { sessionId, parentSessionId, sessionObj } =
+              extractSessionIdsFromContext(stepCtx)
+            if (sessionId) {
+              if (Array.isArray(stepCtx.messages) && !runtime.pendingClaimedBySession.has(sessionId)) {
+                for (let i = stepCtx.messages.length - 1; i >= 0; i--) {
+                  const m = stepCtx.messages[i]
+                  if (!isPlainObject(m)) continue
+                  const src = isPlainObject(m.source) ? m.source : null
+                  const sk = typeof src?.kind === 'string' ? src.kind : ''
+                  if (
+                    sk === 'runtime-context' ||
+                    sk === 'time-context' ||
+                    sk === 'skill-catalog'
+                  ) {
+                    continue
+                  }
+                  const txt = extractTextBlocks(m.content)
+                  if (txt) {
+                    runtime.pendingClaimedBySession.set(sessionId, { text: txt, at: Date.now() })
+                    break
+                  }
+                }
+              }
+
+              const binding = resolveEffectiveBinding(
+                ctx,
+                paths,
+                sessionStore,
+                libraryStore,
+                sessionId,
+                parentSessionId,
+              )
+              const config = libraryStore.getConfig()
+              const stamp = computeBindingPromptStamp(binding, config)
+              const prevStamp = runtime.lastAppliedPromptStamp.get(sessionId)
+              const sysInfo = inspectExistingSystemNodes(sessionObj)
+
+              if (
+                sysInfo.total > 0 &&
+                ((prevStamp !== undefined && prevStamp !== stamp) ||
+                  (prevStamp === undefined &&
+                    binding.updatedAt > 0 &&
+                    binding.updatedAt > sysInfo.latestTime) ||
+                  (binding.enabled && sysInfo.nonEmpty >= 2))
+              ) {
+                needsRebaseline = true
+              }
+
+              runtime.lastAppliedPromptStamp.set(sessionId, stamp)
+            }
+          } catch (err) {
+            appendPluginLog(paths, 'WARN', 'agent/pre-step prompt-stamp check failed', err)
+          }
+
+          const decision = await invokeNext()
+          if (needsRebaseline && isPlainObject(decision) && decision.kind === 'enter') {
+            return { ...decision, startsRequestSeries: true }
+          }
+          return decision
+        }),
+      ),
+    )
+
     disposers.push(
       safeRegister(paths, 'event:session/event', () =>
         eventCtx.on!('session/event', (arg1: unknown, arg2?: unknown) => {
@@ -439,9 +740,6 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
             if (!eventObj || eventObj.type !== 'turn/end') return
 
             const eventData = isPlainObject(eventObj.data) ? eventObj.data : null
-            const rawReason = eventData?.reason ?? eventObj.reason
-            if (!isSummarizableTurnEndReason(rawReason)) return
-
             const subjectHeader =
               subjectObj && isPlainObject(subjectObj.header) ? subjectObj.header : null
             const sidRaw =
@@ -452,6 +750,11 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
               ''
             const sessionId = typeof sidRaw === 'string' ? sidRaw.trim() : ''
             if (!sessionId) return
+
+            runtime.pendingClaimedBySession.delete(sessionId)
+
+            const rawReason = eventData?.reason ?? eventObj.reason
+            if (!isSummarizableTurnEndReason(rawReason)) return
 
             if (inFlightSummaries.has(sessionId)) return
 

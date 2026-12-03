@@ -125,8 +125,9 @@ export function startTavernObserver(): () => void {
 
     pruneDisconnectedDecorations()
     const targets = collectMessageTargets(document)
-    for (const el of targets) {
-      decorateMessageElement(el, detail)
+    for (let i = 0; i < targets.length; i++) {
+      const depth = (targets.length - 1 - i) * 2
+      decorateMessageElement(targets[i]!, detail, depth)
     }
   }
 
@@ -185,7 +186,7 @@ export function startTavernObserver(): () => void {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['data-streaming', 'class', 'hidden'],
+    attributeFilter: ['data-streaming', 'class', 'hidden', 'data-turn-process-hidden'],
   })
 
   const unsubStore = tavernStore.subscribe(() => {

@@ -5,7 +5,8 @@
  * completely separate from DSH Agent Presets.
  */
 
-import type { WritingModule, WritingPreset } from './types'
+import type { RegexRule, WritingModule, WritingPreset } from './types'
+import { parseStRegexScripts } from './card-parser'
 
 const PRESERVED_SLOTS = new Set([
   'worldInfoBefore',
@@ -41,6 +42,19 @@ interface StOrderBlock {
   order?: Array<{ identifier?: string; enabled?: boolean }>
 }
 
+function extractPresetRegexScripts(obj: Record<string, unknown>): RegexRule[] {
+  const ext =
+    obj.extensions && typeof obj.extensions === 'object' && !Array.isArray(obj.extensions)
+      ? (obj.extensions as Record<string, unknown>)
+      : null
+  const raw =
+    ext?.regex_scripts ??
+    ext?.regexScripts ??
+    obj.regex_scripts ??
+    obj.regexScripts
+  return parseStRegexScripts(raw, 'preset', 'preset-rx')
+}
+
 export function isStChatPreset(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object') return false
   const obj = raw as Record<string, unknown>
@@ -61,6 +75,7 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
 
   const obj = raw as Record<string, unknown>
   const presetName = String(obj.name || fallbackName).trim() || fallbackName
+  const regexScripts = extractPresetRegexScripts(obj)
 
   // Native v3 / tavern-v2 pack shape: { name, modules: [...] }
   if (Array.isArray(obj.modules)) {
@@ -83,6 +98,7 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
       name: presetName,
       modules,
       ...(slotOrder && slotOrder.length > 0 ? { slotOrder } : {}),
+      ...(regexScripts.length > 0 ? { regexScripts } : {}),
       updatedAt: now,
     }
   }
@@ -166,12 +182,14 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
     }
   }
 
+  const rxNote = regexScripts.length > 0 ? `，正则 ${regexScripts.length} 条` : ''
   return {
     id,
     name: presetName,
-    description: `导入自 ST 预设（共 ${modules.length} 条模块，${modules.filter((m) => m.enabled).length} 条启用）`,
+    description: `导入自 ST 预设（共 ${modules.length} 条模块，${modules.filter((m) => m.enabled).length} 条启用${rxNote}）`,
     modules,
     ...(seenSlots.size > 0 ? { slotOrder } : {}),
+    ...(regexScripts.length > 0 ? { regexScripts } : {}),
     updatedAt: now,
   }
 }

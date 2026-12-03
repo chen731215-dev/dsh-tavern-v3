@@ -182,6 +182,63 @@ export class SessionStore {
     }
   }
 
+  listBoundSessionIds(): string[] {
+    try {
+      if (!fs.existsSync(this.paths.sessionsDir)) return []
+      const entries = fs.readdirSync(this.paths.sessionsDir, { withFileTypes: true })
+      const out: string[] = []
+      const seen = new Set<string>()
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue
+        const bFile = path.join(this.paths.sessionsDir, ent.name, 'binding.json')
+        if (!fs.existsSync(bFile)) continue
+        const raw = readJsonSafe<unknown>(bFile, null)
+        const sid =
+          isPlainObject(raw) && typeof raw.sessionId === 'string' && raw.sessionId.trim()
+            ? raw.sessionId.trim()
+            : ent.name
+        if (sid && !seen.has(sid)) {
+          seen.add(sid)
+          out.push(sid)
+        }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  hasVariables(sid: string): boolean {
+    try {
+      return fs.existsSync(this.variablesFile(sid))
+    } catch {
+      return false
+    }
+  }
+
+  hasMemory(sid: string): boolean {
+    try {
+      return fs.existsSync(this.memoryFile(sid))
+    } catch {
+      return false
+    }
+  }
+
+  cloneMemoryFrom(targetSid: string, sourceSid: string): SessionMemory | null {
+    if (!targetSid || !sourceSid || targetSid === sourceSid) return null
+    if (this.hasMemory(targetSid) || !this.hasMemory(sourceSid)) return null
+    const src = this.getMemory(sourceSid)
+    if (src.items.length === 0 && src.lastSummarizedFloor === 0) return null
+    const cloned: SessionMemory = {
+      sessionId: targetSid,
+      items: src.items.map((item) => ({ ...item })),
+      lastSummarizedFloor: src.lastSummarizedFloor,
+      updatedAt: Date.now(),
+    }
+    writeJsonAtomic(this.memoryFile(targetSid), cloned)
+    return cloned
+  }
+
   getBinding(sid: string, defaults?: Partial<SessionBinding>): SessionBinding {
     const file = this.bindingFile(sid)
     if (!fs.existsSync(file)) {

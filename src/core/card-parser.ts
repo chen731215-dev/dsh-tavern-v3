@@ -203,11 +203,14 @@ function extractHelperScripts(extensions: Record<string, unknown>): HelperScript
   return out
 }
 
-function extractRegexScripts(extensions: Record<string, unknown>): RegexRule[] {
-  const raw = extensions.regex_scripts ?? extensions.regexScripts
-  if (!Array.isArray(raw)) return []
+export function parseStRegexScripts(
+  rawList: unknown,
+  scope: 'card' | 'preset' = 'card',
+  idPrefix = 'card-rx',
+): RegexRule[] {
+  if (!Array.isArray(rawList)) return []
   const out: RegexRule[] = []
-  raw.forEach((item, idx) => {
+  rawList.forEach((item, idx) => {
     if (!item || typeof item !== 'object') return
     const r = item as Record<string, unknown>
     const findRegex = typeof r.findRegex === 'string' ? r.findRegex : ''
@@ -215,9 +218,10 @@ function extractRegexScripts(extensions: Record<string, unknown>): RegexRule[] {
     const placement = Array.isArray(r.placement)
       ? r.placement.map(Number).filter((n) => n === 1 || n === 2)
       : [2]
+    const subNum = Number(r.substituteRegex)
     out.push({
-      id: String(r.id || `card-rx-${idx + 1}`),
-      name: String(r.scriptName || r.name || `卡正则 ${idx + 1}`).trim(),
+      id: String(r.id || `${idPrefix}-${idx + 1}`),
+      name: String(r.scriptName || r.name || `${scope === 'preset' ? '预设' : '卡'}正则 ${idx + 1}`).trim(),
       findRegex,
       replaceString: typeof r.replaceString === 'string' ? r.replaceString : '',
       trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings.map(String) : undefined,
@@ -227,10 +231,18 @@ function extractRegexScripts(extensions: Record<string, unknown>): RegexRule[] {
       promptOnly: r.promptOnly === true,
       minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
       maxDepth: typeof r.maxDepth === 'number' ? r.maxDepth : null,
-      scope: 'card',
+      ...(Number.isFinite(subNum) && (subNum === 0 || subNum === 1 || subNum === 2)
+        ? { substituteRegex: subNum }
+        : {}),
+      scope,
     })
   })
   return out
+}
+
+function extractRegexScripts(extensions: Record<string, unknown>): RegexRule[] {
+  const raw = extensions.regex_scripts ?? extensions.regexScripts
+  return parseStRegexScripts(raw, 'card', 'card-rx')
 }
 
 function collectAlternateGreetings(data: Record<string, unknown>, firstMessage: string): string[] {

@@ -18,11 +18,29 @@ export interface RegexApplyOptions {
   macros?: MacroContext
 }
 
+export type HtmlDialect = 'document' | 'fragment' | 'media' | 'details' | 'text'
+
+export interface RenderedRegexArtifact {
+  ruleId: string
+  ruleName: string
+  dialect: Exclude<HtmlDialect, 'text'>
+  html: string
+  matchedText: string
+  position: 'top' | 'bottom'
+}
+
+export interface HiddenRegexMatch {
+  ruleId: string
+  matchedText: string
+}
+
 export interface RegexApplyResult {
   text: string
   appliedCount: number
   appliedIds: string[]
   statusBarHtml: string | null
+  renderedArtifacts: RenderedRegexArtifact[]
+  hiddenMatches: HiddenRegexMatch[]
 }
 
 /** Built-in default display rule: decode literal \uXXXX escapes in display text. */
@@ -40,23 +58,62 @@ export const DEFAULT_DISPLAY_RULES: RegexRule[] = [
   },
 ]
 
+function sanitizeRegexMacro(value: string): string {
+  return String(value || '').replace(/[\n\r\t\v\f\0.^$*+?{}[\]\\/|()]/g, (s) => {
+    switch (s) {
+      case '\n':
+        return '\\n'
+      case '\r':
+        return '\\r'
+      case '\t':
+        return '\\t'
+      case '\v':
+        return '\\v'
+      case '\f':
+        return '\\f'
+      case '\0':
+        return '\\0'
+      default:
+        return '\\' + s
+    }
+  })
+}
+
+function buildFindMacros(macros: MacroContext, escaped: boolean): MacroContext {
+  if (!escaped) return macros
+  return {
+    ...macros,
+    user: macros.user !== undefined ? sanitizeRegexMacro(macros.user) : undefined,
+    char: macros.char !== undefined ? sanitizeRegexMacro(macros.char) : undefined,
+    persona: macros.persona !== undefined ? sanitizeRegexMacro(macros.persona) : undefined,
+    lastUserMessage:
+      macros.lastUserMessage !== undefined ? sanitizeRegexMacro(macros.lastUserMessage) : undefined,
+    lastCharMessage:
+      macros.lastCharMessage !== undefined ? sanitizeRegexMacro(macros.lastCharMessage) : undefined,
+  }
+}
+
 /**
  * Parse a regex pattern written either as `/pattern/flags` or bare `pattern`.
- * Always ensures `g` flag (aligned with tavern/muv-engine convention) and drops
- * invalid patterns safely without throwing.
+ * Supports ST `substituteRegex` (1=RAW, 2=ESCAPED), always ensures `g` flag
+ * (aligned with tavern/muv-engine convention), and drops invalid patterns safely.
  */
-export function compileRegexPattern(raw: string): RegExp | null {
+export function compileRegexPattern(
+  raw: string,
+  substituteRegex?: number,
+  macros?: MacroContext,
+): RegExp | null {
   const s = String(raw || '').trim()
   if (!s) return null
   try {
     const slashMatch = /^\/([\s\S]*)\/([dgimsuvy]*)$/.exec(s)
-    if (slashMatch) {
-      const pattern = slashMatch[1] ?? ''
-      let flags = slashMatch[2] ?? ''
-      if (!flags.includes('g')) flags += 'g'
-      return new RegExp(pattern, flags)
+    let pattern = slashMatch ? (slashMatch[1] ?? '') : s
+    let flags = slashMatch ? (slashMatch[2] ?? '') : ''
+    if ((substituteRegex === 1 || substituteRegex === 2) && macros) {
+      pattern = expandMacros(pattern, buildFindMacros(macros, substituteRegex === 2))
     }
-    return new RegExp(s, 'g')
+    if (!flags.includes('g')) flags += 'g'
+    return new RegExp(pattern, flags)
   } catch {
     return null
   }
@@ -147,17 +204,28 @@ function buildReplacement(
   })
 }
 
+const FENCE_UNWRAP_RE = /^```(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)```$/i
+
+export function unwrapHtmlFence(raw: string): string {
+  const s = String(raw || '').trim()
+  const m = FENCE_UNWRAP_RE.exec(s)
+  return m?.[1] ? m[1].trim() : s
+}
+
 /**
- * Detect whether a string contains a complete HTML document (including fenced ```html blocks)
- * suitable for sandboxed HUD rendering.
+ * Detect whether a string contains a complete HTML document (including fenced ```html
+ * or bare ``` HTML blocks) suitable for sandboxed HUD rendering.
  */
 export function extractHtmlDocument(text: string): string | null {
   if (!text) return null
-  const fence = /```html\s*\n([\s\S]*?)```/i.exec(text)
-  if (fence && fence[1]) {
-    const inner = fence[1].trim()
-    if (/<!doctype\s+html|<html\b|<style\b|<script\b/i.test(inner)) {
-      return inner
+  const fenceRe = /```(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)```/gi
+  let fence: RegExpExecArray | null
+  while ((fence = fenceRe.exec(text)) !== null) {
+    if (fence[1]) {
+      const inner = fence[1].trim()
+      if (/<!doctype\s+html|<html\b|<style\b|<script\b/i.test(inner)) {
+        return inner
+      }
     }
   }
   const trimmed = text.trim()
@@ -167,8 +235,16 @@ export function extractHtmlDocument(text: string): string | null {
   return null
 }
 
+function classifyArtifactPosition(rule: RegexRule, matchedText: string): 'top' | 'bottom' {
+  const sig = `${rule.name || ''}\n${rule.findRegex || ''}\n${matchedText.slice(0, 120)}`
+  if (/(?:think_nya|thinking|<think\b|思维链|draft_notes|\bcot\b)/i.test(sig)) {
+    return 'top'
+  }
+  return 'bottom'
+}
+
 /**
- * Apply an ordered list of RegexRules (typically global rules followed by active card scripts).
+ * Apply an ordered list of RegexRules (typically global rules followed by active preset/card scripts).
  */
 export function applyRegexRules(
   input: string,
@@ -179,17 +255,22 @@ export function applyRegexRules(
   let appliedCount = 0
   const appliedIds: string[] = []
   let statusBarHtml: string | null = null
+  const renderedArtifacts: RenderedRegexArtifact[] = []
+  const seenArtifactHtml = new Set<string>()
+  const hiddenMatches: HiddenRegexMatch[] = []
 
   if (!text || !Array.isArray(rules) || rules.length === 0) {
-    return { text, appliedCount, appliedIds, statusBarHtml }
+    return { text, appliedCount, appliedIds, statusBarHtml, renderedArtifacts, hiddenMatches }
   }
 
   for (const rule of rules) {
     if (!shouldRunRule(rule, opts)) continue
-    const re = compileRegexPattern(rule.findRegex)
+    const re = compileRegexPattern(rule.findRegex, rule.substituteRegex, opts.macros)
     if (!re) continue
 
     let matched = false
+    const ruleArtifacts: RenderedRegexArtifact[] = []
+    const ruleHidden: HiddenRegexMatch[] = []
     const next = text.replace(re, (...args: unknown[]) => {
       matched = true
       const fullMatch = String(args[0] ?? '')
@@ -202,7 +283,7 @@ export function applyRegexRules(
         captures.push(typeof cap === 'string' ? cap : undefined)
       }
       const named = hasNamed ? (lastArg as Record<string, string | undefined>) : undefined
-      return buildReplacement(
+      const rep = buildReplacement(
         String(rule.replaceString ?? ''),
         fullMatch,
         captures,
@@ -210,23 +291,55 @@ export function applyRegexRules(
         rule.trimStrings,
         opts.macros,
       )
+
+      if (fullMatch.trim().length > 0 && rep !== fullMatch) {
+        const dialect = detectHtmlDialect(rep)
+        if (dialect !== 'text') {
+          const unwrapped = unwrapHtmlFence(rep)
+          ruleArtifacts.push({
+            ruleId: rule.id,
+            ruleName: rule.name,
+            dialect,
+            html: unwrapped,
+            matchedText: fullMatch,
+            position: classifyArtifactPosition(rule, fullMatch),
+          })
+          ruleHidden.push({ ruleId: rule.id, matchedText: fullMatch })
+        } else if (rep.trim() === '') {
+          ruleHidden.push({ ruleId: rule.id, matchedText: fullMatch })
+        }
+      }
+
+      return rep
     })
 
     if (matched && next !== text) {
       text = next
       appliedCount++
       appliedIds.push(rule.id)
-      const doc = extractHtmlDocument(text)
-      if (doc) statusBarHtml = doc
+      for (const art of ruleArtifacts) {
+        if (!seenArtifactHtml.has(art.html)) {
+          seenArtifactHtml.add(art.html)
+          renderedArtifacts.push(art)
+        }
+        if (art.dialect === 'document' || /StatusPlaceHolderImpl/i.test(rule.findRegex)) {
+          statusBarHtml = art.html
+        }
+      }
+      for (const h of ruleHidden) {
+        hiddenMatches.push(h)
+      }
+      if (!statusBarHtml) {
+        const doc = extractHtmlDocument(text)
+        if (doc) statusBarHtml = doc
+      }
     }
   }
 
-  return { text, appliedCount, appliedIds, statusBarHtml }
+  return { text, appliedCount, appliedIds, statusBarHtml, renderedArtifacts, hiddenMatches }
 }
 
 // ── Rendering Dialect Classification ─────────────────────────────────────────
-
-export type HtmlDialect = 'document' | 'fragment' | 'media' | 'details' | 'text'
 
 export const MEDIA_MAX_CHARS = 2400
 
@@ -242,8 +355,8 @@ export function detectHtmlDialect(raw: string): HtmlDialect {
   const s = String(raw || '').trim()
   if (!s) return 'text'
 
-  // Unwrap optional ```html fence for detection
-  const unwrapped = /^```html\s*\n([\s\S]*?)```$/i.exec(s)?.[1]?.trim() ?? s
+  // Unwrap optional ```html or bare ``` HTML fence for detection
+  const unwrapped = unwrapHtmlFence(s)
 
   if (/^(?:<!doctype\s+html|<html\b)/i.test(unwrapped)) {
     return 'document'

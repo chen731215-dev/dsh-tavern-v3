@@ -9,7 +9,7 @@
 
 // ── Regex & Scripts ──────────────────────────────────────────────────────────
 
-export type RegexScope = 'global' | 'display' | 'card'
+export type RegexScope = 'global' | 'display' | 'preset' | 'card'
 
 export interface RegexRule {
   id: string
@@ -24,6 +24,8 @@ export interface RegexRule {
   promptOnly?: boolean
   minDepth?: number | null
   maxDepth?: number | null
+  /** 0 = NONE, 1 = RAW macro sub in findRegex, 2 = ESCAPED macro sub in findRegex */
+  substituteRegex?: number
   scope?: RegexScope
 }
 
@@ -123,6 +125,8 @@ export interface WritingPreset {
   modules: WritingModule[]
   /** Optional ST structural slot order (module IDs interleaved with `@slot:charDescription`, `@slot:worldInfoBefore`, etc.) */
   slotOrder?: string[]
+  /** Preserved SillyTavern preset `extensions.regex_scripts` */
+  regexScripts?: RegexRule[]
   updatedAt: number
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-tavern",
-  "version": "3.0.2",
+  "version": "3.1.0",
   "description": "All-in-one DeepSeek Harness Tavern suite (formerly dsh-tavern + dsh-muv-engine + dsh-muv-table): character cards, worldbooks, writing presets, personas, unified regex/HUD sandbox, MUV/ERA variable tables, and memory summaries.",
   "type": "module",
   "license": "PolyForm-Noncommercial-Copyleft-1.0.0",

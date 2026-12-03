@@ -35,6 +35,113 @@ export interface SessionTextMessage {
   floor: number
 }
 
+export interface SessionForkProfile {
+  isSeeded: boolean
+  inheritedCount: number
+  anchorSignature: string
+  eventKeys: string[]
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
+/**
+ * Build a deterministic prefix fingerprint from DSH session events so forked sessions
+ * (which copy the parent prefix and mark `session/end-seed { inherited: true }`)
+ * can reliably locate their parent session even when `parentSessionId` is absent.
+ */
+export function buildForkProfileFromEvents(
+  events: readonly Record<string, unknown>[],
+  headerIsSeeded = false,
+  inheritedEventCountHint?: number,
+): SessionForkProfile | null {
+  let isSeeded = Boolean(headerIsSeeded)
+  let inheritedEndKeyCount = -1
+  const eventKeys: string[] = []
+
+  for (const ev of events) {
+    if (!isPlainRecord(ev)) continue
+    const type = typeof ev.type === 'string' ? ev.type : ''
+    if (type === 'session' || type === 'session/header') {
+      if (ev.isSeeded === true || (isPlainRecord(ev.header) && ev.header.isSeeded === true)) {
+        isSeeded = true
+      }
+      continue
+    }
+
+    if (type === 'session/end-seed') {
+      const data = isPlainRecord(ev.data) ? ev.data : null
+      if (data?.inherited === true) {
+        isSeeded = true
+        inheritedEndKeyCount = eventKeys.length
+      }
+      continue
+    }
+
+    if (typeof ev.seq === 'number' && Number.isFinite(ev.seq)) {
+      const timePart = typeof ev.time === 'number' && Number.isFinite(ev.time) ? String(ev.time) : ''
+      eventKeys.push(`${ev.seq}:${type}:${timePart}`)
+    }
+  }
+
+  if (eventKeys.length === 0) return null
+
+  const hint =
+    typeof inheritedEventCountHint === 'number' &&
+    Number.isFinite(inheritedEventCountHint) &&
+    inheritedEventCountHint > 0
+      ? Math.floor(inheritedEventCountHint)
+      : 0
+  const effectiveInherited = Math.max(inheritedEndKeyCount > 0 ? inheritedEndKeyCount : 0, hint)
+  const inheritedCount =
+    isSeeded && effectiveInherited > 0 ? Math.min(effectiveInherited, eventKeys.length) : eventKeys.length
+
+  return {
+    isSeeded,
+    inheritedCount,
+    anchorSignature: eventKeys.slice(0, 3).join('|'),
+    eventKeys,
+  }
+}
+
+/**
+ * Read a session's fork prefix profile from a live DSH Session object if available,
+ * falling back to its read-only on-disk `session.vN.jsonl[.zstd]` log.
+ */
+export function readSessionForkProfile(
+  sessionsRoot: string,
+  sessionId: string,
+  liveSession?: Record<string, unknown> | null,
+): SessionForkProfile | null {
+  if (liveSession && typeof liveSession.snapshotEvents === 'function') {
+    try {
+      const raw = (liveSession.snapshotEvents as () => unknown)()
+      if (Array.isArray(raw)) {
+        const header = isPlainRecord(liveSession.header) ? liveSession.header : null
+        const headerIsSeeded = header?.isSeeded === true
+        const inheritedHint =
+          typeof liveSession.inheritedEventCount === 'number'
+            ? liveSession.inheritedEventCount
+            : undefined
+        const profile = buildForkProfileFromEvents(
+          raw as Record<string, unknown>[],
+          headerIsSeeded,
+          inheritedHint,
+        )
+        if (profile) return profile
+      }
+    } catch {
+      // Fall back to on-disk session log
+    }
+  }
+
+  const filePath = findSessionLogFile(sessionsRoot, sessionId)
+  if (!filePath) return null
+  const events = readSessionEvents(filePath)
+  return buildForkProfileFromEvents(events)
+}
+
 /** Return candidate directory names for a session ID (both `session-<id>` and bare `<id>`). */
 export function sessionIdCandidates(sessionId: string): string[] {
   const sid = String(sessionId || '').trim()

@@ -8,10 +8,9 @@
  *  - Idempotent via FNV-1a signature (`data-tv3-sig`) computed over original unmodified text.
  *  - Silently extracts MVU/ERA/JSONPatch variable directives once per message signature.
  *  - Safe non-destructive pure-text display regex pass on Text nodes (zero raw HTML injection).
- *  - Non-destructive raw directive folding via `data-tv3-folded="1"` + collapsible trailer toggle pill.
- *  - Routes HTML dialects safely: document/fragment -> sandbox HUD, media -> safe DOM,
- *    details -> native collapsible, options -> native buttons, fallback -> native status card.
- *  - All host DOM nodes are constructed strictly with createElement + textContent.
+ *  - Non-destructive multi-node span & block folding via `data-tv3-folded="1"` + tracked Text node slices.
+ *  - Routes ST regex HTML artifacts & built-in semantic tags (`<think_nya>`, `<game>`, `<options>`,
+ *    `<summary>`, `<recap>`, `<theater>`, `<comment>`) safely into top/bottom native cards & sandbox HUDs.
  */
 
 import type { SessionDetailResponse } from '../../core/api-contract'
@@ -22,7 +21,9 @@ import {
   detectHtmlDialect,
   extractHtmlDocument,
   parseSafeMediaElements,
+  type RenderedRegexArtifact,
 } from '../../core/regex-engine'
+import { extractSemanticTags, type SemanticTagExtraction } from '../../core/semantic-tags'
 import { extractInteractiveOptions, parseStatusFallback } from '../../core/status-fallback'
 import { api } from '../api'
 import { tavernStore } from '../store'
@@ -48,6 +49,23 @@ const RUNNING_CLASS_RE = /_running\b/
 
 const SKIP_TEXT_TAGS = new Set(['PRE', 'CODE', 'SCRIPT', 'STYLE', 'TEXTAREA', 'INPUT'])
 const ATOMIC_FOLD_TAGS = new Set(['PRE', 'P', 'BLOCKQUOTE'])
+const BLOCK_FOLD_TAGS = new Set([
+  'P',
+  'DIV',
+  'UL',
+  'OL',
+  'PRE',
+  'BLOCKQUOTE',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'TABLE',
+  'HR',
+])
+const PROTECTED_MEDIA_TAGS = new Set(['IMG', 'VIDEO', 'AUDIO', 'IFRAME', 'BUTTON', 'DETAILS', 'SVG'])
 const PROTECTED_DESCENDANT_SELECTOR =
   '[data-variant="think"], [data-chat-group-part="reasoning"], [data-tv3-trailer="1"], .tv3-hud-host'
 const BANNER_STOP_TOKENS = new Set([
@@ -63,19 +81,20 @@ const BANNER_STOP_TOKENS = new Set([
 ])
 
 const VAR_DIRECTIVE_RE =
-  /<(?:VariableInsert|VariableEdit|VariableDelete|initvar|JSONPatch)\b|_\.(?:set|add)\s*\(/i
+  /<(?:VariableInsert|VariableEdit|VariableDelete|initvar|JSONPatch|UpdateVariable(?:variable)?)\b|_\.(?:set|add)\s*\(/i
 
 const UNCLOSED_TAG_RE =
-  /<(?:UpdateVariable|VariableInsert|VariableEdit|VariableDelete|initvar|JSONPatch|Status_block|状况|StatusBar|options|choices|details)\b[^>]*$/i
+  /<(?:think_nya~?|thinking|think|draft_notes|UpdateVariable(?:variable)?|VariableInsert|VariableEdit|VariableDelete|initvar|JSONPatch|tableEdit|Status_block|状况|StatusBar|options|choices|choice|SUOT|行动选项|summary|recap|theater|comment|details)\b[^>]*$/i
 
 const RAW_DIRECTIVE_BLOCK_RE = new RegExp(
   [
-    '<UpdateVariable\\b[^>]*>[\\s\\S]*?<\\/UpdateVariable>',
+    '<UpdateVariable(?:variable)?\\b[^>]*>[\\s\\S]*?<\\/UpdateVariable(?:variable)?>',
     '<VariableInsert\\b[^>]*>[\\s\\S]*?<\\/VariableInsert>',
     '<VariableEdit\\b[^>]*>[\\s\\S]*?<\\/VariableEdit>',
     '<VariableDelete\\b[^>]*>[\\s\\S]*?<\\/VariableDelete>',
     '<initvar\\b[^>]*>[\\s\\S]*?<\\/initvar>',
     '<JSONPatch\\b[^>]*>[\\s\\S]*?<\\/JSONPatch>',
+    '<tableEdit\\b[^>]*>[\\s\\S]*?<\\/tableEdit>',
     '<Status_block\\b[^>]*>[\\s\\S]*?<\\/Status_block>',
     '<状况\\b[^>]*>[\\s\\S]*?<\\/状况>',
     '<StatusBar\\b[^>]*>[\\s\\S]*?<\\/StatusBar>',
@@ -90,6 +109,13 @@ const RAW_DIRECTIVE_BLOCK_RE = new RegExp(
 interface TrackedTextRecord {
   original: string
   applied: string
+}
+
+export interface TextDisplayPassOptions {
+  /** Whole semantic/regex block strings to fold cleanly from DOM */
+  foldTargets?: string[]
+  /** Outer wrapper tag tokens (`<game>`, `</game>`, etc.) to strip without adding fold pill counts */
+  stripTagTokens?: string[]
 }
 
 const extractedVarSigs = new Set<string>()
@@ -134,7 +160,6 @@ function getElementClassText(el: Element): string {
 }
 
 function isElementStreaming(el: HTMLElement): boolean {
-  // Check self & ancestors for boolean [data-streaming] (unless "false") and CSS-module *_running class
   let cur: HTMLElement | null = el
   while (cur) {
     if (hasActiveStreamingAttr(cur)) return true
@@ -142,7 +167,6 @@ function isElementStreaming(el: HTMLElement): boolean {
     if (cls && RUNNING_CLASS_RE.test(cls)) return true
     cur = cur.parentElement
   }
-  // Check descendants for active [data-streaming] (not "false")
   if (typeof el.querySelectorAll === 'function') {
     const streamingNodes = el.querySelectorAll('[data-streaming]')
     for (let i = 0; i < streamingNodes.length; i++) {
@@ -159,7 +183,6 @@ export function isStreamingOrIncomplete(el: HTMLElement, rawText: string): boole
   const trimmed = rawText.trimEnd()
   if (!trimmed) return true
   if (UNCLOSED_TAG_RE.test(trimmed)) return true
-  // Unclosed ```html fence
   const htmlFences = trimmed.match(/```html\b/gi)?.length ?? 0
   const allFences = trimmed.match(/```/g)?.length ?? 0
   if (htmlFences > 0 && allFences % 2 === 1) return true
@@ -174,6 +197,8 @@ function isOwnOverlayElement(el: HTMLElement): boolean {
     el.classList?.contains('tv3-options-box') ||
     el.classList?.contains('tv3-media-box') ||
     el.classList?.contains('tv3-details-native') ||
+    el.classList?.contains('tv3-cot-card') ||
+    el.classList?.contains('tv3-comment-card') ||
     el.classList?.contains('tv3-fold-pill')
   ) {
     return true
@@ -181,11 +206,18 @@ function isOwnOverlayElement(el: HTMLElement): boolean {
   return false
 }
 
+function isInlineCodeElement(el: HTMLElement): boolean {
+  if (el.tagName.toUpperCase() !== 'CODE') return false
+  if (el.parentElement?.tagName.toUpperCase() === 'PRE') return false
+  return !closestSelector(el, 'pre, .md-code-block, [data-code-block-content]')
+}
+
 /**
  * Extract original message text excluding any injected `.tv3-*` trailers,
  * `[data-variant="think"]`, and `[data-chat-group-part="reasoning"]` blocks.
- * Reads recorded original text for any Text nodes modified by `applyTextDisplayPass`
- * so `data-tv3-sig` stays 100% idempotent.
+ * Preserves inline `<code>` delimiters as markdown backticks so semantic tag
+ * extraction can ignore inline-code tag mentions, and reads recorded original
+ * text for any Text nodes modified by `applyTextDisplayPass`.
  */
 function extractCleanMessageText(root: HTMLElement): string {
   if (isReasoningElement(root)) return ''
@@ -203,9 +235,13 @@ function extractCleanMessageText(root: HTMLElement): string {
     if (matchesSelector(el, REASONING_SELECTOR)) return
     if (matchesSelector(el, '[data-code-block-banner]')) return
     if (isOwnOverlayElement(el)) return
+    const inlineCode = isInlineCodeElement(el)
+    const fence = inlineCode ? ((el.textContent || '').includes('`') ? '``' : '`') : ''
+    if (fence) parts.push(fence)
     for (let i = 0; i < el.childNodes.length; i++) {
       walk(el.childNodes[i]!)
     }
+    if (fence) parts.push(fence)
     const tag = el.tagName.toUpperCase()
     if (tag === 'BR' || tag === 'P' || tag === 'DIV' || tag === 'LI') {
       parts.push('\n')
@@ -221,7 +257,7 @@ function isPlainTextDisplayRule(r: RegexRule): boolean {
   if (r.promptOnly && !r.markdownOnly) return false
   if (Array.isArray(r.placement) && r.placement.length > 0 && !r.placement.includes(2)) return false
   const rep = String(r.replaceString ?? '')
-  return rep === '__UNICODE_UNESCAPE__' || detectHtmlDialect(rep) === 'text'
+  return rep === '__UNICODE_UNESCAPE__' || (rep.trim().length > 0 && detectHtmlDialect(rep) === 'text')
 }
 
 function hasClassToken(el: Element, token: string): boolean {
@@ -298,7 +334,6 @@ function isDshCodeBlockWrapper(el: HTMLElement): boolean {
     const isBannerBranch =
       matchesSelector(child, '[data-code-block-banner]') ||
       (typeof child.querySelector === 'function' && Boolean(child.querySelector('[data-code-block-banner]')))
-    // If one child already contains both banner and content, let recursion match that tighter wrapper
     if (isContentBranch && isBannerBranch) return false
     if (!isContentBranch && !isBannerBranch && (child.textContent || '').trim().length > 0) {
       return false
@@ -385,7 +420,6 @@ function extractHtmlFromCodeBlocks(root: HTMLElement): string | null {
     isReasoningElement(node) ||
     Boolean(closestSelector(node, '[data-tv3-trailer="1"], .tv3-hud-host, .tv3-status-card'))
 
-  // 1. Scan DSH FenceCodeBlock containers (.md-code-block and [data-code-block-content])
   const dshBlocks = root.querySelectorAll<HTMLElement>('.md-code-block, [data-code-block-content]')
   for (let i = 0; i < dshBlocks.length; i++) {
     const node = dshBlocks[i]!
@@ -395,7 +429,6 @@ function extractHtmlFromCodeBlocks(root: HTMLElement): string | null {
     if (!hasClassToken(node, 'md-code-block')) {
       const parentMd = closestSelector(node, '.md-code-block')
       if (parentMd && root.contains(parentMd)) continue
-      // Check if an ancestor within root is a banner+content wrapper so we read its banner language
       let anc = node.parentElement
       while (anc && anc !== root && root.contains(anc)) {
         if (isDshCodeBlockWrapper(anc)) {
@@ -415,7 +448,6 @@ function extractHtmlFromCodeBlocks(root: HTMLElement): string | null {
     }
   }
 
-  // 2. Scan bare <pre> blocks not already inspected inside DSH code blocks
   const pres = root.querySelectorAll<HTMLElement>('pre')
   for (let i = 0; i < pres.length; i++) {
     const pre = pres[i]!
@@ -464,7 +496,6 @@ function isPureRawDirectiveBlock(blockEl: HTMLElement, rawText?: string): boolea
   const trimmed = text.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
   if (!trimmed) return false
 
-  // Markdown-rendered bare <pre> containing a fenced ```html status document or directive
   if (blockEl.tagName.toUpperCase() === 'PRE') {
     const lang = getPreElementLang(blockEl)
     if (isHtmlHudCodeBlock(trimmed, lang) || extractHtmlDocument(trimmed)) return true
@@ -477,34 +508,118 @@ function hasProtectedDescendant(el: HTMLElement): boolean {
   return typeof el.querySelector === 'function' && Boolean(el.querySelector(PROTECTED_DESCENDANT_SELECTOR))
 }
 
+interface DomTextEntry {
+  node: Text
+  original: string
+  hideRanges: Array<[number, number]>
+  isCodeContent: boolean
+}
+
+interface TextSliceEdit {
+  node: Text
+  original: string
+  hiddenVal: string
+  appliedVal: string
+}
+
+function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
+  if (ranges.length <= 1) return ranges
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0])
+  const out: Array<[number, number]> = [sorted[0]!]
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!
+    const prev = out[out.length - 1]!
+    if (cur[0] <= prev[1]) {
+      prev[1] = Math.max(prev[1], cur[1])
+    } else {
+      out.push([cur[0], cur[1]])
+    }
+  }
+  return out
+}
+
+function applyHideRanges(original: string, ranges: Array<[number, number]>): string {
+  const merged = mergeRanges(ranges)
+  if (merged.length === 0) return original
+  let out = ''
+  let cursor = 0
+  for (const [s, e] of merged) {
+    if (s > cursor) out += original.slice(cursor, s)
+    cursor = Math.max(cursor, e)
+  }
+  if (cursor < original.length) out += original.slice(cursor)
+  return out
+}
+
+function isAllNonWhitespaceHidden(original: string, ranges: Array<[number, number]>): boolean {
+  return applyHideRanges(original, ranges).trim().length === 0
+}
+
+function shouldSkipTextSubtree(el: HTMLElement): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (SKIP_TEXT_TAGS.has(tag)) return true
+  if (el.dataset?.tv3Folded === '1' || el.getAttribute?.('data-tv3-folded') === '1') return true
+  if (
+    hasClassToken(el, 'md-code-block') ||
+    matchesSelector(el, '[data-code-block-banner], [data-code-block-content]')
+  ) {
+    return true
+  }
+  if (matchesSelector(el, REASONING_SELECTOR)) return true
+  if (isOwnOverlayElement(el)) return true
+  return false
+}
+
+function isCodeContainerElement(el: HTMLElement): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (tag === 'CODE' || tag === 'PRE') return true
+  return hasClassToken(el, 'md-code-block') || matchesSelector(el, '[data-code-block-content]')
+}
+
+function shouldSkipFoldSubtree(el: HTMLElement): boolean {
+  const tag = el.tagName.toUpperCase()
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA' || tag === 'INPUT') {
+    return true
+  }
+  if (el.dataset?.tv3Folded === '1' || el.getAttribute?.('data-tv3-folded') === '1') return true
+  if (matchesSelector(el, '[data-code-block-banner]')) return true
+  if (matchesSelector(el, REASONING_SELECTOR)) return true
+  if (isOwnOverlayElement(el)) return true
+  return false
+}
+
 function runTextDisplayPass(
   root: HTMLElement,
   rules: RegexRule[],
   macros: MacroContext,
   foldTags: boolean,
-): { foldedCount: number; dispose: () => void } {
+  passOpts?: TextDisplayPassOptions,
+): { foldedCount: number; setShowRaw: (show: boolean) => void; dispose: () => void } {
   if (!root || isReasoningElement(root)) {
-    return { foldedCount: 0, dispose: () => {} }
+    return { foldedCount: 0, setShowRaw: () => {}, dispose: () => {} }
   }
 
   const textRules = Array.isArray(rules) ? rules.filter(isPlainTextDisplayRule) : []
   const originals = new Map<Text, string>()
   const appliedRecords = new Map<Text, TrackedTextRecord>()
+  const textSliceEdits: TextSliceEdit[] = []
   const foldedBlocks: HTMLElement[] = []
+  let foldedBlockUnits = 0
 
-  // 1. Non-destructive raw directive folding FIRST (bottom-up O(N) post-order, dataset-only, zero classList mutation)
-  if (foldTags) {
-    const foldElement = (el: HTMLElement) => {
+  const foldElement = (el: HTMLElement) => {
+    if (el.dataset.tv3Folded !== '1') {
       el.dataset.tv3Folded = '1'
       foldedBlocks.push(el)
     }
+  }
 
+  // 1. Atomic DSH FenceCodeBlock & pure single-block folding first
+  if (foldTags) {
     const walkFold = (el: HTMLElement): { folded: boolean; hasProtected: boolean } => {
       if (matchesSelector(el, REASONING_SELECTOR) || isOwnOverlayElement(el)) {
         return { folded: false, hasProtected: true }
       }
 
-      // Atomic DSH FenceCodeBlock (.md-code-block / banner+content wrapper / [data-code-block-content])
       const dshCode = inspectDshCodeBlock(el)
       if (dshCode) {
         if (
@@ -518,8 +633,6 @@ function runTextDisplayPass(
       }
 
       const tag = el.tagName.toUpperCase()
-
-      // Atomic leaf block tags (<pre>, <p>, <blockquote>): check & fold directly without descending
       if (ATOMIC_FOLD_TAGS.has(tag)) {
         if (!hasProtectedDescendant(el) && isPureRawDirectiveBlock(el)) {
           foldElement(el)
@@ -528,7 +641,6 @@ function runTextDisplayPass(
         return { folded: false, hasProtected: false }
       }
 
-      // Generic container (e.g. <div>): post-order recursion into children first
       let anyChildFolded = false
       let hasProtected = false
       for (let i = 0; i < el.children.length; i++) {
@@ -555,11 +667,19 @@ function runTextDisplayPass(
       const child = root.children[i] as HTMLElement | undefined
       if (child) walkFold(child)
     }
+    foldedBlockUnits += foldedBlocks.length
   }
 
-  // 2. Safe pure-text regex pass on descendant Text nodes (skips folded subtrees, code blocks & reasoning)
-  if (textRules.length > 0) {
-    const walkText = (node: Node) => {
+  // 2. Multi-node span folding (handles DSH Markdown bare Text nodes & split <p>/<ul> blocks)
+  const foldTargets = foldTags ? (passOpts?.foldTargets ?? []).filter((s) => s.trim().length > 0) : []
+  const stripTokens = foldTags ? (passOpts?.stripTagTokens ?? []).filter((s) => s.trim().length > 0) : []
+
+  if (foldTags && (foldTargets.length > 0 || stripTokens.length > 0)) {
+    const entries: DomTextEntry[] = []
+    const entryByNode = new Map<Text, DomTextEntry>()
+    const hrMarkers: Array<{ el: HTMLElement; prevEntryIdx: number }> = []
+
+    const collectEntries = (node: Node, inCodeContent = false) => {
       if (node.nodeType === TEXT_NODE) {
         const textNode = node as Text
         const current = textNode.nodeValue ?? ''
@@ -567,15 +687,235 @@ function runTextDisplayPass(
         const original =
           originals.get(textNode) ??
           (prevTracked && prevTracked.applied === current ? prevTracked.original : current)
-        if (!original) return
+        if (!originals.has(textNode)) originals.set(textNode, original)
+        const rec: DomTextEntry = {
+          node: textNode,
+          original,
+          hideRanges: [],
+          isCodeContent: inCodeContent,
+        }
+        entries.push(rec)
+        entryByNode.set(textNode, rec)
+        return
+      }
+      if (node.nodeType !== ELEMENT_NODE) return
+      const el = node as HTMLElement
+      if (shouldSkipFoldSubtree(el)) return
+      if (el.tagName.toUpperCase() === 'HR') {
+        hrMarkers.push({ el, prevEntryIdx: entries.length - 1 })
+      }
+      const nextInCodeContent = inCodeContent || isCodeContainerElement(el)
+      for (let i = 0; i < el.childNodes.length; i++) {
+        collectEntries(el.childNodes[i]!, nextInCodeContent)
+      }
+    }
+
+    for (let i = 0; i < root.childNodes.length; i++) {
+      collectEntries(root.childNodes[i]!, false)
+    }
+
+    // Build whitespace-and-backtick-stripped compact projection mapped back to exact DOM Text offsets
+    const compactChars: string[] = []
+    const compactMap: Array<{ entryIdx: number; offset: number; isCodeContent: boolean }> = []
+    for (let ei = 0; ei < entries.length; ei++) {
+      const entry = entries[ei]!
+      const orig = entry.original
+      for (let off = 0; off < orig.length; off++) {
+        const ch = orig[off]!
+        if (!/\s/.test(ch) && ch !== '`') {
+          compactChars.push(ch)
+          compactMap.push({ entryIdx: ei, offset: off, isCodeContent: entry.isCodeContent })
+        }
+      }
+    }
+    const compactText = compactChars.join('')
+    const claimedCompact = new Uint8Array(compactText.length)
+    const hiddenSpanEntryRanges: Array<[number, number]> = []
+
+    const isRangeClaimed = (start: number, end: number): boolean => {
+      for (let k = start; k < end; k++) {
+        if (claimedCompact[k]) return true
+      }
+      return false
+    }
+
+    const markHiddenSpan = (rawSpan: string, countTowardPill: boolean): boolean => {
+      const compactTarget = rawSpan.replace(/[\s`]+/g, '')
+      if (!compactTarget) return false
+      let searchFrom = 0
+      while (searchFrom <= compactText.length - compactTarget.length) {
+        const pos = compactText.indexOf(compactTarget, searchFrom)
+        if (pos < 0) return false
+        const end = pos + compactTarget.length
+        if (isRangeClaimed(pos, end)) {
+          searchFrom = pos + 1
+          continue
+        }
+        // Boundary safety: never start or end a fold/strip match inside inline <code> or <pre> code blocks
+        if (compactMap[pos]!.isCodeContent || compactMap[end - 1]!.isCodeContent) {
+          searchFrom = pos + 1
+          continue
+        }
+        for (let k = pos; k < end; k++) claimedCompact[k] = 1
+        const startLoc = compactMap[pos]!
+        const endLoc = compactMap[end - 1]!
+        if (startLoc.entryIdx === endLoc.entryIdx) {
+          let sliceStart = startLoc.offset
+          let sliceEnd = endLoc.offset + 1
+          if (!countTowardPill) {
+            const origText = entries[startLoc.entryIdx]!.original
+            if (sliceStart === 0) {
+              if (origText.startsWith('\r\n', sliceEnd)) sliceEnd += 2
+              else if (origText.charAt(sliceEnd) === '\n') sliceEnd += 1
+            } else if (origText.slice(sliceEnd).trim().length === 0) {
+              if (sliceStart >= 2 && origText.slice(sliceStart - 2, sliceStart) === '\r\n') sliceStart -= 2
+              else if (sliceStart >= 1 && origText.charAt(sliceStart - 1) === '\n') sliceStart -= 1
+            }
+          }
+          entries[startLoc.entryIdx]!.hideRanges.push([sliceStart, sliceEnd])
+        } else {
+          const first = entries[startLoc.entryIdx]!
+          first.hideRanges.push([startLoc.offset, first.original.length])
+          for (let ei = startLoc.entryIdx + 1; ei < endLoc.entryIdx; ei++) {
+            const mid = entries[ei]!
+            if (mid.original.length > 0) mid.hideRanges.push([0, mid.original.length])
+          }
+          const last = entries[endLoc.entryIdx]!
+          last.hideRanges.push([0, endLoc.offset + 1])
+        }
+        if (countTowardPill) {
+          hiddenSpanEntryRanges.push([startLoc.entryIdx, endLoc.entryIdx])
+          foldedBlockUnits++
+        }
+        return true
+      }
+      return false
+    }
+
+    // Match longest semantic/regex fold targets first so inner tokens never pre-claim outer spans
+    const sortedTargets = [...foldTargets].sort((a, b) => b.length - a.length)
+    for (const target of sortedTargets) {
+      markHiddenSpan(target, true)
+    }
+    for (const tok of stripTokens) {
+      markHiddenSpan(tok, false)
+    }
+
+    // Bottom-up element folding: fold any block element whose non-whitespace content is 100% hidden
+    const evaluateBlockFold = (el: HTMLElement): { hasNonEmpty: boolean; allHidden: boolean; hasProtected: boolean } => {
+      if (matchesSelector(el, '[data-code-block-banner]')) {
+        return { hasNonEmpty: false, allHidden: true, hasProtected: false }
+      }
+      if (shouldSkipFoldSubtree(el)) {
+        return { hasNonEmpty: true, allHidden: false, hasProtected: true }
+      }
+      const tag = el.tagName.toUpperCase()
+      if (PROTECTED_MEDIA_TAGS.has(tag)) {
+        return { hasNonEmpty: true, allHidden: false, hasProtected: true }
+      }
+
+      let hasNonEmpty = false
+      let allHidden = true
+      let hasProtected = false
+
+      for (let i = 0; i < el.childNodes.length; i++) {
+        const ch = el.childNodes[i]!
+        if (ch.nodeType === TEXT_NODE) {
+          const rec = entryByNode.get(ch as Text)
+          if (!rec || rec.original.trim().length === 0) continue
+          hasNonEmpty = true
+          if (!isAllNonWhitespaceHidden(rec.original, rec.hideRanges)) {
+            allHidden = false
+          }
+        } else if (ch.nodeType === ELEMENT_NODE) {
+          const sub = evaluateBlockFold(ch as HTMLElement)
+          if (sub.hasProtected) hasProtected = true
+          if (sub.hasNonEmpty) {
+            hasNonEmpty = true
+            if (!sub.allHidden) allHidden = false
+          }
+        }
+      }
+
+      if (BLOCK_FOLD_TAGS.has(tag) && hasNonEmpty && allHidden && !hasProtected) {
+        foldElement(el)
+      }
+
+      return { hasNonEmpty, allHidden, hasProtected }
+    }
+
+    for (let i = 0; i < root.children.length; i++) {
+      const child = root.children[i] as HTMLElement | undefined
+      if (child) evaluateBlockFold(child)
+    }
+
+    // Fold orphan <hr> elements lying strictly inside a folded multi-entry span
+    for (const hr of hrMarkers) {
+      if (hr.el.dataset.tv3Folded === '1') continue
+      const insideFoldedSpan = hiddenSpanEntryRanges.some(
+        ([sIdx, eIdx]) => sIdx <= hr.prevEntryIdx && hr.prevEntryIdx + 1 <= eIdx,
+      )
+      if (insideFoldedSpan) {
+        foldElement(hr.el)
+      }
+    }
+
+    // For Text nodes NOT inside an already-folded element, apply slice removal non-destructively
+    for (const entry of entries) {
+      if (entry.hideRanges.length === 0) continue
+      let insideFolded = false
+      let anc = entry.node.parentElement
+      while (anc && anc !== root) {
+        if (anc.dataset?.tv3Folded === '1' || anc.getAttribute?.('data-tv3-folded') === '1') {
+          insideFolded = true
+          break
+        }
+        anc = anc.parentElement
+      }
+      if (insideFolded) continue
+
+      const nextVal = applyHideRanges(entry.original, entry.hideRanges)
+      if (nextVal !== entry.original) {
+        const sliceEdit: TextSliceEdit = {
+          node: entry.node,
+          original: entry.original,
+          hiddenVal: nextVal,
+          appliedVal: nextVal,
+        }
+        textSliceEdits.push(sliceEdit)
+        const tracked: TrackedTextRecord = { original: entry.original, applied: nextVal }
+        appliedRecords.set(entry.node, tracked)
+        trackedTextOriginals.set(entry.node, tracked)
+        entry.node.nodeValue = nextVal
+      }
+    }
+  }
+
+  // 3. Safe pure-text regex pass on remaining visible Text nodes
+  if (textRules.length > 0) {
+    const sliceEditByNode = new Map<Text, TextSliceEdit>()
+    for (const se of textSliceEdits) sliceEditByNode.set(se.node, se)
+
+    const walkText = (node: Node) => {
+      if (node.nodeType === TEXT_NODE) {
+        const textNode = node as Text
+        const sliceEdit = sliceEditByNode.get(textNode)
+        const current = textNode.nodeValue ?? ''
+        const prevTracked = trackedTextOriginals.get(textNode)
+        const original =
+          originals.get(textNode) ??
+          (prevTracked && prevTracked.applied === current ? prevTracked.original : current)
+        const sourceForRules = sliceEdit ? sliceEdit.hiddenVal : original
+        if (!sourceForRules) return
         if (!originals.has(textNode)) originals.set(textNode, original)
 
-        const res = applyRegexRules(original, textRules, {
+        const res = applyRegexRules(sourceForRules, textRules, {
           placement: 2,
           mode: 'display',
           macros,
         })
-        if (res.appliedCount > 0 && res.text !== original) {
+        if (res.appliedCount > 0 && res.text !== sourceForRules) {
+          if (sliceEdit) sliceEdit.appliedVal = res.text
           const rec: TrackedTextRecord = { original, applied: res.text }
           appliedRecords.set(textNode, rec)
           trackedTextOriginals.set(textNode, rec)
@@ -585,16 +925,7 @@ function runTextDisplayPass(
       }
       if (node.nodeType !== ELEMENT_NODE) return
       const el = node as HTMLElement
-      if (SKIP_TEXT_TAGS.has(el.tagName.toUpperCase())) return
-      if (el.dataset?.tv3Folded === '1' || el.getAttribute?.('data-tv3-folded') === '1') return
-      if (
-        hasClassToken(el, 'md-code-block') ||
-        matchesSelector(el, '[data-code-block-banner], [data-code-block-content]')
-      ) {
-        return
-      }
-      if (matchesSelector(el, REASONING_SELECTOR)) return
-      if (isOwnOverlayElement(el)) return
+      if (shouldSkipTextSubtree(el)) return
       for (let i = 0; i < el.childNodes.length; i++) {
         walkText(el.childNodes[i]!)
       }
@@ -605,12 +936,21 @@ function runTextDisplayPass(
     }
   }
 
+  const setShowRaw = (show: boolean) => {
+    for (const se of textSliceEdits) {
+      se.node.nodeValue = show ? se.original : se.appliedVal
+    }
+  }
+
   let disposed = false
   const dispose = () => {
     if (disposed) return
     disposed = true
     for (const [textNode, rec] of appliedRecords.entries()) {
-      if (textNode.nodeValue === rec.applied) {
+      if (
+        textNode.nodeValue === rec.applied ||
+        textSliceEdits.some((se) => se.node === textNode && textNode.nodeValue === se.original)
+      ) {
         textNode.nodeValue = rec.original
       }
       if (trackedTextOriginals.get(textNode) === rec) {
@@ -619,6 +959,7 @@ function runTextDisplayPass(
     }
     appliedRecords.clear()
     originals.clear()
+    textSliceEdits.length = 0
 
     for (const block of foldedBlocks) {
       delete block.dataset.tv3Folded
@@ -627,7 +968,7 @@ function runTextDisplayPass(
     delete root.dataset.tv3ShowRaw
   }
 
-  return { foldedCount: foldedBlocks.length, dispose }
+  return { foldedCount: foldedBlockUnits, setShowRaw, dispose }
 }
 
 /**
@@ -640,11 +981,17 @@ export function applyTextDisplayPass(
   rules: RegexRule[],
   macros: MacroContext,
   foldTags: boolean,
+  options?: TextDisplayPassOptions,
 ): () => void {
-  return runTextDisplayPass(root, rules, macros, foldTags).dispose
+  return runTextDisplayPass(root, rules, macros, foldTags, options).dispose
 }
 
-function renderFoldTogglePill(container: HTMLElement, root: HTMLElement, foldedCount: number): void {
+function renderFoldTogglePill(
+  container: HTMLElement,
+  root: HTMLElement,
+  foldedCount: number,
+  onToggleRaw?: (show: boolean) => void,
+): void {
   if (foldedCount <= 0) return
   const btn = document.createElement('button')
   btn.type = 'button'
@@ -658,11 +1005,13 @@ function renderFoldTogglePill(container: HTMLElement, root: HTMLElement, foldedC
   }
   syncLabel()
   btn.addEventListener('click', () => {
-    if (root.dataset.tv3ShowRaw === '1') {
-      delete root.dataset.tv3ShowRaw
-    } else {
+    const nextShow = root.dataset.tv3ShowRaw !== '1'
+    if (nextShow) {
       root.dataset.tv3ShowRaw = '1'
+    } else {
+      delete root.dataset.tv3ShowRaw
     }
+    onToggleRaw?.(nextShow)
     syncLabel()
   })
   container.appendChild(btn)
@@ -719,10 +1068,10 @@ function renderSafeMedia(container: HTMLElement, html: string): boolean {
   return true
 }
 
-function renderSafeDetails(container: HTMLElement, html: string): boolean {
+function stripHtmlSummaryBody(html: string): { title: string; body: string } {
   const summaryMatch = /<summary\b[^>]*>([\s\S]*?)<\/summary>/i.exec(html)
-  const summaryText = (summaryMatch?.[1] || '展开详情').replace(/<[^>]+>/g, '').trim() || '展开详情'
-  const bodyText = html
+  const title = (summaryMatch?.[1] || '展开详情').replace(/<[^>]+>/g, '').trim() || '展开详情'
+  const body = html
     .replace(/<details\b[^>]*>/gi, '')
     .replace(/<\/details>/gi, '')
     .replace(/<summary\b[^>]*>[\s\S]*?<\/summary>/gi, '')
@@ -731,12 +1080,37 @@ function renderSafeDetails(container: HTMLElement, html: string): boolean {
     .replace(/<[^>]+>/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+  return { title, body }
+}
 
+function renderSafeDetails(container: HTMLElement, html: string, customTitle?: string): boolean {
+  const parsed = stripHtmlSummaryBody(html)
+  if (!parsed.body) return false
+  const details = document.createElement('details')
+  details.className = 'tv3-details-native'
+  const summary = document.createElement('summary')
+  summary.textContent = customTitle || parsed.title
+  const body = document.createElement('div')
+  body.className = 'tv3-details-body'
+  body.textContent = parsed.body
+  details.appendChild(summary)
+  details.appendChild(body)
+  container.appendChild(details)
+  return true
+}
+
+function renderNativeDetailsCard(container: HTMLElement, title: string, rawBody: string): boolean {
+  const bodyText = rawBody
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
   if (!bodyText) return false
   const details = document.createElement('details')
   details.className = 'tv3-details-native'
   const summary = document.createElement('summary')
-  summary.textContent = summaryText
+  summary.textContent = title || '展开详情'
   const body = document.createElement('div')
   body.className = 'tv3-details-body'
   body.textContent = bodyText
@@ -744,6 +1118,33 @@ function renderSafeDetails(container: HTMLElement, html: string): boolean {
   details.appendChild(body)
   container.appendChild(details)
   return true
+}
+
+function renderNativeCotCard(container: HTMLElement, title: string, bodyText: string): void {
+  const details = document.createElement('details')
+  details.className = 'tv3-cot-card'
+  const summary = document.createElement('summary')
+  summary.textContent = `${title}（${bodyText.length} 字）`
+  const body = document.createElement('div')
+  body.className = 'tv3-cot-body'
+  body.textContent = bodyText
+  details.appendChild(summary)
+  details.appendChild(body)
+  container.appendChild(details)
+}
+
+function renderNativeCommentCard(container: HTMLElement, title: string, bodyText: string): void {
+  const card = document.createElement('div')
+  card.className = 'tv3-comment-card'
+  const hd = document.createElement('div')
+  hd.className = 'tv3-comment-title'
+  hd.textContent = title
+  const bd = document.createElement('div')
+  bd.className = 'tv3-comment-body'
+  bd.textContent = bodyText
+  card.appendChild(hd)
+  card.appendChild(bd)
+  container.appendChild(card)
 }
 
 function renderFallbackStatusCard(container: HTMLElement, fallback: ParsedStatusFallback): void {
@@ -811,10 +1212,29 @@ function renderInteractiveOptions(container: HTMLElement, options: string[], ses
   container.appendChild(box)
 }
 
+function isSpanClaimedByMatches(rawSpan: string, claimedNorms: string[]): boolean {
+  if (claimedNorms.length === 0) return false
+  const norm = rawSpan.replace(/\s+/g, '')
+  if (!norm) return false
+  for (const c of claimedNorms) {
+    if (c === norm || c.includes(norm) || norm.includes(c)) return true
+  }
+  return false
+}
+
+function hasNonMetaVariables(state: Record<string, unknown> | null | undefined): boolean {
+  if (!state) return false
+  return Object.keys(state).some((k) => !k.startsWith('$') && !k.startsWith('_'))
+}
+
 /**
  * Decorate a single assistant message element deterministically and idempotently.
  */
-export function decorateMessageElement(el: HTMLElement, detail: SessionDetailResponse): void {
+export function decorateMessageElement(
+  el: HTMLElement,
+  detail: SessionDetailResponse,
+  depth = 0,
+): void {
   if (!detail.binding.enabled) return
 
   // Hard invariant: NEVER touch reasoning / thinking or non-reply blocks
@@ -829,13 +1249,20 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
   const enableFallback = config ? config.enableStatusFallback : true
   const enableRegex = config ? config.enableDisplayRegex : true
 
+  const hasDepthRules =
+    enableRegex &&
+    detail.activeRegexRules.some(
+      (r) => !r.disabled && (typeof r.minDepth === 'number' || typeof r.maxDepth === 'number'),
+    )
+  const depthKey = hasDepthRules ? String(depth) : depth === 0 ? 'latest' : 'hist'
+
   const rulesSig = enableRegex
     ? fnv1a(
         detail.activeRegexRules
           .filter((r) => !r.disabled)
           .map(
             (r) =>
-              `${r.id}:${r.findRegex}:${r.replaceString}:${(r.placement || []).join(',')}:${r.markdownOnly ? 1 : 0}:${r.promptOnly ? 1 : 0}`,
+              `${r.id}:${r.findRegex}:${r.replaceString}:${(r.placement || []).join(',')}:${r.markdownOnly ? 1 : 0}:${r.promptOnly ? 1 : 0}:${r.minDepth ?? ''}:${r.maxDepth ?? ''}`,
           )
           .join('|'),
       )
@@ -848,6 +1275,7 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
     enableSandbox ? '1' : '0',
     enableFallback ? '1' : '0',
     enableRegex ? '1' : '0',
+    depthKey,
     rulesSig,
     String(rawText.length),
     fnv1a(rawText),
@@ -855,7 +1283,6 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
 
   if (el.dataset.tv3Sig === sig) return
 
-  // Clean previous decoration (restores text nodes, removes folded attrs & old trailer)
   disposeMessageDecoration(el)
   el.dataset.tv3Sig = sig
 
@@ -882,8 +1309,16 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
     }
   }
 
-  const trailer = document.createElement('div')
-  trailer.dataset.tv3Trailer = '1'
+  const topSlot = document.createElement('div')
+  topSlot.dataset.tv3Trailer = '1'
+  topSlot.dataset.tv3Slot = 'top'
+  topSlot.className = 'tv3-slot-top'
+
+  const bottomSlot = document.createElement('div')
+  bottomSlot.dataset.tv3Trailer = '1'
+  bottomSlot.dataset.tv3Slot = 'bottom'
+  bottomSlot.className = 'tv3-slot-bottom'
+
   const disposers: Array<() => void> = []
 
   const charName = detail.card?.name || '角色'
@@ -894,68 +1329,157 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
     persona: detail.persona?.description || '',
   }
 
-  // 2. Unified regex pass (display mode, placement 2)
-  let renderedHud = false
-  let candidateHtml: string | null = null
+  // 2. Unified ST regex pass (display mode, placement 2, depth-aware)
+  const applied =
+    enableRegex && detail.activeRegexRules.length > 0
+      ? applyRegexRules(rawText, detail.activeRegexRules, {
+          placement: 2,
+          mode: 'display',
+          depth,
+          macros,
+        })
+      : { text: rawText, appliedCount: 0, appliedIds: [], statusBarHtml: null, renderedArtifacts: [], hiddenMatches: [] }
 
-  if (enableRegex && detail.activeRegexRules.length > 0) {
-    const applied = applyRegexRules(rawText, detail.activeRegexRules, {
-      placement: 2,
-      mode: 'display',
-      macros,
-    })
-    if (applied.statusBarHtml) {
-      candidateHtml = applied.statusBarHtml
-    } else if (applied.appliedCount > 0) {
-      const dialect = detectHtmlDialect(applied.text)
-      if (dialect !== 'text') {
-        candidateHtml = applied.text
-      }
-    }
-  }
+  const claimedArtifactNorms: string[] = []
+  let renderedAnyHud = false
+  let renderedStatusHud = false
 
-  // Also detect direct fenced ```html document emitted in message
-  if (!candidateHtml) {
-    const directDoc = extractHtmlDocument(rawText)
-    if (directDoc) candidateHtml = directDoc
-  }
-
-  // Also scan rendered DSH FenceCodeBlock (.md-code-block / [data-code-block-content]) & bare <pre> blocks
-  if (!candidateHtml) {
-    const blockHtml = extractHtmlFromCodeBlocks(el)
-    if (blockHtml) candidateHtml = blockHtml
-  }
-
-  if (candidateHtml) {
-    const dialect = detectHtmlDialect(candidateHtml)
-    if ((dialect === 'document' || dialect === 'fragment') && enableSandbox) {
-      const disposeHud = mountHudInline(trailer, candidateHtml, {
-        title: `${charName} · 状态栏`,
+  const renderArtifact = (art: RenderedRegexArtifact): boolean => {
+    const targetSlot = art.position === 'top' ? topSlot : bottomSlot
+    if ((art.dialect === 'document' || art.dialect === 'fragment') && enableSandbox) {
+      const isFoldableAddon =
+        art.position === 'top' || /变量|var|updatevariable|思维链|think|cot|手册/i.test(art.ruleName)
+      const disposeHud = mountHudInline(targetSlot, art.html, {
+        title: `${charName} · ${art.ruleName || '界面'}`,
         sessionId: detail.sessionId,
         charName,
         userName,
         initialVars: detail.variables?.state ?? null,
         messageText: rawText,
+        collapsible: isFoldableAddon,
+        defaultOpen: !isFoldableAddon,
       })
       disposers.push(disposeHud)
-      renderedHud = true
-    } else if (dialect === 'media') {
-      renderedHud = renderSafeMedia(trailer, candidateHtml)
-    } else if (dialect === 'details') {
-      renderedHud = renderSafeDetails(trailer, candidateHtml)
+      renderedAnyHud = true
+      if (/StatusPlaceHolderImpl/i.test(art.matchedText) || /状态栏/i.test(art.ruleName)) {
+        renderedStatusHud = true
+      }
+      return true
+    }
+    if (art.dialect === 'media') {
+      return renderSafeMedia(targetSlot, art.html)
+    }
+    if (art.dialect === 'details') {
+      return renderSafeDetails(targetSlot, art.html)
+    }
+    return false
+  }
+
+  for (const art of applied.renderedArtifacts) {
+    if (renderArtifact(art)) {
+      claimedArtifactNorms.push(art.matchedText.replace(/\s+/g, ''))
     }
   }
 
-  // 3. Interactive <options> / <choices>
-  const options = extractInteractiveOptions(rawText)
-  const renderedOptions = options.length > 0
-  if (renderedOptions) {
-    renderInteractiveOptions(trailer, options, detail.sessionId)
+  // Also detect direct fenced ```html / ```<!doctype document emitted in message or DOM code block
+  if (!renderedAnyHud && enableSandbox) {
+    const directDoc = extractHtmlDocument(rawText) ?? extractHtmlFromCodeBlocks(el)
+    if (directDoc) {
+      const dialect = detectHtmlDialect(directDoc)
+      if (dialect === 'document' || dialect === 'fragment') {
+        const disposeHud = mountHudInline(bottomSlot, directDoc, {
+          title: `${charName} · 状态栏`,
+          sessionId: detail.sessionId,
+          charName,
+          userName,
+          initialVars: detail.variables?.state ?? null,
+          messageText: rawText,
+        })
+        disposers.push(disposeHud)
+        renderedAnyHud = true
+        renderedStatusHud = true
+      } else if (dialect === 'media') {
+        renderedAnyHud = renderSafeMedia(bottomSlot, directDoc)
+      } else if (dialect === 'details') {
+        renderedAnyHud = renderSafeDetails(bottomSlot, directDoc)
+      }
+    }
   }
 
-  // 4. Native fallback status card (when card has no HTML skin)
+  // 3. Built-in semantic tag beautification (CoT, recap/theater/summary/details, comments)
+  const semantic: SemanticTagExtraction = extractSemanticTags(rawText)
+
+  for (const cot of semantic.cotBlocks) {
+    if (!isSpanClaimedByMatches(cot.rawMatch, claimedArtifactNorms)) {
+      renderNativeCotCard(topSlot, cot.title, cot.body)
+    }
+  }
+
+  for (const det of semantic.detailsBlocks) {
+    if (!isSpanClaimedByMatches(det.rawMatch, claimedArtifactNorms)) {
+      renderNativeDetailsCard(bottomSlot, det.title, det.body)
+    }
+  }
+
+  for (const cmt of semantic.commentBlocks) {
+    if (!isSpanClaimedByMatches(cmt.rawMatch, claimedArtifactNorms)) {
+      renderNativeCommentCard(bottomSlot, cmt.title, cmt.body)
+    }
+  }
+
+  // 4. Interactive <options> / <choices> / <choice> / <SUOT>
+  const options = extractInteractiveOptions(rawText)
+  const optionsClaimedByHtml = claimedArtifactNorms.some((norm) =>
+    /<(?:options|choices|choice|SUOT|行动选项)\b/i.test(norm),
+  )
+  const renderedOptions = options.length > 0 && !optionsClaimedByHtml
+  if (renderedOptions) {
+    renderInteractiveOptions(bottomSlot, options, detail.sessionId)
+  }
+
+  // 5. Latest-turn auto StatusBar HUD when card provides <StatusPlaceHolderImpl/> script & live variables exist
+  if (
+    depth === 0 &&
+    enableSandbox &&
+    !renderedStatusHud &&
+    !/StatusPlaceHolderImpl/i.test(rawText) &&
+    hasNonMetaVariables(detail.variables?.state)
+  ) {
+    const statusRules = detail.activeRegexRules.filter(
+      (r) =>
+        !r.disabled &&
+        !r.promptOnly &&
+        /StatusPlaceHolderImpl/i.test(r.findRegex) &&
+        detectHtmlDialect(r.replaceString) !== 'text',
+    )
+    if (statusRules.length > 0) {
+      const synth = applyRegexRules('<StatusPlaceHolderImpl/>', statusRules, {
+        placement: 2,
+        mode: 'display',
+        depth: 0,
+        macros,
+      })
+      for (const art of synth.renderedArtifacts) {
+        if (art.dialect === 'document' || art.dialect === 'fragment') {
+          const disposeHud = mountHudInline(bottomSlot, art.html, {
+            title: `${charName} · ${art.ruleName || '状态栏'}`,
+            sessionId: detail.sessionId,
+            charName,
+            userName,
+            initialVars: detail.variables?.state ?? null,
+            messageText: rawText,
+          })
+          disposers.push(disposeHud)
+          renderedAnyHud = true
+          renderedStatusHud = true
+        }
+      }
+    }
+  }
+
+  // 6. Native fallback status card (when card has no HTML status skin)
   let renderedFallback = false
-  if (!renderedHud && enableFallback) {
+  if (!renderedStatusHud && enableFallback) {
     const hasStatusHint =
       /<(?:Status_block|状况|StatusBar|status)\b/i.test(rawText) ||
       /[⏰🕒📍🗺️👤❤️💖💰🎒⚡🔥🌤️📅]\s*[^:：\n]{1,20}[:：]/.test(rawText) ||
@@ -965,34 +1489,57 @@ export function decorateMessageElement(el: HTMLElement, detail: SessionDetailRes
     if (hasStatusHint) {
       const fallback = parseStatusFallback(rawText, detail.variables?.state ?? null)
       if (fallback && fallback.fields.length > 0) {
-        renderFallbackStatusCard(trailer, fallback)
+        renderFallbackStatusCard(bottomSlot, fallback)
         renderedFallback = true
       }
     }
   }
 
-  // 5. Safe non-destructive pure-text display regex pass + raw directive folding
-  const shouldFold = hasVarDirectives || renderedHud || renderedOptions || renderedFallback
+  // 7. Non-destructive multi-node DOM span folding + plain-text regex pass
+  const foldTargets: string[] = [
+    ...applied.renderedArtifacts.map((a) => a.matchedText),
+    ...applied.hiddenMatches.map((m) => m.matchedText),
+    ...semantic.cotBlocks.map((b) => b.rawMatch),
+    ...semantic.detailsBlocks.map((b) => b.rawMatch),
+    ...semantic.commentBlocks.map((b) => b.rawMatch),
+    ...semantic.silentDirectiveBlocks,
+  ]
+  const stripTagTokens: string[] = [...semantic.wrapperTags]
+
+  const hasSemanticBlocks =
+    foldTargets.length > 0 ||
+    stripTagTokens.length > 0 ||
+    hasVarDirectives ||
+    renderedAnyHud ||
+    renderedOptions ||
+    renderedFallback
+
   const textPass = runTextDisplayPass(
     el,
     enableRegex ? detail.activeRegexRules : [],
     macros,
-    shouldFold,
+    hasSemanticBlocks,
+    { foldTargets, stripTagTokens },
   )
   disposers.push(textPass.dispose)
 
   if (textPass.foldedCount > 0) {
-    renderFoldTogglePill(trailer, el, textPass.foldedCount)
+    renderFoldTogglePill(bottomSlot, el, textPass.foldedCount, textPass.setShowRaw)
   }
 
-  const hasTrailer = trailer.childElementCount > 0
-  if (hasTrailer) {
-    el.appendChild(trailer)
+  const hasTop = topSlot.childElementCount > 0
+  const hasBottom = bottomSlot.childElementCount > 0
+  if (hasTop) {
+    el.insertBefore(topSlot, el.firstChild)
+  }
+  if (hasBottom) {
+    el.appendChild(bottomSlot)
   }
 
   decoratedElements.add(el)
   elementDisposers.set(el, () => {
     for (const fn of disposers) fn()
-    if (hasTrailer) trailer.remove()
+    if (hasTop) topSlot.remove()
+    if (hasBottom) bottomSlot.remove()
   })
 }
