@@ -15,6 +15,23 @@ import {
 } from '../storage/index'
 import { registerPromptHooks, registerSessionLifecycleHooks } from './prompt-hooks'
 import { createTavernRequestHandler, registerRoutes } from './routes'
+import { registerDshGo } from './dshgo'
+
+export { registerDshGo } from './dshgo'
+// Pure dsh-go view builders, exported for unit tests (no runtime side effects).
+export {
+  buildCardsView,
+  buildGreetingsView,
+  buildSessionView,
+  buildStripText,
+  buildVarsView,
+  clampText,
+  fitViewBudget,
+  flattenVariables,
+  measureView,
+  paginate,
+  PANEL_BUDGET,
+} from '../core/dshgo/index'
 
 export const name = 'tavern'
 
@@ -122,6 +139,15 @@ export function createTavernHost(
     }
   } else {
     disposers.push(registerAndTrackRoutes())
+  }
+
+  // 4. dsh-go native adapter (dormant unless the host provides the `dshGo` bridge).
+  //    Resilient: any failure here only logs; routes & web client are unaffected.
+  try {
+    const offDshGo = registerDshGo(ctx, { paths, libraryStore, sessionStore })
+    disposers.push(offDshGo)
+  } catch (err) {
+    appendPluginLog(paths, 'WARN', 'dshGo adapter registration failed; web UI unaffected', err)
   }
 
   const dispose = () => {

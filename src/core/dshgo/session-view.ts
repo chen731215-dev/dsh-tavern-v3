@@ -1,0 +1,91 @@
+/**
+ * dsh-go native adapter — session overview panel view (pure).
+ *
+ * v1 components only: callout + keyValue + actions.
+ * Action ids handled by src/host/dshgo.ts: toggle / open-cards / open-vars / open-greetings.
+ */
+
+import { clampText } from './budget'
+import { L, type DshGoCaps, type DshGoView } from './types'
+
+export interface SessionViewInput {
+  hasSession: boolean
+  enabled: boolean
+  cardName: string | null
+  presetName: string | null
+  personaName: string | null
+  worldbookCount: number
+  varCount: number
+  memoryCount: number
+  greetingCount: number
+  greetingIndex: number
+  regexCount: number
+}
+
+export function buildSessionView(input: SessionViewInput, caps?: DshGoCaps): DshGoView {
+  if (!input.hasSession) {
+    return {
+      type: 'stack',
+      v: 1,
+      title: L(caps, '酒馆会话', 'Tavern session'),
+      children: [
+        {
+          type: 'callout',
+          tone: 'info',
+          text: L(
+            caps,
+            '请从对话详情页或聊天页「插件」弹层打开本面板，即可管理该会话的酒馆绑定。',
+            'Open this panel from a session to manage its tavern binding.',
+          ),
+        },
+      ],
+    }
+  }
+
+  const none = L(caps, '未绑定', 'none')
+  const items: Array<[string, string]> = [
+    [L(caps, '角色卡', 'Card'), clampText(input.cardName ?? none, 200)],
+    [L(caps, '写作预设', 'Preset'), clampText(input.presetName ?? none, 200)],
+    [L(caps, '玩家人设', 'Persona'), clampText(input.personaName ?? none, 200)],
+    [L(caps, '世界书', 'Worldbooks'), String(Math.max(0, input.worldbookCount))],
+    [L(caps, '会话变量', 'Variables'), String(Math.max(0, input.varCount))],
+    [L(caps, '记忆条目', 'Memory'), String(Math.max(0, input.memoryCount))],
+    [
+      L(caps, '开场白', 'Greeting'),
+      input.greetingCount > 0
+        ? `${Math.min(input.greetingIndex + 1, input.greetingCount)}/${input.greetingCount}`
+        : none,
+    ],
+    [L(caps, '生效正则', 'Regex rules'), String(Math.max(0, input.regexCount))],
+  ]
+
+  return {
+    type: 'stack',
+    v: 1,
+    title: L(caps, '酒馆会话', 'Tavern session'),
+    children: [
+      {
+        type: 'callout',
+        tone: input.enabled ? 'good' : 'warn',
+        text: input.enabled
+          ? L(caps, '酒馆模式已启用：提示词注入生效。', 'Tavern enabled: prompt injection active.')
+          : L(caps, '酒馆模式已停用：零提示词注入、零装饰。', 'Tavern disabled: zero injection.'),
+      },
+      { type: 'keyValue', items },
+      {
+        type: 'actions',
+        items: [
+          {
+            label: input.enabled ? L(caps, '停用酒馆', 'Disable') : L(caps, '启用酒馆', 'Enable'),
+            action: 'toggle',
+            icon: 'power',
+            style: 'primary',
+          },
+          { label: L(caps, '选卡', 'Cards'), action: 'open-cards', icon: 'user' },
+          { label: L(caps, '变量', 'Vars'), action: 'open-vars', icon: 'table' },
+          { label: L(caps, '开场白', 'Greetings'), action: 'open-greetings', icon: 'quote' },
+        ],
+      },
+    ],
+  }
+}
