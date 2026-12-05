@@ -888,7 +888,7 @@ export function SessionBindingModal({
                   </div>
                   {stats.nsfw > 0 && (
                     <div className="tv3-meter-row">
-                      <span>自定义成人向</span>
+                      <span>自定义提示段</span>
                       <span className="tv3-meter-val">{stats.nsfw} 字</span>
                     </div>
                   )}
@@ -916,7 +916,7 @@ export function SessionBindingModal({
                 <pre className="tv3-code-pre">
                   {detail.promptPreview.cardSection}
                   {detail.promptPreview.nsfwSection
-                    ? `\n\n--- [NSFW Slot] ---\n\n${detail.promptPreview.nsfwSection}`
+                    ? `\n\n--- [自定义提示段] ---\n\n${detail.promptPreview.nsfwSection}`
                     : ''}
                 </pre>
               </CollapsibleCard>

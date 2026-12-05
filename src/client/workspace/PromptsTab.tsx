@@ -1,5 +1,5 @@
 /**
- * Workspace Tab 3: Writing Presets (写作预设) + Global Writing Style / Behavior / NSFW Controls.
+ * Workspace Tab 3: Writing Presets (写作预设) + Global Writing Style / Behavior / Custom Prompt Slot Controls.
  *
  * Scope discipline: Always called 「写作预设」, explicitly distinguished from 「DSH Agent 预设」.
  * Detail view uses a Master-Detail Split Workbench (left scannable catalog + right spacious
@@ -1047,18 +1047,18 @@ export function PromptsTab() {
           </CollapsibleCard>
 
           <CollapsibleCard
-            title="自定义成人向提示段"
+            title="自定义提示段"
             badge={<Badge tone={cfgDraft.nsfwEnabled ? 'warn' : 'neutral'}>{cfgDraft.nsfwEnabled ? '已启用' : '默认关闭'}</Badge>}
           >
             <div className="tv3-toggle-row">
               <div className="tv3-toggle-text">
-                <span className="tv3-toggle-title">启用自定义成人向提示槽位</span>
+                <span className="tv3-toggle-title">启用自定义提示槽位</span>
                 <span className="tv3-toggle-desc">
-                  默认严格关闭且正文为空；仅在您手动勾选并填写正文后，才会在 tavern:nsfw 段注入您填写的文本。
+                  默认关闭且正文为空；仅在您手动勾选并填写正文后，才会在系统提示词末尾的独立段落注入您填写的文本。
                 </span>
               </div>
               <Toggle
-                label="启用自定义成人向提示槽位"
+                label="启用自定义提示槽位"
                 checked={cfgDraft.nsfwEnabled}
                 onChange={(nsfwEnabled) => patchCfg({ nsfwEnabled })}
               />
