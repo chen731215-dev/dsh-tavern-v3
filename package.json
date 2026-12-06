@@ -1,6 +1,6 @@
 {
   "name": "dsh-tavern",
-  "version": "3.2.6",
+  "version": "3.2.7",
   "description": "All-in-one DeepSeek Harness Tavern suite (formerly dsh-tavern + dsh-muv-engine + dsh-muv-table): character cards, worldbooks, writing presets, personas, unified regex/HUD sandbox, MUV/ERA variable tables, and memory summaries.",
   "type": "module",
   "license": "PolyForm-Noncommercial-Copyleft-1.0.0",
@@ -70,10 +70,10 @@
         { "id": "tavern-session", "title": { "zh": "酒馆会话", "en": "Tavern Session" }, "icon": "chat", "placement": ["session.tab", "chat.panel"], "presentation": "sheet" },
         { "id": "tavern-cards", "title": { "zh": "角色卡", "en": "Cards" }, "icon": "user", "placement": ["session.tab", "chat.panel", "features"] },
         { "id": "tavern-vars", "title": { "zh": "会话变量", "en": "Variables" }, "icon": "table", "placement": ["session.tab", "chat.panel"] },
-        { "id": "tavern-greetings", "title": { "zh": "开场白", "en": "Greetings" }, "icon": "quote", "placement": ["session.tab", "chat.panel"] }
+        { "id": "tavern-greetings", "title": { "zh": "开场白", "en": "Greetings" }, "icon": "write", "placement": ["session.tab", "chat.panel"] }
       ],
       "composer.actions": [
-        { "id": "tavern-greeting-insert", "label": { "zh": "插入开场白", "en": "Greeting" }, "icon": "quote" },
+        { "id": "tavern-greeting-insert", "label": { "zh": "插入开场白", "en": "Greeting" } },
         { "id": "tavern-toggle", "label": { "zh": "开关酒馆", "en": "Toggle" }, "icon": "power" }
       ],
       "message.actions": [

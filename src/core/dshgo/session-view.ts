@@ -83,7 +83,7 @@ export function buildSessionView(input: SessionViewInput, caps?: DshGoCaps): Dsh
           },
           { label: L(caps, '选卡', 'Cards'), action: 'open-cards', icon: 'user' },
           { label: L(caps, '变量', 'Vars'), action: 'open-vars', icon: 'table' },
-          { label: L(caps, '开场白', 'Greetings'), action: 'open-greetings', icon: 'quote' },
+          { label: L(caps, '开场白', 'Greetings'), action: 'open-greetings', icon: 'write' },
         ],
       },
       // 使用指南安放在会话面板底部：一行 muted 提示（v1 无折叠组件；
