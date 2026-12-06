@@ -303,6 +303,7 @@ test('dshgo session panel: overview reflects binding; toggle flips enabled; open
   const { host, calls } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-session')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' }) // 展开看内容
     const view = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
     assertViewBudget(view)
     const kv = view.children.find((c) => c.type === 'keyValue')
@@ -332,6 +333,35 @@ test('dshgo session panel: overview reflects binding; toggle flips enabled; open
   }
 })
 
+test('dshgo panels fold: default collapsed (title + expand), toggle-fold expands/collapses with refresh', () => {
+  const { host, calls } = seedHost()
+  try {
+    const spec = panelOf(calls, 'tavern-session')
+    // 默认收起：只有标题文本 + 展开按钮，没有 keyValue 内容
+    const collapsed = spec.view({ sessionId: SID }, {})
+    assertViewBudget(collapsed)
+    assert.ok(!collapsed.children.some((c) => c.type === 'keyValue'))
+    const expandBtn = collapsed.children.find((c) => c.type === 'actions' && c.items[0].action === 'toggle-fold')
+    assert.ok(expandBtn)
+    assert.equal(expandBtn.items[0].label, '展开')
+
+    // 展开：出现内容 + 收起按钮
+    const r1 = spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    assert.equal(r1.refresh, true)
+    const expanded = spec.view({ sessionId: SID }, {})
+    assert.ok(expanded.children.some((c) => c.type === 'keyValue'))
+    const collapseBtn = expanded.children.find((c) => c.type === 'actions' && c.items[0].action === 'toggle-fold')
+    assert.equal(collapseBtn.items[0].label, '收起')
+
+    // 再点收起
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    const recollapsed = spec.view({ sessionId: SID }, {})
+    assert.ok(!recollapsed.children.some((c) => c.type === 'keyValue'))
+  } finally {
+    host.dispose()
+  }
+})
+
 test('dshgo cards panel: bind writes binding WITHOUT force-enabling; pagination actions move pages', () => {
   const { host, calls, card } = seedHost()
   try {
@@ -340,6 +370,7 @@ test('dshgo cards panel: bind writes binding WITHOUT force-enabling; pagination 
       extra.push(host.libraryStore.createCard({ name: `路人${i}`, firstMessage: 'hi' }))
     }
     const spec = panelOf(calls, 'tavern-cards')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
     const view0 = spec.view({ sessionId: SID }, {})
     assertViewBudget(view0)
     const list0 = view0.children.find((c) => c.type === 'list')
@@ -376,6 +407,7 @@ test('dshgo vars panel: flattened summary + reset confirm restores card initvar 
   const { host, calls } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-vars')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
     host.sessionStore.applyMessage(SID, "_.set('hp', 55)", 1, 'message')
     const view = spec.view({ sessionId: SID }, {})
     assertViewBudget(view)
@@ -399,6 +431,7 @@ test('dshgo greetings panel: select persists index; insert expands macros; >2000
   const { host, calls, card } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-greetings')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
     const view = spec.view({ sessionId: SID }, {})
     assertViewBudget(view)
     const options = view.children.find((c) => c.type === 'options')
@@ -461,6 +494,7 @@ test('dshgo resilience: store failures degrade to callout/toast, never throw int
   const { host, calls } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-cards')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
     const original = host.libraryStore.listCards.bind(host.libraryStore)
     host.libraryStore.listCards = () => { throw new Error('disk gone') }
     const view = spec.view({ sessionId: SID }, {})
@@ -482,6 +516,7 @@ test('dshgo scope hardening: path-traversal sessionId is rejected, panels fall b
   const { host, calls } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-session')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
     const view = spec.view({ sessionId: '../../etc' }, {})
     assert.equal(view.children[0].type, 'callout')
     const toggled = spec.actions.toggle({ sessionId: '../../etc' }, {})

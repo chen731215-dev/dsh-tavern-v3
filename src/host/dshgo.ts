@@ -33,6 +33,7 @@ import {
   type DshGoService,
   type DshGoView,
   type DshGoViewFn,
+  type DshGoViewNode,
 } from '../core/dshgo/index'
 import {
   expandMacros,
@@ -251,7 +252,51 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
   })
 
   // ── panels ──────────────────────────────────────────────────────────────────
-  svc.panel('tavern-session', {
+  // 每个面板可折叠（默认收起）：v1 无原生折叠组件，用「展开/收起按钮 + 插件自管
+  // 状态 + refresh」实现。收起时只剩标题+按钮，聊天弹层因此保持短小；展开看全文。
+  const panelExpanded = new Map<string, boolean>()
+  const foldToggle = (caps: DshGoCaps, expanded: boolean): DshGoViewNode => ({
+    type: 'actions',
+    items: [
+      {
+        label: expanded ? L(caps, '收起', 'Collapse') : L(caps, '展开', 'Expand'),
+        action: 'toggle-fold',
+        icon: expanded ? 'collapse' : 'expand',
+      },
+    ],
+  })
+  const withFold = (
+    id: string,
+    label: (caps: DshGoCaps) => string,
+    spec: { view: DshGoViewFn; actions: Record<string, DshGoActionHandler> },
+  ): { view: DshGoViewFn; actions: Record<string, DshGoActionHandler> } => ({
+    view: safeView((scope, caps) => {
+      const title = label(caps)
+      const expanded = panelExpanded.get(id) ?? false
+      const full = spec.view(scope, caps)
+      if (expanded) {
+        return { type: 'stack', v: 1, title, children: [...full.children, foldToggle(caps, true)] }
+      }
+      return {
+        type: 'stack',
+        v: 1,
+        title,
+        children: [{ type: 'text', text: `**${title}**` }, foldToggle(caps, false)],
+      }
+    }),
+    actions: {
+      'toggle-fold': safeAction(() => {
+        panelExpanded.set(id, !(panelExpanded.get(id) ?? false))
+        return { refresh: true }
+      }),
+      ...spec.actions,
+    },
+  })
+
+  svc.panel('tavern-session', withFold(
+    'tavern-session',
+    (caps) => L(caps, '酒馆会话', 'Tavern session'),
+    {
     view: safeView((scope, caps) => {
       const sid = sidOf(scope)
       if (!sid) {
@@ -287,9 +332,12 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
       'open-vars': safeAction(() => ({ open: 'panel:tavern-vars' })),
       'open-greetings': safeAction(() => ({ open: 'panel:tavern-greetings' })),
     },
-  })
+  }))
 
-  svc.panel('tavern-cards', {
+  svc.panel('tavern-cards', withFold(
+    'tavern-cards',
+    (caps) => L(caps, '角色卡', 'Cards'),
+    {
     view: safeView((scope, caps) => {
       const sid = sidOf(scope)
       const cards = libraryStore.listCards().slice().sort((a, b) => b.updatedAt - a.updatedAt)
@@ -333,9 +381,12 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
         return { refresh: true }
       }),
     },
-  })
+  }))
 
-  svc.panel('tavern-vars', {
+  svc.panel('tavern-vars', withFold(
+    'tavern-vars',
+    (caps) => L(caps, '会话变量', 'Variables'),
+    {
     view: safeView((scope, caps) => {
       const sid = sidOf(scope)
       if (!sid) {
@@ -364,9 +415,12 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
         return { toast: le(event, '已重置为卡初值', 'Reset to initvar'), refresh: true }
       }),
     },
-  })
+  }))
 
-  svc.panel('tavern-greetings', {
+  svc.panel('tavern-greetings', withFold(
+    'tavern-greetings',
+    (caps) => L(caps, '开场白', 'Greetings'),
+    {
     view: safeView((scope, caps) => {
       const sid = sidOf(scope)
       if (!sid) {
@@ -395,7 +449,7 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
       }),
       'insert-greeting': safeAction((scope, event) => insertGreeting(sidOf(scope), event)),
     },
-  })
+  }))
 
   // ── composer.actions / message.actions ─────────────────────────────────────
   svc.on('tavern-greeting-insert', safeAction((scope, event) => insertGreeting(sidOf(scope), event)))
