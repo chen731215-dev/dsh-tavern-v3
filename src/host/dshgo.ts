@@ -192,10 +192,14 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
     const { binding } = readSession(sid)
     const next = !binding.enabled
     sessionStore.saveBinding(sid, { enabled: next })
-    return {
+    const result: Record<string, unknown> = {
       toast: next ? le(event, '酒馆已启用', 'Tavern enabled') : le(event, '酒馆已停用', 'Tavern disabled'),
-      refresh: true,
     }
+    // refresh 缺省指向「发起点按的面板」；从输入框胶囊（composer.actions）点按时
+    // 没有面板上下文，refresh 会被 App 判为非法效果并报「出错了」。仅在面板内
+    // 点按（surface === 'panel'）时才刷新视图；胶囊路径靠状态条轮询自然更新。
+    if (event.surface === 'panel') result.refresh = true
+    return result
   }
 
   // ── composer.strip: card name + live variable count (poll cheap reads) ─────

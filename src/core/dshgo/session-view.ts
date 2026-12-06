@@ -88,10 +88,15 @@ export function buildSessionView(input: SessionViewInput, caps?: DshGoCaps): Dsh
       },
       // 使用指南安放在会话面板底部：一行 muted 提示（v1 无折叠组件；
       // accordion 在 1.6.1 实测报「1 项有误」，不用）。完整指南见包内 TUTORIAL.md。
+      // 网页版切换是 App 动作而非页面，协议禁止插件效果切换界面模式，故只能指引入口。
       {
         type: 'text',
         tone: 'muted',
-        text: L(caps, '用法：选卡 → 开启 → 聊天；完整功能切网页模式', 'Pick a card → enable → chat; web mode for the full workspace'),
+        text: L(
+          caps,
+          '用法：选卡 → 开启 → 聊天。状态栏美化与完整工作台在网页版：回对话列表，点顶部「切换到网页界面」。',
+          'Pick a card → enable → chat. For the status bar and full workspace, go back to the session list and tap "Switch to web" at the top.',
+        ),
       },
     ],
   }

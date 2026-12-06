@@ -303,11 +303,16 @@ test('dshgo session panel: overview reflects binding; toggle flips enabled; open
     assert.ok(kv.items.some(([k, v]) => k === '角色卡' && v === '白凝冰'))
     assert.equal(view.children[0].tone, 'good')
 
-    const toggled = spec.actions.toggle({ sessionId: SID }, { action: 'toggle', value: {} })
+    const toggled = spec.actions.toggle({ sessionId: SID }, { surface: 'panel', action: 'toggle', value: {} })
     assert.equal(toggled.refresh, true)
     assert.equal(host.sessionStore.getBinding(SID).enabled, false)
+    // 从输入框胶囊（composer.actions）点按：无面板上下文，不得返回 refresh（会被 App 判非法）
+    const viaComposer = onOf(calls, 'tavern-toggle')({ sessionId: SID }, { surface: 'composer.actions' })
+    assert.equal(viaComposer.refresh, undefined)
+    assert.ok(viaComposer.toast)
+    assert.equal(host.sessionStore.getBinding(SID).enabled, true)
     const offView = spec.view({ sessionId: SID }, {})
-    assert.equal(offView.children[0].tone, 'warn')
+    assert.equal(offView.children[0].tone, 'good')
 
     assert.deepEqual(spec.actions['open-cards']({ sessionId: SID }, {}), { open: 'panel:tavern-cards' })
     assert.deepEqual(spec.actions['open-vars']({ sessionId: SID }, {}), { open: 'panel:tavern-vars' })

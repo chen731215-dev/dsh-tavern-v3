@@ -2,6 +2,12 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.2.4 — 开关酒馆报错修复与网页版指引（2026-12-06）
+
+- **「开关酒馆」连点报错修复**：`toggleBinding` 原先无条件返回 `refresh:true`；从输入框胶囊（composer.actions）点按时没有面板上下文，`refresh` 被 App 判为非法效果 → 弹「『酒馆』出错了」，启用提示也被吞。改为仅当 `event.surface === 'panel'` 时才 refresh，胶囊路径靠状态条轮询更新；启用/停用提示均正常。
+- **网页版入口指引**：网页版切换是 App 动作而非页面，NA 协议禁止插件效果切换界面模式，无法做原生跳转按钮；会话面板底部提示改为明确指引「回对话列表点顶部『切换到网页界面』」。
+- 门禁：typecheck + build + 49/49 测试全绿。
+
 ## 3.2.3 — 展开修复、弹层秒开、HUD 整体缩放（2026-12-06）
 
 - **「展开/收起」真正生效**：`.tv3-hud-frame{display:block}` 覆盖了 `hidden` 属性的默认 `display:none`，导致折叠按钮点了没反应、默认收起也收不起来；补 `[hidden]{display:none}` + 内联 display 双保险。
