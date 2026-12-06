@@ -115,6 +115,10 @@ export function SessionHeaderChip({ sessionId }: SessionHeaderChipProps) {
 
   if (!sessionId) return null
 
+  // dsh-go 原生「插件」弹层把网页部件装进 iframe 岛；单独一枚顶栏胶囊在那里
+  // 是无意义碎片（用户反馈「只有一小段非常奇怪」）——岛内隐藏，真实网页顶栏保留。
+  if (typeof window !== 'undefined' && window.self !== window.top) return null
+
   const enabled = Boolean(detail?.binding.enabled)
   const activeCardName = detail?.card?.name || (enabled ? '酒馆已开启' : '酒馆')
 

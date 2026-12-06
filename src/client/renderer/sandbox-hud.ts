@@ -151,8 +151,17 @@ function onWindowMessage(e: MessageEvent): void {
   if (op === 'send') {
     const text = typeof data.text === 'string' ? data.text.trim() : ''
     if (text) {
-      const ok = tavernStore.deliverTextToComposer(text, rec.sessionId, Boolean(data.replace))
-      tavernStore.toast(ok ? '已将角色卡指令填入输入框' : '已复制指令，请手动粘贴发送', ok ? 'ok' : 'info')
+      // 卡内指令（sendMessageAsUser / triggerSlash）语义是「发送」，直接推进剧情；
+      // 宿主不支持 submit 时退回填入输入框。
+      const result = tavernStore.deliverTextAndSend(text, rec.sessionId)
+      tavernStore.toast(
+        result === 'sent'
+          ? '已发送角色卡指令'
+          : result === 'filled'
+            ? '已将角色卡指令填入输入框，请点发送'
+            : '未能写入输入框，请手动输入',
+        result === 'failed' ? 'err' : result === 'sent' ? 'ok' : 'info',
+      )
     }
     return
   }
@@ -368,7 +377,18 @@ export function mountHudInline(
   const { frame, record } = createSandboxedFrame(html, opts, false)
 
   if (opts.collapsible) {
-    let open = opts.defaultOpen === true
+    // 折叠状态带记忆：同一会话同一标题的 HUD，用户展开过就记住展开；
+    // 没有记忆时按 defaultOpen（管线统一传 false，默认收起不挡其他插件）。
+    const memoryKey = `tv3.hudopen.${opts.sessionId || 'global'}.${opts.title || 'hud'}`
+    let remembered: boolean | null = null
+    try {
+      const raw = window.localStorage.getItem(memoryKey)
+      if (raw === '1') remembered = true
+      else if (raw === '0') remembered = false
+    } catch {
+      // Ignore storage access errors
+    }
+    let open = remembered ?? opts.defaultOpen === true
     frame.hidden = !open
     const toggleBtn = document.createElement('button')
     toggleBtn.type = 'button'
@@ -382,6 +402,11 @@ export function mountHudInline(
     toggleBtn.addEventListener('click', () => {
       open = !open
       syncToggle()
+      try {
+        window.localStorage.setItem(memoryKey, open ? '1' : '0')
+      } catch {
+        // Ignore quota/security failures
+      }
     })
     const btnGroup = document.createElement('div')
     btnGroup.className = 'tv3-row'

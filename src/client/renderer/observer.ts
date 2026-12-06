@@ -196,8 +196,16 @@ export function startTavernObserver(): () => void {
   // Initial pass if already on an enabled session
   syncWithStore()
 
+  // Heartbeat: on web reload the message DOM may render AFTER the initial sweep
+  // and no further mutations arrive, leaving messages undecorated. A slow
+  // idempotent re-sweep guarantees decoration without relying on mutation timing.
+  const heartbeat = window.setInterval(() => {
+    if (!disposed) scheduleSweep()
+  }, 4000)
+
   return () => {
     disposed = true
+    window.clearInterval(heartbeat)
     if (rafId) {
       window.cancelAnimationFrame(rafId)
       rafId = 0

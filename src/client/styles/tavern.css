@@ -1181,8 +1181,9 @@ html[data-platform='darwin'] .tv3-workspace {
 }
 
 /* 手机会话顶栏空间窄：胶囊缩小并保证完整显示（不被裁切），
-   辅助的「酒馆状态」按钮在窄屏隐藏（侧栏仍可从工作台/原生面板进入）。 */
-@media (max-width: 740px) {
+   辅助的「酒馆状态」按钮在窄屏隐藏（侧栏仍可从工作台/原生面板进入）。
+   900px 与 dsh-go 网页手机布局的实际视口对齐（740px 实测不生效）。 */
+@media (max-width: 900px) {
   .tv3-chip-wrap {
     min-width: 0;
     max-width: 100%;

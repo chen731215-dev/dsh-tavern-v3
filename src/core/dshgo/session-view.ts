@@ -86,6 +86,13 @@ export function buildSessionView(input: SessionViewInput, caps?: DshGoCaps): Dsh
           { label: L(caps, '开场白', 'Greetings'), action: 'open-greetings', icon: 'quote' },
         ],
       },
+      // 使用指南安放在会话面板底部：一行 muted 提示（v1 无折叠组件；
+      // accordion 在 1.6.1 实测报「1 项有误」，不用）。完整指南见包内 TUTORIAL.md。
+      {
+        type: 'text',
+        tone: 'muted',
+        text: L(caps, '用法：选卡 → 开启 → 聊天；完整功能切网页模式', 'Pick a card → enable → chat; web mode for the full workspace'),
+      },
     ],
   }
 }

@@ -2,6 +2,16 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.2.2 — 剧情直发、HUD 收纳与手机兼容第二批（2026-12-06）
+
+- **剧情选项/卡内指令一键直发**：`<options>` 快捷行动与卡内 `sendMessageAsUser`/`triggerSlash` 改为「填入并立即提交」（宿主 InputActions.submit），不再需要手动点发送；宿主不支持 submit 时退回填入并提示。
+- **内嵌 HUD 全部可折叠、默认收起、带记忆**：状态栏/变量面板等不再默认展开挡住其他插件；同一会话同一标题展开过一次即记住（localStorage）。
+- **卡内 HTML 手机兼容（ST 式）**：沙盒注入 `viewport` meta（缺失时）+ 固定宽度卡片按 iframe 宽度自适应缩放（zoom），灰色状态段不再横向只有一半；随 resize/延迟重测。
+- **原生弹层网页碎片清除**：dsh-go「插件」弹层的 iframe 岛内不再渲染孤零零的会话胶囊（`window.self !== window.top` 时隐藏），真实网页顶栏保留。
+- **胶囊窄屏断点修正**：740px → 900px，对齐 dsh-go 网页手机布局实际视口，「黄金庭院」胶囊完整显示。
+- **使用指南**：会话面板底部一行用法提示；完整指南见包内 TUTORIAL.md / DSHGO.md。（accordion 组件在 1.6.1 报诊断，弃用。）
+- 门禁：typecheck + build + 49/49 测试全绿。
+
 ## 3.2.1 — 手机端网页 UI 修正与原生适配层恢复（2026-12-06）
 
 - **恢复 dsh-go 原生适配层**：上一轮未提交改动误删了 `dshGo` 清单与 `src/host/dshgo.ts`/`src/core/dshgo/`，本版完整恢复（3.2.0 的原生状态条/面板/胶囊/消息菜单）。

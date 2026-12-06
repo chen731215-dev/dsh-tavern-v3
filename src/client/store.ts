@@ -160,6 +160,28 @@ class TavernStore {
   }
 
   /**
+   * Deliver text into the composer AND submit it immediately (story options /
+   * card commands should advance the plot with one tap, not require a second
+   * manual send). Returns 'sent' when the host InputActions submitted, 'filled'
+   * when only insertion succeeded (host without submit support), else 'failed'.
+   */
+  deliverTextAndSend(text: string, sessionId?: string | null): 'sent' | 'filled' | 'failed' {
+    const ok = this.deliverTextToComposer(text, sessionId, true)
+    if (!ok) return 'failed'
+    const sid = sessionId || this.state.activeSessionId
+    const actions = sid ? this.inputActionsBySession.get(sid) : undefined
+    if (actions && typeof actions.submit === 'function') {
+      try {
+        actions.submit()
+        return 'sent'
+      } catch {
+        return 'filled'
+      }
+    }
+    return 'filled'
+  }
+
+  /**
    * Deliver text cleanly into the active DSH composer (Lexical InputActions first,
    * falling back to focused `[contenteditable="true"]` insertion).
    */

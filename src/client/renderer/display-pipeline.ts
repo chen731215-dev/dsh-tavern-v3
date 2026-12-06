@@ -1201,9 +1201,13 @@ function renderInteractiveOptions(container: HTMLElement, options: string[], ses
     btn.className = 'tv3-option-btn'
     btn.textContent = opt
     btn.addEventListener('click', () => {
-      const ok = tavernStore.deliverTextToComposer(opt, sessionId)
-      if (ok) {
-        tavernStore.toast('已将选项填入输入框', 'ok')
+      const result = tavernStore.deliverTextAndSend(opt, sessionId)
+      if (result === 'sent') {
+        tavernStore.toast('已发送选项，剧情继续', 'ok')
+      } else if (result === 'filled') {
+        tavernStore.toast('已将选项填入输入框，请点发送', 'info')
+      } else {
+        tavernStore.toast('未能写入输入框，请手动输入', 'err')
       }
     })
     box.appendChild(btn)
@@ -1347,8 +1351,8 @@ export function decorateMessageElement(
   const renderArtifact = (art: RenderedRegexArtifact): boolean => {
     const targetSlot = art.position === 'top' ? topSlot : bottomSlot
     if ((art.dialect === 'document' || art.dialect === 'fragment') && enableSandbox) {
-      const isFoldableAddon =
-        art.position === 'top' || /变量|var|updatevariable|思维链|think|cot|手册/i.test(art.ruleName)
+      // 所有内嵌 HUD 一律可折叠、默认收起（带记忆），避免挡住其他插件内容；
+      // 用户展开过一次后，同一会话同一标题的 HUD 记住展开状态。
       const disposeHud = mountHudInline(targetSlot, art.html, {
         title: `${charName} · ${art.ruleName || '界面'}`,
         sessionId: detail.sessionId,
@@ -1356,8 +1360,8 @@ export function decorateMessageElement(
         userName,
         initialVars: detail.variables?.state ?? null,
         messageText: rawText,
-        collapsible: isFoldableAddon,
-        defaultOpen: !isFoldableAddon,
+        collapsible: true,
+        defaultOpen: false,
       })
       disposers.push(disposeHud)
       renderedAnyHud = true
@@ -1394,6 +1398,8 @@ export function decorateMessageElement(
           userName,
           initialVars: detail.variables?.state ?? null,
           messageText: rawText,
+          collapsible: true,
+          defaultOpen: false,
         })
         disposers.push(disposeHud)
         renderedAnyHud = true
@@ -1468,6 +1474,8 @@ export function decorateMessageElement(
             userName,
             initialVars: detail.variables?.state ?? null,
             messageText: rawText,
+            collapsible: true,
+            defaultOpen: false,
           })
           disposers.push(disposeHud)
           renderedAnyHud = true

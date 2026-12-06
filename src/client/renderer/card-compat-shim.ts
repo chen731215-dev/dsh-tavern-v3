@@ -1168,6 +1168,35 @@ function rewriteViewportHeights(){
   } catch (_) {}
 }
 
+// 6b. Mobile compatibility (ST-style): ensure a device-width viewport meta and
+// shrink-to-fit fixed-width cards. Many ST cards are authored for desktop and
+// overflow narrow phone iframes (gray section bars cut in half). ST mobile
+// relies on viewport meta + responsive CSS; for cards without it we scale the
+// whole document down to the iframe width (zoom is supported by Chromium WebView).
+function ensureViewportMeta(){
+  try {
+    if (!document.querySelector('meta[name="viewport"]')) {
+      var m = document.createElement("meta");
+      m.name = "viewport";
+      m.content = "width=device-width, initial-scale=1";
+      (document.head || document.documentElement).appendChild(m);
+    }
+  } catch (_) {}
+}
+
+function fitCardWidth(){
+  try {
+    var b = document.body;
+    if (!b) return;
+    b.style.zoom = "";
+    var sw = Math.max(b.scrollWidth || 0, document.documentElement.scrollWidth || 0);
+    var w = window.innerWidth || document.documentElement.clientWidth || 0;
+    if (w > 0 && sw > w + 2) {
+      b.style.zoom = String(Math.max(0.3, w / sw));
+    }
+  } catch (_) {}
+}
+
 // 7. Convergent height measurement & reporting
 var lastSentH = 0;
 var measureTimer = 0;
@@ -1197,7 +1226,9 @@ function scheduleMeasure(){
 }
 
 function onDomReady(){
+  ensureViewportMeta();
   rewriteViewportHeights();
+  fitCardWidth();
   reportHeight();
   postHost({ op: "ready" });
   try {
@@ -1213,6 +1244,8 @@ function onDomReady(){
   // Late re-measures: slow mobile WebViews finish fonts/sections after first paint.
   window.setTimeout(reportHeight, 1200);
   window.setTimeout(reportHeight, 2800);
+  window.setTimeout(fitCardWidth, 600);
+  window.setTimeout(fitCardWidth, 2000);
 }
 
 if (document.readyState === "loading") {
@@ -1221,9 +1254,15 @@ if (document.readyState === "loading") {
   onDomReady();
 }
 window.addEventListener("load", function(){
+  ensureViewportMeta();
   rewriteViewportHeights();
+  fitCardWidth();
   reportHeight();
   eventEmit(mvuEvents.VARIABLE_INITIALIZED, clone(stateStore));
+});
+window.addEventListener("resize", function(){
+  fitCardWidth();
+  scheduleMeasure();
 });
 })();</script>`
 }
