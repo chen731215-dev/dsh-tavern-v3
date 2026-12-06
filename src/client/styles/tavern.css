@@ -47,6 +47,8 @@
   container-name: tv3-ws;
 }
 
+/* dsh-go App 的「网页版手机布局」会自己为原生顶栏预留空间，
+   插件不要再叠加 padding-top（叠加会出现双倍空白）。桌面 macOS 宿主按变量预留。 */
 html[data-platform='darwin'] .tv3-workspace {
   padding-top: var(--dsh-frame-top-clearance, 0px);
 }
@@ -67,6 +69,8 @@ html[data-platform='darwin'] .tv3-workspace {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  /* basis 0：不让长副标题的 max-content 宽度把操作区挤到下一行 */
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -100,7 +104,10 @@ html[data-platform='darwin'] .tv3-workspace {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex: none;
+  /* 操作区常驻标题行右侧（符合页头操作习惯）；极窄换行时也靠右 */
+  margin-left: auto;
+  align-self: flex-start;
 }
 
 .tv3-ws-tabs-row {
@@ -269,12 +276,18 @@ html[data-platform='darwin'] .tv3-workspace {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  /* 滚动容器内禁止压缩：否则白底盒被压小、nowrap 文字溢出，
+     看起来就是「选中白块与文字不居中」。横向放不下时容器滚动。 */
+  flex: none;
   border: none;
   background: transparent;
   color: var(--dsw-alias-label-secondary, #57606a);
   font-size: 13px;
   font-weight: 500;
-  padding: 6px 12px;
+  /* 固定行盒高度：中文字形在固定 line-height 内垂直居中，
+     且不随字重 500→600 变化漂移（选中白块与文字始终居中）。 */
+  line-height: 20px;
+  padding: 4px 12px;
   border-radius: 7px;
   cursor: pointer;
   white-space: nowrap;
@@ -294,12 +307,14 @@ html[data-platform='darwin'] .tv3-workspace {
 
 .tv3-pills-sm .tv3-pill {
   font-size: 12px;
-  padding: 4px 10px;
+  line-height: 18px;
+  padding: 3px 10px;
 }
 
 .tv3-pill-count {
   font-size: 11px;
   font-weight: 600;
+  line-height: 16px;
   padding: 0 5px;
   border-radius: 999px;
   corner-shape: round;
@@ -1064,6 +1079,24 @@ html[data-platform='darwin'] .tv3-workspace {
   background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.03));
 }
 
+/* 手机（dsh-go 网页模式）：App 的返回键/菜单键是悬浮在 WebView 之上的原生控件，
+   网页 DOM 无法盖住它们。弹层改为从原生键下方开始的全宽薄页，
+   原生键落在遮罩上，不再与弹层内容重叠。128px ≈ 原生键下缘(120dp)+8dp 余量。 */
+@media (pointer: coarse) and (max-width: 900px) {
+  .tv3-modal-backdrop {
+    align-items: flex-end;
+    padding: calc(env(safe-area-inset-top, 0px) + 128px) 0 0;
+  }
+  .tv3-modal {
+    max-width: 100%;
+    max-height: calc(100vh - env(safe-area-inset-top, 0px) - 128px);
+    border-radius: 16px 16px 0 0;
+  }
+  .tv3-modal-xl {
+    height: auto;
+  }
+}
+
 /* ── Toast Stack ────────────────────────────────────────────────────────── */
 
 .tv3-toast-host {
@@ -1145,6 +1178,27 @@ html[data-platform='darwin'] .tv3-workspace {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 手机会话顶栏空间窄：胶囊缩小并保证完整显示（不被裁切），
+   辅助的「酒馆状态」按钮在窄屏隐藏（侧栏仍可从工作台/原生面板进入）。 */
+@media (max-width: 740px) {
+  .tv3-chip-wrap {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .tv3-chip-wrap > .tv3-btn {
+    display: none;
+  }
+  .tv3-header-chip {
+    max-width: 110px;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+    gap: 4px;
+    flex-shrink: 1;
+    min-width: 0;
+  }
 }
 
 .tv3-session-modal-grid {
@@ -1396,11 +1450,11 @@ html[data-platform='darwin'] .tv3-workspace {
 
 .tv3-hero-compact {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
+  text-align: center;
   gap: 8px;
-  padding: 7px 12px;
+  padding: 10px 12px;
   border-radius: 10px;
   border: 1px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
   background: var(--dsw-alias-settings-card-fill, transparent);

@@ -51,6 +51,10 @@ export function createTsCssPlugin() {
         const css = fs.readFileSync(id, 'utf8')
         return `export default ${JSON.stringify(css)};\n`
       }
+      if (id.endsWith('.json')) {
+        // JSON imports (e.g. package.json version) — no extra rollup plugin needed.
+        return `export default ${fs.readFileSync(id, 'utf8')};\n`
+      }
       return null
     },
     transform(code, id) {

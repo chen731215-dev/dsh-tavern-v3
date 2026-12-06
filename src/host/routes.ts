@@ -10,6 +10,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { inflateSync } from 'node:zlib'
+import pkg from '../../package.json'
 import {
   applyRegexRules,
   buildSystemPrompt,
@@ -597,7 +598,7 @@ export function createTavernRequestHandler(
       // ── Bootstrap & Providers ────────────────────────────────────────────
       if (segments.length === 1 && segments[0] === 'bootstrap' && method === 'GET') {
         const payload: BootstrapPayload = {
-          version: '3.0.2',
+          version: pkg.version,
           cards: libraryStore.listCards(),
           worldbooks: libraryStore.listWorldbooks(),
           presets: libraryStore.listPresets(),

@@ -1141,13 +1141,18 @@ window.addEventListener("message", function(ev){
   }
 });
 
-// 6. Rewrite min-height:*vh / height:100vh rules so iframe height converges cleanly
+// 6. Rewrite min-height:*vh / height:*vh rules so iframe height converges cleanly.
+// height:100vh containers otherwise clamp content to the CURRENT iframe height
+// (120px initial), so the HUD only ever shows a small segment on slow WebViews.
 function rewriteViewportHeights(){
   try {
     var styles = document.querySelectorAll("style");
     for (var i = 0; i < styles.length; i++) {
       var el = styles[i];
       var css = el.textContent || "";
+      if (/(^|[^-\\w])height\\s*:\\s*\\d+(?:\\.\\d+)?(?:d|l|s)?vh/i.test(css)) {
+        el.textContent = css.replace(/(^|[^-\\w])height\\s*:\\s*\\d+(?:\\.\\d+)?(?:d|l|s)?vh/gi, "$1height:auto");
+      }
       if (/min-height\\s*:\\s*\\d+(?:\\.\\d+)?(?:d|l|s)?vh/i.test(css)) {
         el.textContent = css.replace(/min-height\\s*:\\s*\\d+(?:\\.\\d+)?(?:d|l|s)?vh/gi, "min-height:auto");
       }
@@ -1205,6 +1210,9 @@ function onDomReady(){
   } catch (_) {}
   window.setTimeout(reportHeight, 120);
   window.setTimeout(reportHeight, 450);
+  // Late re-measures: slow mobile WebViews finish fonts/sections after first paint.
+  window.setTimeout(reportHeight, 1200);
+  window.setTimeout(reportHeight, 2800);
 }
 
 if (document.readyState === "loading") {
@@ -1226,11 +1234,16 @@ export interface ConvergentHeightState {
   lastSmallDelta: number
   steadyHits: number
   locked: boolean
+  /** When the small-delta lock engaged; auto-expires so slow legitimate growth is not stuck. */
+  lockedAt?: number
   frame: { style: { height: string } }
 }
 
 /**
  * Convergent height update with (1, 40] repeating-delta lock (permanently fixes issue #18).
+ * The lock auto-expires after 1.5 s: viewport feedback loops repeat within milliseconds,
+ * while slow mobile WebViews grow content in small steps over seconds — those must not
+ * be locked out (HUD "only a small segment" bug on phones).
  */
 export function applyConvergentHeight(rec: ConvergentHeightState, rawH: number): void {
   if (rec.isFloat) return
@@ -1252,11 +1265,20 @@ export function applyConvergentHeight(rec: ConvergentHeightState, rawH: number):
   }
 
   // Small positive delta in (1, 40]: detect repeating scrollbar/padding offset feedback loop
-  if (rec.locked) return
+  if (rec.locked) {
+    if (typeof rec.lockedAt === 'number' && Date.now() - rec.lockedAt > 1500) {
+      rec.locked = false
+      rec.steadyHits = 0
+      rec.lastSmallDelta = 0
+    } else {
+      return
+    }
+  }
   if (rec.lastSmallDelta > 0 && Math.abs(delta - rec.lastSmallDelta) <= 1) {
     rec.steadyHits += 1
     if (rec.steadyHits >= 2) {
       rec.locked = true
+      rec.lockedAt = Date.now()
       return
     }
   } else {
