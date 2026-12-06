@@ -65,10 +65,19 @@ export function buildGreetingsView(input: GreetingsViewInput, caps?: DshGoCaps):
     })
   }
 
+  // 原生弹层只放短预览（整段开场白可能上千字，全渲染会让弹层超长、滚动失控）；
+  // 完整文本经「插入输入框」或网页版查看，插入用的是未截断的 preparedGreeting。
   children.push({
     type: 'text',
-    text: clampText(input.previewText, 2000) || L(caps, '（空开场白）', '(empty greeting)'),
+    text: clampText(input.previewText, 160) || L(caps, '（空开场白）', '(empty greeting)'),
   })
+  if (input.previewText.length > 160) {
+    children.push({
+      type: 'text',
+      tone: 'muted',
+      text: L(caps, '仅显示开头，完整开场白点「插入输入框」或网页版查看', 'Preview only; insert or open web mode for the full text'),
+    })
+  }
   children.push({
     type: 'actions',
     items: [

@@ -136,6 +136,12 @@ test('dshgo greetings view: options ≤8 with clamped selected, preview text, ov
   assert.ok(view.children.some((c) => c.type === 'text' && c.text === '你好，白凝冰'))
   assert.ok(view.children.some((c) => c.type === 'actions' && c.items[0].action === 'insert-greeting'))
 
+  // 长开场白只渲染短预览（≤160）+ 提示，避免原生弹层超长滚动失控
+  const longPreview = buildGreetingsView({ hasSession: true, greetings, selected: 0, previewText: '长'.repeat(2000) })
+  const longText = longPreview.children.find((c) => c.type === 'text' && c.text.startsWith('长'))
+  assert.ok(longText.text.length <= 161)
+  assert.ok(longPreview.children.some((c) => c.type === 'text' && c.tone === 'muted'))
+
   const many = buildGreetingsView({ hasSession: true, greetings: Array.from({ length: 10 }, (_, i) => `g${i}`), selected: 99, previewText: 'x' })
   const manyOptions = many.children.find((c) => c.type === 'options')
   assert.equal(manyOptions.options.length, 8)
