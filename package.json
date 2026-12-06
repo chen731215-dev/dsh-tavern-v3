@@ -23,6 +23,8 @@
   },
   "keywords": [
     "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
     "deepseek-harness",
     "tavern",
     "roleplay",
@@ -46,7 +48,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": ">=0.2.2-rc.1"
   },
   "dsh": {
     "bundle": {
