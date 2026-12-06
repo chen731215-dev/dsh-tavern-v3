@@ -196,16 +196,24 @@ export function startTavernObserver(): () => void {
   // Initial pass if already on an enabled session
   syncWithStore()
 
+  const onVisibilityChange = () => {
+    if (!disposed && !document.hidden) {
+      scheduleSweep()
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
   // Heartbeat: on web reload the message DOM may render AFTER the initial sweep
-  // and no further mutations arrive, leaving messages undecorated. A slow
-  // idempotent re-sweep guarantees decoration without relying on mutation timing.
+  // and no further mutations arrive, leaving messages undecorated. Skip when
+  // hidden/backgrounded to avoid wasting CPU/battery.
   const heartbeat = window.setInterval(() => {
-    if (!disposed) scheduleSweep()
+    if (!disposed && !document.hidden) scheduleSweep()
   }, 4000)
 
   return () => {
     disposed = true
     window.clearInterval(heartbeat)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
     if (rafId) {
       window.cancelAnimationFrame(rafId)
       rafId = 0

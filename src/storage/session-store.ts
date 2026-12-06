@@ -151,9 +151,29 @@ function computeReplaceDiffs(
 
 export class SessionStore {
   private readonly paths: TavernPaths
+  private readonly listeners = new Set<(sessionId: string) => void>()
 
   constructor(paths: TavernPaths) {
     this.paths = paths
+  }
+
+  /** Subscribe to session mutations (binding, variables, memory). Returns unsubscribe. */
+  public onChange(listener: (sessionId: string) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private notifyChange(sid: string): void {
+    if (this.listeners.size === 0) return
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(sid)
+      } catch {
+        // Ignore subscriber errors so storage writes never fail
+      }
+    }
   }
 
   private sessionDir(sid: string): string {
@@ -236,6 +256,7 @@ export class SessionStore {
       updatedAt: Date.now(),
     }
     writeJsonAtomic(this.memoryFile(targetSid), cloned)
+    this.notifyChange(targetSid)
     return cloned
   }
 
@@ -261,6 +282,7 @@ export class SessionStore {
       updatedAt: Date.now(),
     })
     writeJsonAtomic(this.bindingFile(sid), merged)
+    this.notifyChange(sid)
     return merged
   }
 
@@ -271,6 +293,7 @@ export class SessionStore {
       vars.snapshots = vars.snapshots.slice(-MAX_SNAPSHOTS)
     }
     writeJsonAtomic(this.variablesFile(sid), vars)
+    this.notifyChange(sid)
     return vars
   }
 
@@ -461,6 +484,7 @@ export class SessionStore {
     }
     memory.updatedAt = Date.now()
     writeJsonAtomic(this.memoryFile(sid), memory)
+    this.notifyChange(sid)
     return { item, memory }
   }
 
@@ -493,6 +517,7 @@ export class SessionStore {
       updatedAt: Date.now(),
     }
     writeJsonAtomic(this.memoryFile(sid), next)
+    this.notifyChange(sid)
     return next
   }
 
@@ -505,6 +530,7 @@ export class SessionStore {
     memory.items = nextItems
     memory.updatedAt = Date.now()
     writeJsonAtomic(this.memoryFile(sid), memory)
+    this.notifyChange(sid)
     return { deleted: true, memory }
   }
 }

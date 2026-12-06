@@ -78,8 +78,10 @@ export function buildCardsView(input: CardsViewInput, caps?: DshGoCaps): DshGoVi
       if (snippet) subtitleParts.push(clampText(snippet, 40))
       const row: Record<string, unknown> = {
         title: clampText(card.name || card.id, 200),
-        subtitle: clampText(subtitleParts.join(' · '), 200),
         icon: 'user',
+      }
+      if (subtitleParts.length > 0) {
+        row.subtitle = clampText(subtitleParts.join(' · '), 200)
       }
       if (input.boundCardId === card.id) {
         row.trailing = L(caps, '使用中', 'in use')

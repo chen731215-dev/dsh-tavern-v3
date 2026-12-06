@@ -841,3 +841,77 @@ test('End-to-end decorateMessageElement: folds CoT with inline <code> tags, pres
     globalThis.document = prevDoc
   }
 })
+
+test('Sandbox Shim & HUD (v3.3.0): rewriteViewportHeights keeps height:auto AND min-height:0 together + op:measure + computeHudScaleLayout', async () => {
+  const html = '<!doctype html><html><head><style>.box{height:100vh;min-height:100vh;line-height:1.5vh}</style></head><body></body></html>'
+  const doc = shimMod.buildCardSandboxDocument(html, {
+    uid: 'hud-vh',
+    charName: '角色',
+    userName: '用户',
+    sessionId: 'sess-vh',
+  })
+
+  // Extract injected shim script and execute inside a minimal DOM mock
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(doc)
+  assert.ok(scriptMatch, 'Shim script must be present')
+  assert.ok(scriptMatch[1].includes('d.op === "measure"'), 'Shim must support host op:"measure" on expand')
+
+  const styleNode = { textContent: '.box{height:100vh;min-height:100vh;line-height:1.5vh}' }
+  const msgListeners = []
+  const sandbox = {
+    window: {
+      __tv3CompatOn: undefined,
+      addEventListener: (ev, fn) => { if (ev === 'message') msgListeners.push(fn) },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+    },
+    document: {
+      readyState: 'loading',
+      documentElement: { style: {}, appendChild: () => {} },
+      body: { style: {} },
+      head: { appendChild: () => {} },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'style' ? [styleNode] : []),
+      createElement: () => ({ style: {} }),
+      addEventListener: (ev, fn) => {
+        if (ev === 'DOMContentLoaded') fn()
+      },
+    },
+    ResizeObserver: undefined,
+    MutationObserver: undefined,
+  }
+  sandbox.window.parent = sandbox.window
+  vm.createContext(sandbox)
+  vm.runInContext(scriptMatch[1], sandbox)
+
+  assert.ok(styleNode.textContent.includes('height:auto'), `height:100vh must rewrite to height:auto: ${styleNode.textContent}`)
+  assert.ok(styleNode.textContent.includes('min-height:0'), `min-height:100vh must NOT overwrite height:auto and must become min-height:0: ${styleNode.textContent}`)
+  assert.ok(styleNode.textContent.includes('line-height:1.5vh'), `line-height must NOT be touched: ${styleNode.textContent}`)
+
+  // Test pure computeHudScaleLayout helper directly from bundled sandbox-hud.ts
+  const hudCode = await bundleToString(path.join(rootDir, 'src/client/renderer/sandbox-hud.ts'), {
+    format: 'es',
+    external: (id) => id === 'react' || id === 'react-dom' || id.startsWith('node:'),
+  })
+  const runnableHud = hudCode.replace(
+    /import\s+(?:[^;]*from\s+)?['"]react['"];?/g,
+    'const useCallback=x=>x, useEffect=()=>{}, useSyncExternalStore=(_,g)=>g();',
+  )
+  const hudMod = await import('data:text/javascript;base64,' + Buffer.from(runnableHud, 'utf8').toString('base64'))
+
+  const scaled400 = hudMod.computeHudScaleLayout(600, 360, 400)
+  assert.equal(scaled400.scaled, true)
+  assert.equal(scaled400.scale, 0.6)
+  assert.equal(scaled400.widthCss, '600px')
+  assert.equal(scaled400.transformCss, 'scale(0.6)')
+  assert.equal(scaled400.marginBottomCss, '-160px')
+
+  const scaled700 = hudMod.computeHudScaleLayout(600, 360, 700)
+  assert.equal(scaled700.marginBottomCss, '-280px')
+
+  const unscaled = hudMod.computeHudScaleLayout(600, 620, 700)
+  assert.equal(unscaled.scaled, false)
+  assert.equal(unscaled.widthCss, '100%')
+  assert.equal(unscaled.transformCss, '')
+  assert.equal(unscaled.marginBottomCss, '')
+})

@@ -46,12 +46,15 @@ export function buildGreetingsView(input: GreetingsViewInput, caps?: DshGoCaps):
   children.push({
     type: 'options',
     id: 'greeting-select',
-    options: shown.map((text, index) => ({
-      label: L(caps, `开场白 ${index + 1}`, `Greeting ${index + 1}`),
-      description: clampText(text.replace(/\s+/g, ' ').trim(), 40),
-      value: index,
-    })),
-    selected,
+    options: shown.map((text, index) => {
+      const desc = clampText(text.replace(/\s+/g, ' ').trim(), 40)
+      return {
+        label: L(caps, `开场白 ${index + 1}`, `Greeting ${index + 1}`),
+        ...(desc ? { description: desc } : {}),
+        value: String(index),
+      }
+    }),
+    selected: String(selected),
   })
   if (input.greetings.length > GREETINGS_MAX_OPTIONS) {
     children.push({

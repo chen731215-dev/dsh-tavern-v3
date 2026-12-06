@@ -29,6 +29,7 @@ interface HudRecord {
   sessionId: string
   frame: HTMLIFrameElement
   curHeight: number
+  naturalWidth: number
   lastSmallDelta: number
   steadyHits: number
   locked: boolean
@@ -39,6 +40,8 @@ interface HudRecord {
 }
 
 const registry = new Map<string, HudRecord>()
+const wrapperRecords = new WeakMap<Element, HudRecord>()
+let resizeObserver: ResizeObserver | null = null
 let uidSeq = 0
 let bridgeInstalled = false
 
@@ -114,31 +117,84 @@ export function pushVarsToSessionHuds(sessionId: string, state: Record<string, u
 
 export { applyConvergentHeight }
 
+export interface HudScaleLayout {
+  scaled: boolean
+  scale?: number
+  widthCss: string
+  transformCss: string
+  marginBottomCss: string
+}
+
 /**
- * Scale the whole iframe down when the card's natural layout width exceeds the
- * available container width. Host-side transform (not in-iframe zoom) so that
- * absolutely-positioned decorations (e.g. the red date stamp) scale with the
- * card instead of being clipped half-off at the iframe edge.
+ * Pure helper computing host-side transform scaling when an embedded card's
+ * natural layout width exceeds the available wrapper width.
  */
-function applyHudWidth(rec: HudRecord, rawW: number): void {
+export function computeHudScaleLayout(
+  naturalWidth: number,
+  availWidth: number,
+  curHeight: number,
+): HudScaleLayout {
+  if (
+    Number.isFinite(naturalWidth) &&
+    Number.isFinite(availWidth) &&
+    naturalWidth > 0 &&
+    availWidth > 0 &&
+    naturalWidth > availWidth + 2
+  ) {
+    const k = availWidth / naturalWidth
+    const safeH = Number.isFinite(curHeight) && curHeight > 0 ? curHeight : 0
+    return {
+      scaled: true,
+      scale: k,
+      widthCss: `${Math.ceil(naturalWidth)}px`,
+      transformCss: `scale(${k})`,
+      marginBottomCss: `-${Math.round(safeH * (1 - k))}px`,
+    }
+  }
+  return {
+    scaled: false,
+    widthCss: '100%',
+    transformCss: '',
+    marginBottomCss: '',
+  }
+}
+
+/**
+ * Synchronize iframe width, transform scale, and visual bottom-margin collapse
+ * using the latest `naturalWidth` and `curHeight`.
+ */
+function syncHudLayout(rec: HudRecord): void {
   if (rec.isFloat) return
-  if (!Number.isFinite(rawW) || rawW <= 0) return
   const frame = rec.frame
+  if (frame.hidden || frame.style.display === 'none') return
   const avail = frame.parentElement?.clientWidth || frame.clientWidth
   if (!avail) return
-  if (rawW > avail + 2) {
-    const k = avail / rawW
-    rec.scale = k
-    frame.style.width = `${Math.ceil(rawW)}px`
+  const layout = computeHudScaleLayout(rec.naturalWidth, avail, rec.curHeight)
+  if (layout.scaled) {
+    rec.scale = layout.scale
+    frame.style.width = layout.widthCss
     frame.style.transformOrigin = 'top left'
-    frame.style.transform = `scale(${k})`
-    frame.style.marginBottom = `-${Math.round(rec.curHeight * (1 - k))}px`
+    frame.style.transform = layout.transformCss
+    frame.style.marginBottom = layout.marginBottomCss
   } else if (rec.scale) {
     rec.scale = undefined
-    frame.style.width = '100%'
-    frame.style.transform = ''
-    frame.style.marginBottom = ''
+    frame.style.width = layout.widthCss
+    frame.style.transform = layout.transformCss
+    frame.style.marginBottom = layout.marginBottomCss
   }
+}
+
+function getSharedResizeObserver(): ResizeObserver | null {
+  if (typeof ResizeObserver === 'undefined') return null
+  if (!resizeObserver) {
+    resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const rec = wrapperRecords.get(entry.target)
+        if (rec) syncHudLayout(rec)
+      }
+    })
+  }
+  return resizeObserver
 }
 
 function onWindowMessage(e: MessageEvent): void {
@@ -163,8 +219,12 @@ function onWindowMessage(e: MessageEvent): void {
   }
 
   if (op === 'height') {
-    applyHudWidth(rec, Number(data.w))
+    const rawW = Number(data.w)
+    if (Number.isFinite(rawW) && rawW > 0) {
+      rec.naturalWidth = rawW
+    }
     applyConvergentHeight(rec, Number(data.h))
+    syncHudLayout(rec)
     return
   }
 
@@ -239,6 +299,10 @@ export function disposeAllHuds(): void {
     window.removeEventListener('message', onWindowMessage)
     bridgeInstalled = false
   }
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
 }
 
 function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: boolean): {
@@ -274,6 +338,7 @@ function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: bool
     sessionId: opts.sessionId,
     frame,
     curHeight: 120,
+    naturalWidth: 0,
     lastSmallDelta: 0,
     steadyHits: 0,
     locked: false,
@@ -435,6 +500,19 @@ export function mountHudInline(
     toggleBtn.addEventListener('click', () => {
       open = !open
       syncToggle()
+      if (open) {
+        record.locked = false
+        record.steadyHits = 0
+        record.lastSmallDelta = 0
+        syncHudLayout(record)
+        window.requestAnimationFrame(() => {
+          try {
+            frame.contentWindow?.postMessage({ __tvHudHost: record.uid, op: 'measure' }, '*')
+          } catch {
+            // Ignore detached iframe
+          }
+        })
+      }
       try {
         window.localStorage.setItem(memoryKey, open ? '1' : '0')
       } catch {
@@ -456,11 +534,17 @@ export function mountHudInline(
   wrapper.appendChild(frame)
   container.appendChild(wrapper)
 
+  wrapperRecords.set(wrapper, record)
+  const ro = getSharedResizeObserver()
+  ro?.observe(wrapper)
+
   const baseDispose = record.dispose
   let cleaned = false
   const disposeInline = () => {
     if (cleaned) return
     cleaned = true
+    ro?.unobserve(wrapper)
+    wrapperRecords.delete(wrapper)
     baseDispose()
     wrapper.remove()
   }

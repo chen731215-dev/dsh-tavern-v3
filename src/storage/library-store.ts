@@ -242,9 +242,29 @@ export function detectLegacyData(paths: TavernPaths): boolean {
 
 export class LibraryStore {
   private readonly paths: TavernPaths
+  private readonly listeners = new Set<() => void>()
 
   constructor(paths: TavernPaths) {
     this.paths = paths
+  }
+
+  /** Subscribe to library mutations (cards, worldbooks, presets, personas, regex, config). */
+  public onChange(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private notifyChange(): void {
+    if (this.listeners.size === 0) return
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener()
+      } catch {
+        // Ignore subscriber errors so storage writes never fail
+      }
+    }
   }
 
   private file(name: string): string {
@@ -274,6 +294,7 @@ export class LibraryStore {
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
     writeJsonAtomic(this.file('cards.json'), list)
+    this.notifyChange()
     return normalized
   }
 
@@ -339,6 +360,7 @@ export class LibraryStore {
     if (cfg.defaultCardId === id) {
       this.updateConfig({ defaultCardId: null })
     }
+    this.notifyChange()
     return true
   }
 
@@ -370,6 +392,7 @@ export class LibraryStore {
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
     writeJsonAtomic(this.file('worldbooks.json'), list)
+    this.notifyChange()
     return normalized
   }
 
@@ -398,6 +421,7 @@ export class LibraryStore {
     const next = list.filter((w) => w.id !== id)
     if (next.length === list.length) return false
     writeJsonAtomic(this.file('worldbooks.json'), next)
+    this.notifyChange()
     return true
   }
 
@@ -430,6 +454,7 @@ export class LibraryStore {
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
     writeJsonAtomic(this.file('presets.json'), list)
+    this.notifyChange()
     return normalized
   }
 
@@ -461,6 +486,7 @@ export class LibraryStore {
     if (cfg.defaultWritingPresetId === id) {
       this.updateConfig({ defaultWritingPresetId: null })
     }
+    this.notifyChange()
     return true
   }
 
@@ -483,6 +509,7 @@ export class LibraryStore {
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
     writeJsonAtomic(this.file('personas.json'), list)
+    this.notifyChange()
     return normalized
   }
 
@@ -505,6 +532,7 @@ export class LibraryStore {
     if (cfg.defaultPersonaId === id) {
       this.updateConfig({ defaultPersonaId: null })
     }
+    this.notifyChange()
     return true
   }
 
@@ -538,6 +566,7 @@ export class LibraryStore {
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
     writeJsonAtomic(this.file('regex-rules.json'), list)
+    this.notifyChange()
     return normalized
   }
 
@@ -556,6 +585,7 @@ export class LibraryStore {
     const next = list.filter((r) => r.id !== id)
     if (next.length === list.length) return false
     writeJsonAtomic(this.file('regex-rules.json'), next)
+    this.notifyChange()
     return true
   }
 
@@ -594,6 +624,7 @@ export class LibraryStore {
       legacyImportedAt: nextLegacyImportedAt,
     })
     writeJsonAtomic(this.file('config.json'), next)
+    this.notifyChange()
     return next
   }
 

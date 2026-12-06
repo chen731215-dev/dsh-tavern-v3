@@ -25,8 +25,7 @@ src/host/index.ts        createTavernHost 第 4 步挂载（失败只写 plugin.
 
 - **无桥接主机（普通网页/桌面 DSH、SSH、中转）**：子注入永不触发，原生部分休眠，
   插件行为与 3.1.1 完全一致。顶层 `inject` 仍只有 `['webServer']`。
-- **有桥接主机（dsh-go 本机引擎）**：状态条 3 秒轮询廉价存储读（binding.json /
-  variables.json），桥接自动差分限频；面板视图在打开/刷新时同步读库。
+- **有桥接主机（dsh-go 本机引擎）**：状态条订阅 `SessionStore` / `LibraryStore` 变更事件即时推送（无盲轮询，内容去重后再交由桥接差分限频）；面板视图按 `(sessionId, panelId)` 隔离折叠状态，收起时惰性跳过读库。
 - 关键坑（上游文档明文）：必须写 `ctx.inject(['dshGo'], …)`，**不能**写 `['dshGo?']`，
   **不能**放进顶层 `inject`，否则无桥接主机上整个插件起不来。
 

@@ -11,7 +11,7 @@ import { HeroLauncher } from './session/HeroLauncher'
 import { RightSidebarTab } from './session/RightSidebarTab'
 import { SessionBindingModal, SessionHeaderChip } from './session/SessionHeaderChip'
 import { tavernStore, useTavernStore } from './store'
-import tavernCss from './styles/tavern.css'
+import tavernCss from './styles/index'
 import { TavernSettingsEntry, TavernWorkspace } from './workspace/TavernWorkspace'
 
 const STYLE_ID = 'dsh-tavern-v3-style'

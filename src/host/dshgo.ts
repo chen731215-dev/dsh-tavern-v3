@@ -12,8 +12,8 @@
  *     hosts without the bridge.
  *
  * Data flow: view functions read LibraryStore/SessionStore directly (no HTTP
- * round-trip); actions return whitelisted effects; the strip polls cheap store
- * reads every 3 s (bridge diffs & rate-limits emits).
+ * round-trip); actions return whitelisted effects; the strip subscribes to
+ * store change events with payload deduplication.
  */
 
 import {
@@ -22,6 +22,7 @@ import {
   buildSessionView,
   buildStripText,
   buildVarsView,
+  CARDS_PAGE_SIZE,
   clampText,
   fitViewBudget,
   L,
@@ -59,9 +60,19 @@ export interface DshGoDeps {
   sessionStore: SessionStore
 }
 
-const STRIP_POLL_MS = 3000
 const INSERT_MAX = 2000
 const COPY_MAX = 8000
+const STATE_MAP_MAX = 200
+
+function setBounded<K, V>(map: Map<K, V>, key: K, val: V, max = STATE_MAP_MAX): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, val)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+    else break
+  }
+}
 
 /** Register the native adapter; returns a disposer. Never throws. */
 export function registerDshGo(ctx: CordisLikeContext, deps: DshGoDeps): () => void {
@@ -110,8 +121,9 @@ export function registerDshGo(ctx: CordisLikeContext, deps: DshGoDeps): () => vo
 
 function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): () => void {
   const { paths, libraryStore, sessionStore } = deps
-  const timers = new Set<ReturnType<typeof setInterval>>()
+  const stripCleanups = new Set<() => void>()
   const cardPages = new Map<string, number>()
+  const panelExpanded = new Map<string, boolean>()
 
   const log = (level: 'WARN' | 'ERROR', message: string, err?: unknown): void => {
     try {
@@ -203,16 +215,15 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
     return result
   }
 
-  // ── composer.strip: card name + live variable count (poll cheap reads) ─────
+  // ── composer.strip: card name + live variable count (event-driven) ─────────
   svc.strip('tavern-strip', (scope, emit, caps) => {
     const sid = sidOf(scope)
     if (!sid) {
       emit({ text: L(caps, '酒馆 · 未启用', 'Tavern off'), icon: 'chat' })
       return
     }
-    // Resolve once (may scan session log for preset detection); later polls only
-    // touch binding.json / variables.json so large logs are never re-parsed.
-    // Hardened: a throw here would count as a bridge violation, so fall back to disabled.
+    // Resolve once (may scan session log for preset detection); later updates
+    // are driven by SessionStore / LibraryStore onChange events with dedup.
     let cached: SessionBinding
     try {
       cached = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sid)
@@ -225,36 +236,48 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
         worldbookMode: 'inherit', greetingIndex: 0, authorNote: '', updatedAt: 0,
       }
     }
+    let active = true
+    let lastPayloadKey = ''
     const push = (): void => {
+      if (!active) return
       try {
         if (sessionStore.hasBinding(sid)) cached = sessionStore.getBinding(sid)
         const card = cached.cardId ? libraryStore.getCard(cached.cardId) : null
         const varCount = cached.enabled ? Object.keys(sessionStore.getVariables(sid).state).length : 0
-        emit({
-          text: buildStripText(
-            { bound: true, enabled: cached.enabled, cardName: card?.name ?? null, varCount },
-            caps,
-          ),
-          icon: 'chat',
-          tone: cached.enabled ? 'info' : 'muted',
-        })
+        const text = buildStripText(
+          { bound: true, enabled: cached.enabled, cardName: card?.name ?? null, varCount },
+          caps,
+        )
+        const tone = cached.enabled ? 'info' : 'muted'
+        const payloadKey = `${text}\u0000${tone}`
+        if (payloadKey === lastPayloadKey) return
+        lastPayloadKey = payloadKey
+        emit({ text, icon: 'chat', tone })
       } catch (err) {
         log('WARN', 'dshGo strip push failed', err)
       }
     }
     push()
-    const timer = setInterval(push, STRIP_POLL_MS)
-    timers.add(timer)
-    return () => {
-      clearInterval(timer)
-      timers.delete(timer)
+    const offSession = sessionStore.onChange((changedSid) => {
+      if (changedSid === sid) push()
+    })
+    const offLibrary = libraryStore.onChange(() => push())
+    const cleanup = () => {
+      if (!active) return
+      active = false
+      stripCleanups.delete(cleanup)
+      offSession()
+      offLibrary()
     }
+    stripCleanups.add(cleanup)
+    return cleanup
   })
 
   // ── panels ──────────────────────────────────────────────────────────────────
   // 每个面板可折叠（默认收起）：v1 无原生折叠组件，用「展开/收起按钮 + 插件自管
-  // 状态 + refresh」实现。收起时只剩标题+按钮，聊天弹层因此保持短小；展开看全文。
-  const panelExpanded = new Map<string, boolean>()
+  // 状态 + refresh」实现。按 (sessionId, panelId) 隔离折叠状态，且收起时惰性求值，
+  // 跳过所有读库和视图构建开销。
+  const foldKey = (scope: DshGoScope, id: string): string => `${sidOf(scope) || '(global)'}:${id}`
   const foldToggle = (caps: DshGoCaps, expanded: boolean): DshGoViewNode => ({
     type: 'actions',
     items: [
@@ -269,187 +292,210 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
     id: string,
     label: (caps: DshGoCaps) => string,
     spec: { view: DshGoViewFn; actions: Record<string, DshGoActionHandler> },
-  ): { view: DshGoViewFn; actions: Record<string, DshGoActionHandler> } => ({
-    view: safeView((scope, caps) => {
-      const title = label(caps)
-      const expanded = panelExpanded.get(id) ?? false
-      const full = spec.view(scope, caps)
-      if (expanded) {
-        return { type: 'stack', v: 1, title, children: [...full.children, foldToggle(caps, true)] }
-      }
-      return {
-        type: 'stack',
-        v: 1,
-        title,
-        children: [{ type: 'text', text: `**${title}**` }, foldToggle(caps, false)],
-      }
-    }),
-    actions: {
-      'toggle-fold': safeAction(() => {
-        panelExpanded.set(id, !(panelExpanded.get(id) ?? false))
+  ): { view: DshGoViewFn; actions: Record<string, DshGoActionHandler> } => {
+    const safeActions: Record<string, DshGoActionHandler> = {
+      'toggle-fold': safeAction((scope) => {
+        const key = foldKey(scope, id)
+        setBounded(panelExpanded, key, !(panelExpanded.get(key) ?? false))
         return { refresh: true }
       }),
-      ...spec.actions,
-    },
-  })
+    }
+    for (const [actionId, handler] of Object.entries(spec.actions)) {
+      safeActions[actionId] = safeAction(handler)
+    }
+    return {
+      view: safeView((scope, caps) => {
+        const expanded = panelExpanded.get(foldKey(scope, id)) ?? false
+        if (!expanded) {
+          const title = label(caps)
+          return {
+            type: 'stack',
+            v: 1,
+            title,
+            children: [{ type: 'text', text: `**${title}**` }, foldToggle(caps, false)],
+          }
+        }
+        const full = spec.view(scope, caps)
+        return {
+          type: 'stack',
+          v: 1,
+          title: full.title || label(caps),
+          children: [...full.children, foldToggle(caps, true)],
+        }
+      }),
+      actions: safeActions,
+    }
+  }
 
   svc.panel('tavern-session', withFold(
     'tavern-session',
     (caps) => L(caps, '酒馆会话', 'Tavern session'),
     {
-    view: safeView((scope, caps) => {
-      const sid = sidOf(scope)
-      if (!sid) {
+      view: (scope, caps) => {
+        const sid = sidOf(scope)
+        if (!sid) {
+          return buildSessionView(
+            { hasSession: false, enabled: false, cardName: null, presetName: null, personaName: null, worldbookCount: 0, varCount: 0, memoryCount: 0, greetingCount: 0, greetingIndex: 0, regexCount: 0 },
+            caps,
+          )
+        }
+        const { binding, resources } = readSession(sid)
+        const vars = sessionStore.getVariables(sid, resources.card?.initvarData ?? null)
+        const memory = sessionStore.getMemory(sid)
+        const greetings = getCardGreetings(resources.card)
         return buildSessionView(
-          { hasSession: false, enabled: false, cardName: null, presetName: null, personaName: null, worldbookCount: 0, varCount: 0, memoryCount: 0, greetingCount: 0, greetingIndex: 0, regexCount: 0 },
+          {
+            hasSession: true,
+            enabled: binding.enabled,
+            cardName: resources.card?.name ?? null,
+            presetName: resources.writingPreset?.name ?? null,
+            personaName: resources.persona?.name ?? null,
+            worldbookCount: resources.worldbooks.length,
+            varCount: Object.keys(vars.state).length,
+            memoryCount: memory.items.length,
+            greetingCount: greetings.length,
+            greetingIndex: binding.greetingIndex,
+            regexCount: resources.activeRegexRules.length,
+          },
           caps,
         )
-      }
-      const { binding, resources } = readSession(sid)
-      const vars = sessionStore.getVariables(sid, resources.card?.initvarData ?? null)
-      const memory = sessionStore.getMemory(sid)
-      const greetings = getCardGreetings(resources.card)
-      return buildSessionView(
-        {
-          hasSession: true,
-          enabled: binding.enabled,
-          cardName: resources.card?.name ?? null,
-          presetName: resources.writingPreset?.name ?? null,
-          personaName: resources.persona?.name ?? null,
-          worldbookCount: resources.worldbooks.length,
-          varCount: Object.keys(vars.state).length,
-          memoryCount: memory.items.length,
-          greetingCount: greetings.length,
-          greetingIndex: binding.greetingIndex,
-          regexCount: resources.activeRegexRules.length,
-        },
-        caps,
-      )
-    }),
-    actions: {
-      toggle: safeAction((scope, event) => toggleBinding(sidOf(scope), event)),
-      'open-cards': safeAction(() => ({ open: 'panel:tavern-cards' })),
-      'open-vars': safeAction(() => ({ open: 'panel:tavern-vars' })),
-      'open-greetings': safeAction(() => ({ open: 'panel:tavern-greetings' })),
+      },
+      actions: {
+        toggle: (scope, event) => toggleBinding(sidOf(scope), event),
+        'open-cards': () => ({ open: 'panel:tavern-cards' }),
+        'open-vars': () => ({ open: 'panel:tavern-vars' }),
+        'open-greetings': () => ({ open: 'panel:tavern-greetings' }),
+      },
     },
-  }))
+  ))
 
   svc.panel('tavern-cards', withFold(
     'tavern-cards',
     (caps) => L(caps, '角色卡', 'Cards'),
     {
-    view: safeView((scope, caps) => {
-      const sid = sidOf(scope)
-      const cards = libraryStore.listCards().slice().sort((a, b) => b.updatedAt - a.updatedAt)
-      const binding = sid ? readSession(sid).binding : null
-      const boundCard = binding?.cardId ? libraryStore.getCard(binding.cardId) : null
-      return buildCardsView(
-        {
-          hasSession: !!sid,
-          boundCardId: binding?.cardId ?? null,
-          boundCardName: boundCard?.name ?? null,
-          cards: cards.map((c) => ({
-            id: c.id,
-            name: c.name,
-            tags: c.tags ?? [],
-            description: c.description ?? '',
-            greetingCount: getCardGreetings(c).length,
-          })),
-          page: cardPages.get(sid || '(global)') ?? 0,
-        },
-        caps,
-      )
-    }),
-    actions: {
-      bind: safeAction((scope, event) => {
+      view: (scope, caps) => {
         const sid = sidOf(scope)
-        if (!sid) return { toast: le(event, '请在对话中绑定', 'Open from a session') }
-        const card = libraryStore.getCard(String(event.value?.cardId ?? ''))
-        if (!card) return { toast: le(event, '角色卡不存在', 'Card not found') }
-        // Never force-enable: respect an explicit disable (zero-intervention rule).
-        sessionStore.saveBinding(sid, { cardId: card.id })
-        return { toast: le(event, `已绑定「${clampText(card.name, 30)}」`, 'Card bound'), refresh: true }
-      }),
-      'page-prev': safeAction((scope) => {
-        const key = sidOf(scope) || '(global)'
-        cardPages.set(key, Math.max(0, (cardPages.get(key) ?? 0) - 1))
-        return { refresh: true }
-      }),
-      'page-next': safeAction((scope) => {
-        const key = sidOf(scope) || '(global)'
-        cardPages.set(key, (cardPages.get(key) ?? 0) + 1)
-        return { refresh: true }
-      }),
+        const cards = libraryStore.listCards().slice().sort((a, b) => b.updatedAt - a.updatedAt)
+        const binding = sid ? readSession(sid).binding : null
+        const boundCard = binding?.cardId ? libraryStore.getCard(binding.cardId) : null
+        return buildCardsView(
+          {
+            hasSession: !!sid,
+            boundCardId: binding?.cardId ?? null,
+            boundCardName: boundCard?.name ?? null,
+            cards: cards.map((c) => ({
+              id: c.id,
+              name: c.name,
+              tags: c.tags ?? [],
+              description: c.description ?? '',
+              greetingCount: getCardGreetings(c).length,
+            })),
+            page: cardPages.get(sid || '(global)') ?? 0,
+          },
+          caps,
+        )
+      },
+      actions: {
+        bind: (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中绑定', 'Open from a session') }
+          const card = libraryStore.getCard(String(event.value?.cardId ?? ''))
+          if (!card) return { toast: le(event, '角色卡不存在', 'Card not found') }
+          // Never force-enable: respect an explicit disable (zero-intervention rule).
+          sessionStore.saveBinding(sid, { cardId: card.id })
+          return { toast: le(event, `已绑定「${clampText(card.name, 30)}」`, 'Card bound'), refresh: true }
+        },
+        'page-prev': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          setBounded(cardPages, key, Math.max(0, (cardPages.get(key) ?? 0) - 1))
+          return { refresh: true }
+        },
+        'page-next': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          const totalCards = libraryStore.listCards().length
+          const maxPage = Math.max(0, Math.ceil(totalCards / CARDS_PAGE_SIZE) - 1)
+          setBounded(cardPages, key, Math.min(maxPage, (cardPages.get(key) ?? 0) + 1))
+          return { refresh: true }
+        },
+      },
     },
-  }))
+  ))
 
   svc.panel('tavern-vars', withFold(
     'tavern-vars',
     (caps) => L(caps, '会话变量', 'Variables'),
     {
-    view: safeView((scope, caps) => {
-      const sid = sidOf(scope)
-      if (!sid) {
-        return buildVarsView({ hasSession: false, state: {}, lastDiffs: [], revision: 0, canReset: false }, caps)
-      }
-      const { binding, resources } = readSession(sid)
-      const vars = sessionStore.getVariables(sid, resources.card?.initvarData ?? null)
-      return buildVarsView(
-        {
-          hasSession: true,
-          state: vars.state,
-          lastDiffs: vars.lastDiffs,
-          revision: vars.revision,
-          canReset: binding.enabled && !!resources.card?.initvarData,
-        },
-        caps,
-      )
-    }),
-    actions: {
-      'reset-vars': safeAction((scope, event) => {
+      view: (scope, caps) => {
         const sid = sidOf(scope)
-        if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
-        if (event.value?.confirmed !== true) return undefined
-        const { resources } = readSession(sid)
-        sessionStore.resetToInitvar(sid, resources.card?.initvarData ?? null)
-        return { toast: le(event, '已重置为卡初值', 'Reset to initvar'), refresh: true }
-      }),
+        if (!sid) {
+          return buildVarsView({ hasSession: false, state: {}, lastDiffs: [], revision: 0, canReset: false }, caps)
+        }
+        const { binding, resources } = readSession(sid)
+        const vars = sessionStore.getVariables(sid, resources.card?.initvarData ?? null)
+        return buildVarsView(
+          {
+            hasSession: true,
+            state: vars.state,
+            lastDiffs: vars.lastDiffs,
+            revision: vars.revision,
+            canReset: binding.enabled && !!resources.card?.initvarData,
+          },
+          caps,
+        )
+      },
+      actions: {
+        'reset-vars': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          if (event.value?.confirmed !== true) return undefined
+          const { resources } = readSession(sid)
+          sessionStore.resetToInitvar(sid, resources.card?.initvarData ?? null)
+          return { toast: le(event, '已重置为卡初值', 'Reset to initvar'), refresh: true }
+        },
+      },
     },
-  }))
+  ))
 
   svc.panel('tavern-greetings', withFold(
     'tavern-greetings',
     (caps) => L(caps, '开场白', 'Greetings'),
     {
-    view: safeView((scope, caps) => {
-      const sid = sidOf(scope)
-      if (!sid) {
-        return buildGreetingsView({ hasSession: false, greetings: [], selected: 0, previewText: '' }, caps)
-      }
-      const { binding, resources } = readSession(sid)
-      const greetings = getCardGreetings(resources.card)
-      const selected = greetings.length > 0 ? Math.min(Math.max(0, binding.greetingIndex), greetings.length - 1) : 0
-      return buildGreetingsView(
-        { hasSession: true, greetings, selected, previewText: preparedGreeting(resources, selected) },
-        caps,
-      )
-    }),
-    actions: {
-      'greeting-select': safeAction((scope, event) => {
+      view: (scope, caps) => {
         const sid = sidOf(scope)
-        if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
-        const raw = Number(event.value?.value)
-        if (!Number.isFinite(raw)) return undefined
-        const { resources } = readSession(sid)
+        if (!sid) {
+          return buildGreetingsView({ hasSession: false, greetings: [], selected: 0, previewText: '' }, caps)
+        }
+        const { binding, resources } = readSession(sid)
         const greetings = getCardGreetings(resources.card)
-        if (greetings.length === 0) return { toast: le(event, '没有开场白', 'No greetings') }
-        const index = Math.min(Math.max(0, Math.floor(raw)), greetings.length - 1)
-        sessionStore.saveBinding(sid, { greetingIndex: index })
-        return { refresh: true }
-      }),
-      'insert-greeting': safeAction((scope, event) => insertGreeting(sidOf(scope), event)),
+        const selected = greetings.length > 0 ? Math.min(Math.max(0, binding.greetingIndex), greetings.length - 1) : 0
+        return buildGreetingsView(
+          { hasSession: true, greetings, selected, previewText: preparedGreeting(resources, selected) },
+          caps,
+        )
+      },
+      actions: {
+        'greeting-select': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const rawVal = event.value?.value
+          const raw =
+            typeof rawVal === 'number'
+              ? rawVal
+              : typeof rawVal === 'string' && rawVal.trim() !== ''
+                ? Number(rawVal)
+                : NaN
+          if (!Number.isFinite(raw)) return undefined
+          const { resources } = readSession(sid)
+          const greetings = getCardGreetings(resources.card)
+          if (greetings.length === 0) return { toast: le(event, '没有开场白', 'No greetings') }
+          const index = Math.min(Math.max(0, Math.floor(raw)), greetings.length - 1)
+          sessionStore.saveBinding(sid, { greetingIndex: index })
+          return { refresh: true }
+        },
+        'insert-greeting': (scope, event) => insertGreeting(sidOf(scope), event),
+      },
     },
-  }))
+  ))
 
   // ── composer.actions / message.actions ─────────────────────────────────────
   svc.on('tavern-greeting-insert', safeAction((scope, event) => insertGreeting(sidOf(scope), event)))
@@ -478,7 +524,7 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
   }))
 
   return () => {
-    for (const timer of timers) clearInterval(timer)
-    timers.clear()
+    for (const cleanup of Array.from(stripCleanups)) cleanup()
+    stripCleanups.clear()
   }
 }

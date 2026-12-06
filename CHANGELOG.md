@@ -2,6 +2,23 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.3.0 — 深度架构重构、dsh-go Schema 修复与 HUD 布局修正（2026-12-06）
+
+- **dsh-go 原生适配重写与 Schema 合规修复**：
+  - 修复 `greetings-view` 中 `options[].value` / `selected` 使用数字导致 dsh-go App 判定「视图有误」的协议违例（现统一使用字符串并清理空描述字段）。
+  - 为 `SessionStore` 与 `LibraryStore` 增加事件订阅 `onChange`，`composer.strip` 状态条由 3 秒盲轮询改为事件驱动 + 载荷去重，消除手机端空闲磁盘 I/O。
+  - 修复面板折叠状态跨会话泄漏，按 `(sessionId, panelId)` 隔离；收起态改为先判断再惰性求值，彻底跳过无谓读库与视图构建；修复卡片分页 `page-next` 越界及移除双层 `safeView` 包装。
+- **沙盒 HUD 缩放与高度测量修复**：
+  - 修复 `card-compat-shim` 中 `rewriteViewportHeights()` 对同一 `<style>` 块内 `height:*vh` 与 `min-height:*vh` 后写覆盖前写的问题。
+  - 调整 `sandbox-hud.ts` 消息顺序：先执行 `applyConvergentHeight` 再按最新高度计算 `syncHudLayout` 负 `marginBottom`；新增折叠展开时解锁高度收敛并向 iframe 发送 `op: 'measure'` 即时重测；通过共享 `ResizeObserver` 响应宿主容器宽度变化（横竖屏/分栏缩放）。
+  - 视图不可见（`document.hidden`）时暂停 `observer.ts` 心跳，切回可见时触发补扫。
+- **单体大文件模块化拆分（零循环依赖）**：
+  - `src/client/styles/tavern.css` 拆分为 `base.css` / `workspace.css` / `session.css` / `renderer.css` / `mobile.css` + `index.ts`。
+  - `src/client/renderer/display-pipeline.ts` 拆分为 `dom-utils.ts` / `text-fold-pass.ts` / `native-cards.ts` + 精简协调器。
+  - `src/client/renderer/card-compat-shim.ts` 拆分为 `src/client/renderer/shim/*`（4 个独立运行时片段模块）+ 精简构建器。
+  - `src/host/routes.ts` 拆分为 `src/host/routes/{http-utils,system-routes,library-routes,session-routes}.ts` 并复用通用 CRUD 处理，精简冗余路由代码。
+- **门禁**：`tsc --noEmit` + `rollup-wasm` 构建 + `test.mjs` 全量测试（含 NA v1 严格 Schema 校验与回归测试）全绿。
+
 ## 3.2.7 — 去掉「99」引号图标（2026-12-06）
 
 - **「插入开场白」胶囊去掉图标**：`quote` 图标在 App 里渲染成「99」字形，用户反馈困惑；移除该胶囊图标，纯文字「插入开场白」。

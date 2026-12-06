@@ -1,0 +1,56 @@
+/* dsh-tavern — Responsive & Mobile WebView Media Queries */
+
+/* 手机（dsh-go 网页模式）：App 的返回键/菜单键是悬浮在 WebView 之上的原生控件，
+   网页 DOM 无法盖住它们。弹层改为从原生键下方开始的全宽薄页，
+   原生键落在遮罩上，不再与弹层内容重叠。128px ≈ 原生键下缘(120dp)+8dp 余量。 */
+@media (pointer: coarse) and (max-width: 900px) {
+  .tv3-modal-backdrop {
+    align-items: flex-end;
+    padding: calc(env(safe-area-inset-top, 0px) + 128px) 0 0;
+  }
+  .tv3-modal {
+    max-width: 100%;
+    max-height: calc(100vh - env(safe-area-inset-top, 0px) - 128px);
+    border-radius: 16px 16px 0 0;
+  }
+  .tv3-modal-xl {
+    height: auto;
+  }
+}
+
+/* 手机会话顶栏空间窄：胶囊缩小并保证完整显示（不被裁切），
+   辅助的「酒馆状态」按钮在窄屏隐藏（侧栏仍可从工作台/原生面板进入）。
+   900px 与 dsh-go 网页手机布局的实际视口对齐（740px 实测不生效）。 */
+@media (max-width: 900px) {
+  .tv3-chip-wrap {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .tv3-chip-wrap > .tv3-btn {
+    display: none;
+  }
+  .tv3-header-chip {
+    max-width: 110px;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+    gap: 4px;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  /* 名字 span 作为 flex 子项默认 min-width:auto=内容宽，不会收缩，
+     导致胶囊溢出被裁；置 0 才能真正省略号收进窄顶栏。 */
+  .tv3-header-chip-name {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .tv3-header-chip > svg {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 740px) {
+  .tv3-session-modal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

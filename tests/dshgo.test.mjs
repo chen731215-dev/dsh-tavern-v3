@@ -125,14 +125,14 @@ test('dshgo vars view: flat keyValue (no tree), truncation note, diffs table ≤
   assert.ok(empty.children.some((c) => c.type === 'callout'))
 })
 
-test('dshgo greetings view: options ≤8 with clamped selected, preview text, overflow note, empty/no-session callouts', () => {
+test('dshgo greetings view: options ≤8 with clamped string selected/values, preview text, overflow note, empty/no-session callouts', () => {
   const greetings = ['你好，{{char}}', '第二开场白', '第三开场白']
   const view = buildGreetingsView({ hasSession: true, greetings, selected: 1, previewText: '你好，白凝冰' })
   const options = view.children.find((c) => c.type === 'options')
   assert.equal(options.id, 'greeting-select')
   assert.equal(options.options.length, 3)
-  assert.equal(options.selected, 1)
-  assert.equal(options.options[1].value, 1)
+  assert.equal(options.selected, '1')
+  assert.equal(options.options[1].value, '1')
   assert.ok(view.children.some((c) => c.type === 'text' && c.text === '你好，白凝冰'))
   assert.ok(view.children.some((c) => c.type === 'actions' && c.items[0].action === 'insert-greeting'))
 
@@ -145,7 +145,7 @@ test('dshgo greetings view: options ≤8 with clamped selected, preview text, ov
   const many = buildGreetingsView({ hasSession: true, greetings: Array.from({ length: 10 }, (_, i) => `g${i}`), selected: 99, previewText: 'x' })
   const manyOptions = many.children.find((c) => c.type === 'options')
   assert.equal(manyOptions.options.length, 8)
-  assert.equal(manyOptions.selected, 7)
+  assert.equal(manyOptions.selected, '7')
   assert.ok(many.children.some((c) => c.type === 'callout'))
 
   const empty = buildGreetingsView({ hasSession: true, greetings: [], selected: 0, previewText: '' })
@@ -325,6 +325,7 @@ test('dshgo session panel: overview reflects binding; toggle flips enabled; open
     assert.deepEqual(spec.actions['open-vars']({ sessionId: SID }, {}), { open: 'panel:tavern-vars' })
     assert.deepEqual(spec.actions['open-greetings']({ sessionId: SID }, {}), { open: 'panel:tavern-greetings' })
 
+    spec.actions['toggle-fold']({}, { surface: 'panel' })
     const noSession = spec.view({}, {})
     assertViewBudget(noSession)
     assert.equal(noSession.children[0].type, 'callout')
@@ -436,11 +437,15 @@ test('dshgo greetings panel: select persists index; insert expands macros; >2000
     assertViewBudget(view)
     const options = view.children.find((c) => c.type === 'options')
     assert.equal(options.options.length, 3)
+    assert.equal(options.options[0].value, '0')
+    assert.equal(options.selected, '0')
     assert.ok(view.children.some((c) => c.type === 'text' && c.text.includes('白凝冰')))
 
-    const selected = spec.actions['greeting-select']({ sessionId: SID }, { value: { value: 2 } })
+    const selected = spec.actions['greeting-select']({ sessionId: SID }, { value: { value: '2' } })
     assert.equal(selected.refresh, true)
     assert.equal(host.sessionStore.getBinding(SID).greetingIndex, 2)
+    const view2 = spec.view({ sessionId: SID }, {})
+    assert.equal(view2.children.find((c) => c.type === 'options').selected, '2')
 
     const inserted = spec.actions['insert-greeting']({ sessionId: SID }, {})
     assert.equal(inserted.insert, '第三开场白')
@@ -516,7 +521,7 @@ test('dshgo scope hardening: path-traversal sessionId is rejected, panels fall b
   const { host, calls } = seedHost()
   try {
     const spec = panelOf(calls, 'tavern-session')
-    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    spec.actions['toggle-fold']({}, { surface: 'panel' })
     const view = spec.view({ sessionId: '../../etc' }, {})
     assert.equal(view.children[0].type, 'callout')
     const toggled = spec.actions.toggle({ sessionId: '../../etc' }, {})
@@ -582,6 +587,172 @@ test('dshGo manifest: unique ids, per-slot caps, label lengths, wants scope, ≤
     for (const entry of calls.ons) assert.ok(manifestIds.has(entry.id), `on(${entry.id}) not in manifest`)
     for (const entry of calls.panels) assert.ok(manifestIds.has(entry.id), `panel(${entry.id}) not in manifest`)
     for (const entry of calls.strips) assert.ok(manifestIds.has(entry.id), `strip(${entry.id}) not in manifest`)
+  } finally {
+    host.dispose()
+  }
+})
+
+// ── Part D: v3.3.0 refactor & NA v1 strict schema validation regressions ───────
+
+const ALLOWED_V1_ICONS = new Set([
+  'bolt', 'star', 'sparkle', 'heart', 'flag', 'bookmark', 'pin', 'bell', 'clock', 'alarm',
+  'calendar', 'todo', 'note', 'document', 'folder', 'search', 'code', 'terminal', 'globe', 'chart',
+  'lightbulb', 'book', 'puzzle', 'robot', 'chat', 'mail', 'translate', 'image', 'camera', 'mic',
+  'link', 'summary', 'wrench', 'bug', 'travel', 'school', 'home', 'play', 'refresh', 'archive',
+  'team', 'wallet', 'palette', 'coin', 'money', 'speaker', 'read', 'copy', 'quote', 'share',
+  'edit', 'write', 'save', 'paste', 'add', 'remove', 'delete', 'clear', 'fork', 'regenerate',
+  'reply', 'select-text', 'qr', 'download', 'downloads', 'external', 'info', 'warning', 'check', 'done',
+  'success', 'error', 'question', 'pending', 'running', 'tip', 'list', 'table', 'panel', 'sidebar',
+  'menu', 'more', 'expand', 'collapse', 'file', 'folder-open', 'workspace', 'storage', 'pdf', 'zip',
+  'slides', 'article', 'text', 'diff', 'gallery', 'audio', 'music', 'video', 'video-file', 'play-video',
+  'pause', 'stop', 'replay', 'generate-image', 'generate-video', 'diagram', 'plugin', 'bot', 'agent', 'skill',
+  'model', 'tool', 'workflow', 'goal', 'plan', 'job', 'automation', 'command', 'trajectory', 'web',
+  'web-search', 'browser', 'history', 'time', 'today', 'timezone', 'schedule', 'repeat', 'reminder', 'user',
+  'account', 'group', 'chats', 'mention', 'invite', 'announcement', 'reaction', 'poll', 'notification', 'send',
+  'community', 'forum', 'feedback', 'wechat', 'qq', 'telegram', 'discord', 'phone', 'computer', 'cloud',
+  'server', 'power', 'restart', 'retry', 'theme', 'color', 'text-size', 'pet', 'featured', 'badge',
+  'favorite', 'settings',
+])
+
+function assertValidV1View(view) {
+  assertViewBudget(view)
+  assert.equal(view.v, 1)
+  const walk = (node, p = 'root') => {
+    assert.ok(node && typeof node === 'object', `${p}: node must be object`)
+    assert.ok(typeof node.type === 'string', `${p}: type required`)
+    if (node.icon !== undefined) {
+      assert.ok(ALLOWED_V1_ICONS.has(node.icon), `${p}: unsupported icon "${node.icon}"`)
+    }
+    if (node.type === 'stack' || node.type === 'row') {
+      assert.ok(Array.isArray(node.children), `${p}: children array required`)
+      node.children.forEach((child, idx) => walk(child, `${p}.children[${idx}]`))
+    } else if (node.type === 'options') {
+      assert.equal(typeof node.id, 'string', `${p}: options.id required`)
+      assert.ok(
+        node.selected === undefined ||
+          node.selected === null ||
+          typeof node.selected === 'string' ||
+          Array.isArray(node.selected),
+        `${p}: options.selected must be string | string[] | null`,
+      )
+      for (const opt of node.options ?? []) {
+        if (opt && typeof opt === 'object' && opt.value !== undefined) {
+          assert.equal(typeof opt.value, 'string', `${p}: option.value must be string`)
+        }
+      }
+    } else if (node.type === 'actions') {
+      assert.ok(Array.isArray(node.items) && node.items.length <= 4, `${p}: actions.items <= 4`)
+      let primaries = 0
+      for (const item of node.items) {
+        assert.equal(typeof item.label, 'string')
+        assert.ok(item.label.length <= 24, `${p}: action label too long`)
+        if (item.icon !== undefined) {
+          assert.ok(ALLOWED_V1_ICONS.has(item.icon), `${p}: unsupported action icon "${item.icon}"`)
+        }
+        if (item.style === 'primary') primaries++
+      }
+      assert.ok(primaries <= 1, `${p}: at most 1 primary action`)
+    } else if (node.type === 'confirm') {
+      if (node.confirmLabel !== undefined) assert.ok(String(node.confirmLabel).length <= 12)
+      if (node.cancelLabel !== undefined) assert.ok(String(node.cancelLabel).length <= 12)
+    } else if (node.type === 'keyValue') {
+      assert.ok(Array.isArray(node.items) && node.items.length <= 24)
+    } else if (node.type === 'list') {
+      assert.ok(Array.isArray(node.items) && node.items.length <= 50)
+      for (const row of node.items) {
+        if (row.icon !== undefined) {
+          assert.ok(ALLOWED_V1_ICONS.has(row.icon), `${p}: unsupported row icon "${row.icon}"`)
+        }
+      }
+    } else if (node.type === 'table') {
+      assert.ok(Array.isArray(node.columns) && node.columns.length > 0 && node.columns.length <= 8)
+      assert.ok(Array.isArray(node.rows) && node.rows.length <= 50)
+    }
+  }
+  walk(view)
+}
+
+test('dshgo NA v1 schema compliance: all 4 panels (collapsed & expanded) pass strict v1 schema validation', () => {
+  const { host, calls } = seedHost()
+  try {
+    host.sessionStore.applyMessage(SID, "_.set('hp', 66)", 1, 'message')
+    for (const id of ['tavern-session', 'tavern-cards', 'tavern-vars', 'tavern-greetings']) {
+      const spec = panelOf(calls, id)
+      const collapsed = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+      assertValidV1View(collapsed)
+      spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+      const expanded = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+      assertValidV1View(expanded)
+    }
+  } finally {
+    host.dispose()
+  }
+})
+
+test('dshgo per-session fold isolation, lazy collapsed evaluation & page-next clamp', () => {
+  const { host, calls } = seedHost()
+  const SID2 = 'dshgo-sess-2'
+  try {
+    for (let i = 0; i < 24; i++) {
+      host.libraryStore.createCard({ name: `测试角色${i}`, firstMessage: 'hi' })
+    }
+    host.sessionStore.saveBinding(SID2, { enabled: false })
+    const sessionSpec = panelOf(calls, 'tavern-session')
+    // Expanding session 1 MUST NOT expand session 2
+    sessionSpec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    const s1Expanded = sessionSpec.view({ sessionId: SID }, {})
+    const s2Collapsed = sessionSpec.view({ sessionId: SID2 }, {})
+    assert.ok(s1Expanded.children.some((c) => c.type === 'keyValue'))
+    assert.ok(!s2Collapsed.children.some((c) => c.type === 'keyValue'))
+
+    // Lazy collapsed evaluation: tavern-cards stays collapsed -> store error is NOT triggered
+    const cardsSpec = panelOf(calls, 'tavern-cards')
+    const origListCards = host.libraryStore.listCards.bind(host.libraryStore)
+    host.libraryStore.listCards = () => {
+      throw new Error('should not be called when collapsed')
+    }
+    const cardsCollapsed = cardsSpec.view({ sessionId: SID }, {})
+    assertValidV1View(cardsCollapsed)
+    host.libraryStore.listCards = origListCards
+
+    // page-next clamps cleanly at last page (25 cards -> page 0 has 20, page 1 has 5)
+    cardsSpec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    for (let i = 0; i < 5; i++) {
+      cardsSpec.actions['page-next']({ sessionId: SID }, {})
+    }
+    const clampedView = cardsSpec.view({ sessionId: SID }, {})
+    assert.equal(clampedView.children.find((c) => c.type === 'list').items.length, 5)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('dshgo event-driven strip: emits immediately on sessionStore & libraryStore changes and stops on unsubscribe', () => {
+  const { host, calls, card } = seedHost()
+  try {
+    const emits = []
+    const off = calls.strips[0].dataFn({ sessionId: SID }, (data) => emits.push(data), { locale: 'zh-CN' })
+    assert.equal(emits.length, 1)
+    assert.ok(emits[0].text.includes('白凝冰'))
+
+    // Session var mutation immediately emits without polling delay
+    host.sessionStore.applyMessage(SID, "_.set('mp', 42)", 1, 'message')
+    assert.equal(emits.length, 2)
+    assert.ok(emits[1].text.includes('1变量'))
+
+    // Library card rename immediately emits
+    host.libraryStore.updateCard(card.id, { name: '新名角色' })
+    assert.equal(emits.length, 3)
+    assert.ok(emits[2].text.includes('新名角色'))
+
+    // Duplicate binding write with identical state is deduplicated
+    host.sessionStore.saveBinding(SID, { greetingIndex: 1 })
+    assert.equal(emits.length, 3)
+
+    // Unsubscribe stops all further pushes
+    off()
+    host.sessionStore.saveBinding(SID, { enabled: false })
+    assert.equal(emits.length, 3)
   } finally {
     host.dispose()
   }
