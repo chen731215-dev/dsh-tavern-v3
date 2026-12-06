@@ -155,6 +155,10 @@ export function apply(ctx: ClientContextLike): void {
   )
 
   // 3. Conversation header chip & 4. Blank-session greeting launcher
+  // 这两个聊天页槽位会被 dsh-go 原生「插件」弹层拉去构建网页岛（首岛 ~200MB、
+  // 冷开 1–3 秒）。弹层提速不改这里（网页版需要它们），而是在主机侧
+  // `$DSH_HOME/dsh-go/ui.json` 的 plugins.seats 把 dsh-tavern 的这些槽位设为
+  // hidden——只影响 App 弹层是否建岛，不影响网页版本身渲染胶囊/启动条。
   ctx.slots.inject('conversation.session.header.actions', () =>
     ctx.slots.register({ name: 'conversation.session.header.actions', id: 'tavern-chip', order: 10 }, GuardedChip),
   )

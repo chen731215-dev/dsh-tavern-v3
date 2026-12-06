@@ -84,8 +84,30 @@ dsh-go 原生视图是**受限 JSON 组件树**（v1 16 组件；面板 32 KiB /
 > 角色卡，需先在手机引擎里导入（网页工作台导入 PNG/JSON），或后续做数据同步。
 > SSH/中转主机连电脑时**没有原生插槽**（桥接只随本机运行时安装），只有网页版可用。
 
-## 5. 开发与验证
+## 4b. 让聊天页「插件」弹层秒开（推荐）
 
+dsh-go 原生聊天页的「插件」弹层会把第三方网页槽位拉去构建**网页岛**（首岛约 200 MB、
+冷开 1–3 秒）。本插件的会话胶囊（`conversation.session.header.actions`）与开场白启动条
+（`conversation.input.dock`）会触发建岛，导致弹层每次加载很久。
+
+在主机 `$DSH_HOME/dsh-go/ui.json` 把这两个槽位对本插件设为 `hidden`，弹层就只渲染
+原生面板、秒开；**不影响网页版本身**渲染胶囊/启动条（seats 只管 App 弹层是否建岛）：
+
+```json
+{
+  "version": 1,
+  "plugins": {
+    "seats": {
+      "conversation.session.header.actions": { "dsh-tavern": "hidden" },
+      "conversation.input.dock": { "dsh-tavern": "hidden" }
+    }
+  }
+}
+```
+
+合并到现有 ui.json，不要覆盖其他键。手机本机引擎路径为 `/root/.dsh/dsh-go/ui.json`。
+
+## 5. 开发与验证
 ```bash
 npm run typecheck        # tsc --noEmit
 npm run build            # rollup-wasm 构建 + 安全红线门禁

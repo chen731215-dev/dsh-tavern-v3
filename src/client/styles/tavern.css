@@ -1200,6 +1200,15 @@ html[data-platform='darwin'] .tv3-workspace {
     flex-shrink: 1;
     min-width: 0;
   }
+  /* 名字 span 作为 flex 子项默认 min-width:auto=内容宽，不会收缩，
+     导致胶囊溢出被裁；置 0 才能真正省略号收进窄顶栏。 */
+  .tv3-header-chip-name {
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .tv3-header-chip > svg {
+    flex-shrink: 0;
+  }
 }
 
 .tv3-session-modal-grid {
@@ -1749,6 +1758,12 @@ html[data-platform='darwin'] .tv3-workspace {
   border: none;
   background: transparent;
   min-height: 48px;
+}
+
+/* hidden 属性默认 display:none 会被上面的 display:block 覆盖，
+   导致「展开/收起」点了没反应、默认收起也收不起来。显式补回。 */
+.tv3-hud-frame[hidden] {
+  display: none;
 }
 
 .tv3-hud-float {

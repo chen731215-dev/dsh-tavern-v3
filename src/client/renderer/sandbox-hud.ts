@@ -33,6 +33,8 @@ interface HudRecord {
   steadyHits: number
   locked: boolean
   isFloat: boolean
+  /** Host-side transform scale when the card's natural width exceeds the iframe. */
+  scale?: number
   dispose: () => void
 }
 
@@ -112,6 +114,33 @@ export function pushVarsToSessionHuds(sessionId: string, state: Record<string, u
 
 export { applyConvergentHeight }
 
+/**
+ * Scale the whole iframe down when the card's natural layout width exceeds the
+ * available container width. Host-side transform (not in-iframe zoom) so that
+ * absolutely-positioned decorations (e.g. the red date stamp) scale with the
+ * card instead of being clipped half-off at the iframe edge.
+ */
+function applyHudWidth(rec: HudRecord, rawW: number): void {
+  if (rec.isFloat) return
+  if (!Number.isFinite(rawW) || rawW <= 0) return
+  const frame = rec.frame
+  const avail = frame.parentElement?.clientWidth || frame.clientWidth
+  if (!avail) return
+  if (rawW > avail + 2) {
+    const k = avail / rawW
+    rec.scale = k
+    frame.style.width = `${Math.ceil(rawW)}px`
+    frame.style.transformOrigin = 'top left'
+    frame.style.transform = `scale(${k})`
+    frame.style.marginBottom = `-${Math.round(rec.curHeight * (1 - k))}px`
+  } else if (rec.scale) {
+    rec.scale = undefined
+    frame.style.width = '100%'
+    frame.style.transform = ''
+    frame.style.marginBottom = ''
+  }
+}
+
 function onWindowMessage(e: MessageEvent): void {
   const data = e.data as Record<string, unknown> | null
   if (!data || typeof data !== 'object') return
@@ -134,6 +163,7 @@ function onWindowMessage(e: MessageEvent): void {
   }
 
   if (op === 'height') {
+    applyHudWidth(rec, Number(data.w))
     applyConvergentHeight(rec, Number(data.h))
     return
   }
@@ -397,6 +427,9 @@ export function mountHudInline(
       toggleBtn.textContent = open ? '收起' : '展开'
       toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
       frame.hidden = !open
+      // hidden 属性的 display:none 会被 .tv3-hud-frame{display:block} 覆盖，
+      // 显式内联 display 保证折叠真正生效。
+      frame.style.display = open ? '' : 'none'
     }
     syncToggle()
     toggleBtn.addEventListener('click', () => {

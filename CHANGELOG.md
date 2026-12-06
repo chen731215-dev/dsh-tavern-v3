@@ -2,6 +2,14 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.2.3 — 展开修复、弹层秒开、HUD 整体缩放（2026-12-06）
+
+- **「展开/收起」真正生效**：`.tv3-hud-frame{display:block}` 覆盖了 `hidden` 属性的默认 `display:none`，导致折叠按钮点了没反应、默认收起也收不起来；补 `[hidden]{display:none}` + 内联 display 双保险。
+- **手机插件弹层秒开**：主机 `$DSH_HOME/dsh-go/ui.json` 的 `plugins.seats` 把本插件的 `conversation.session.header.actions` / `conversation.input.dock` 设为 `hidden`，原生弹层不再为这两个网页槽位构建网页岛（首岛 ~200MB、冷开 1–3 秒）；网页版本身照常渲染胶囊/启动条，美化与 activeSession 不受影响。详见 DSHGO.md §4b。
+- **胶囊完整显示**：名字 span 补 `min-width:0`（flex 子项默认 min-width:auto 不收缩导致溢出被裁），窄顶栏内真正省略号收进。
+- **HUD 整体缩放取代内部 zoom**：沙盒上报自然宽度，宿主对 iframe 做 transform 缩放（含绝对定位的红色日期印章等装饰），灰条与印章不再被裁半；负 margin 收起布局盒，不留空白。
+- 门禁：typecheck + build + 49/49 测试全绿。
+
 ## 3.2.2 — 剧情直发、HUD 收纳与手机兼容第二批（2026-12-06）
 
 - **剧情选项/卡内指令一键直发**：`<options>` 快捷行动与卡内 `sendMessageAsUser`/`triggerSlash` 改为「填入并立即提交」（宿主 InputActions.submit），不再需要手动点发送；宿主不支持 submit 时退回填入并提示。

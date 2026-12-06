@@ -1168,11 +1168,10 @@ function rewriteViewportHeights(){
   } catch (_) {}
 }
 
-// 6b. Mobile compatibility (ST-style): ensure a device-width viewport meta and
-// shrink-to-fit fixed-width cards. Many ST cards are authored for desktop and
-// overflow narrow phone iframes (gray section bars cut in half). ST mobile
-// relies on viewport meta + responsive CSS; for cards without it we scale the
-// whole document down to the iframe width (zoom is supported by Chromium WebView).
+// 6b. Mobile compatibility (ST-style): ensure a device-width viewport meta.
+// Width overflow is handled HOST-side (transform scale on the iframe) so that
+// absolutely-positioned decorations (date stamps etc.) scale with the card
+// instead of being clipped at the iframe edge.
 function ensureViewportMeta(){
   try {
     if (!document.querySelector('meta[name="viewport"]')) {
@@ -1184,21 +1183,9 @@ function ensureViewportMeta(){
   } catch (_) {}
 }
 
-function fitCardWidth(){
-  try {
-    var b = document.body;
-    if (!b) return;
-    b.style.zoom = "";
-    var sw = Math.max(b.scrollWidth || 0, document.documentElement.scrollWidth || 0);
-    var w = window.innerWidth || document.documentElement.clientWidth || 0;
-    if (w > 0 && sw > w + 2) {
-      b.style.zoom = String(Math.max(0.3, w / sw));
-    }
-  } catch (_) {}
-}
-
 // 7. Convergent height measurement & reporting
 var lastSentH = 0;
+var lastSentW = 0;
 var measureTimer = 0;
 function reportHeight(){
   try {
@@ -1210,9 +1197,17 @@ function reportHeight(){
       b.offsetHeight || 0,
       Math.ceil(b.getBoundingClientRect().height || 0)
     );
-    if (h > 0 && Math.abs(h - lastSentH) >= 1) {
+    // Natural layout width (unscaled): host scales the whole frame down when
+    // the card is wider than the iframe (fixed-width ST cards, absolute badges).
+    var w = Math.max(
+      b.scrollWidth || 0,
+      d.scrollWidth || 0,
+      Math.ceil(b.getBoundingClientRect().width || 0)
+    );
+    if (h > 0 && (Math.abs(h - lastSentH) >= 1 || Math.abs(w - lastSentW) >= 1)) {
       lastSentH = h;
-      postHost({ op: "height", h: h });
+      lastSentW = w;
+      postHost({ op: "height", h: h, w: w });
     }
   } catch (_) {}
 }
@@ -1228,7 +1223,6 @@ function scheduleMeasure(){
 function onDomReady(){
   ensureViewportMeta();
   rewriteViewportHeights();
-  fitCardWidth();
   reportHeight();
   postHost({ op: "ready" });
   try {
@@ -1244,8 +1238,6 @@ function onDomReady(){
   // Late re-measures: slow mobile WebViews finish fonts/sections after first paint.
   window.setTimeout(reportHeight, 1200);
   window.setTimeout(reportHeight, 2800);
-  window.setTimeout(fitCardWidth, 600);
-  window.setTimeout(fitCardWidth, 2000);
 }
 
 if (document.readyState === "loading") {
@@ -1256,12 +1248,10 @@ if (document.readyState === "loading") {
 window.addEventListener("load", function(){
   ensureViewportMeta();
   rewriteViewportHeights();
-  fitCardWidth();
   reportHeight();
   eventEmit(mvuEvents.VARIABLE_INITIALIZED, clone(stateStore));
 });
 window.addEventListener("resize", function(){
-  fitCardWidth();
   scheduleMeasure();
 });
 })();</script>`
@@ -1275,7 +1265,9 @@ export interface ConvergentHeightState {
   locked: boolean
   /** When the small-delta lock engaged; auto-expires so slow legitimate growth is not stuck. */
   lockedAt?: number
-  frame: { style: { height: string } }
+  /** Host-side transform scale applied when the card is wider than the iframe. */
+  scale?: number
+  frame: { style: { height: string; marginBottom?: string } }
 }
 
 /**
@@ -1291,6 +1283,20 @@ export function applyConvergentHeight(rec: ConvergentHeightState, rawH: number):
   const cur = rec.curHeight
   const delta = want - cur
 
+  const applyHeight = (h: number): void => {
+    rec.curHeight = h
+    rec.frame.style.height = `${h}px`
+    // When the frame is transform-scaled to fit a narrow iframe, its layout box
+    // is still the natural height; collapse it to the visual height so the
+    // surrounding card doesn't reserve empty space.
+    const k = rec.scale
+    if (typeof k === 'number' && k > 0 && k < 1) {
+      rec.frame.style.marginBottom = `-${Math.round(h * (1 - k))}px`
+    } else if (rec.frame.style.marginBottom) {
+      rec.frame.style.marginBottom = ''
+    }
+  }
+
   if (Math.abs(delta) <= 1) return
 
   // Always allow shrinking and large structural jumps (> 40px), unlocking steady state
@@ -1298,8 +1304,7 @@ export function applyConvergentHeight(rec: ConvergentHeightState, rawH: number):
     rec.locked = false
     rec.steadyHits = 0
     rec.lastSmallDelta = 0
-    rec.curHeight = want
-    rec.frame.style.height = `${want}px`
+    applyHeight(want)
     return
   }
 
@@ -1325,8 +1330,7 @@ export function applyConvergentHeight(rec: ConvergentHeightState, rawH: number):
     rec.steadyHits = 1
   }
 
-  rec.curHeight = want
-  rec.frame.style.height = `${want}px`
+  applyHeight(want)
 }
 
 /**
