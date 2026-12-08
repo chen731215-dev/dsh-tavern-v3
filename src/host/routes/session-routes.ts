@@ -59,6 +59,11 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
     .slice(-12)
     .map((m) => m.text)
     .join('\n\n')
+  const scanSlice =
+    config.worldbookScanDepth > 0
+      ? messages.slice(-Math.max(config.worldbookScanDepth, 12))
+      : messages
+  const recentMessages = scanSlice.map((m) => ({ role: m.role, text: m.text }))
   const variables = sessionStore.getVariables(
     sessionId,
     resources.card?.initvarData ?? null,
@@ -79,6 +84,7 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
     memory,
     variables: variables.state,
     recentText,
+    recentMessages,
     lastUserMessage,
     lastCharMessage,
     isZeroToolPreset: isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId)),

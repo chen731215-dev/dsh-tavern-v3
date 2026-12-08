@@ -58,6 +58,20 @@ export const DEFAULT_TAVERN_CONFIG: TavernConfig = {
   enableStatusFallback: true,
   enableDisplayRegex: true,
   greetingRotation: 0,
+  worldbookScanDepth: 2,
+  worldbookScanUserOnly: false,
+  worldbookScanAssistantChars: 400,
+  worldbookMaxEntries: 12,
+  presetSamplingEnabled: true,
+  tavernPromptIsolation: true,
+  experimentalRequestRewrite: false,
+  requestRewriteStripCot: true,
+  requestRewritePromptOnly: true,
+  requestRewriteSplitHistory: true,
+  requestRewriteSuppressReasoning: true,
+  spresetAutoCompat: true,
+  requestRewriteAllowPrefill: false,
+  pseudoReplyTool: '',
   summaryLlm: { ...DEFAULT_SUMMARY_LLM },
 }
 
@@ -67,6 +81,29 @@ function makeId(prefix: string): string {
 
 function normKey(name: string): string {
   return String(name || '').trim().toLowerCase()
+}
+
+/**
+ * Worldbook scan depth: number of recent messages that may trigger entries.
+ * `0` keeps the legacy "scan everything" behaviour; the default (2) is the safe one —
+ * a long previous assistant reply must not re-trigger the whole lorebook.
+ */
+function normalizeScanDepth(value: unknown): number {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return 2
+  return Math.min(Math.round(n), 40)
+}
+
+function normalizeAssistantChars(value: unknown): number {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return 400
+  return Math.min(Math.round(n), 8000)
+}
+
+function normalizeMaxEntries(value: unknown): number {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return 12
+  return Math.min(Math.round(n), 200)
 }
 
 function normalizeConfig(raw: Partial<TavernConfig> | null | undefined): TavernConfig {
@@ -111,6 +148,20 @@ function normalizeConfig(raw: Partial<TavernConfig> | null | undefined): TavernC
     enableStatusFallback: src.enableStatusFallback !== false,
     enableDisplayRegex: src.enableDisplayRegex !== false,
     greetingRotation: Number.isFinite(rotNum) && rotNum >= 0 ? Math.floor(rotNum) : 0,
+    worldbookScanDepth: normalizeScanDepth(src.worldbookScanDepth),
+    worldbookScanUserOnly: src.worldbookScanUserOnly === true,
+    worldbookScanAssistantChars: normalizeAssistantChars(src.worldbookScanAssistantChars),
+    worldbookMaxEntries: normalizeMaxEntries(src.worldbookMaxEntries),
+    presetSamplingEnabled: src.presetSamplingEnabled !== false,
+    tavernPromptIsolation: src.tavernPromptIsolation !== false,
+    experimentalRequestRewrite: src.experimentalRequestRewrite === true,
+    requestRewriteStripCot: src.requestRewriteStripCot !== false,
+    requestRewritePromptOnly: src.requestRewritePromptOnly !== false,
+    requestRewriteSplitHistory: src.requestRewriteSplitHistory !== false,
+    requestRewriteSuppressReasoning: src.requestRewriteSuppressReasoning !== false,
+    spresetAutoCompat: src.spresetAutoCompat !== false,
+    requestRewriteAllowPrefill: src.requestRewriteAllowPrefill === true,
+    pseudoReplyTool: typeof src.pseudoReplyTool === 'string' ? src.pseudoReplyTool.trim().slice(0, 64) : '',
     summaryLlm,
     legacyImportedAt:
       typeof src.legacyImportedAt === 'number' &&

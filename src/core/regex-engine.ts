@@ -95,8 +95,9 @@ function buildFindMacros(macros: MacroContext, escaped: boolean): MacroContext {
 
 /**
  * Parse a regex pattern written either as `/pattern/flags` or bare `pattern`.
- * Supports ST `substituteRegex` (1=RAW, 2=ESCAPED), always ensures `g` flag
- * (aligned with tavern/muv-engine convention), and drops invalid patterns safely.
+ * Supports ST `substituteRegex` (1=RAW, 2=ESCAPED), honors explicit flags on `/pattern/flags`
+ * literals (critical: forcing `g` on `/(.*)/s` causes JS double-match corruption!),
+ * defaults bare patterns to `g`, and drops invalid patterns safely.
  */
 export function compileRegexPattern(
   raw: string,
@@ -108,11 +109,10 @@ export function compileRegexPattern(
   try {
     const slashMatch = /^\/([\s\S]*)\/([dgimsuvy]*)$/.exec(s)
     let pattern = slashMatch ? (slashMatch[1] ?? '') : s
-    let flags = slashMatch ? (slashMatch[2] ?? '') : ''
+    let flags = slashMatch ? (slashMatch[2] ?? '') : 'g'
     if ((substituteRegex === 1 || substituteRegex === 2) && macros) {
       pattern = expandMacros(pattern, buildFindMacros(macros, substituteRegex === 2))
     }
-    if (!flags.includes('g')) flags += 'g'
     return new RegExp(pattern, flags)
   } catch {
     return null
@@ -204,25 +204,25 @@ function buildReplacement(
   })
 }
 
-const FENCE_UNWRAP_RE = /^```(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)```$/i
+const FENCE_UNWRAP_RE = /^(`{3,})(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)\1$/i
 
 export function unwrapHtmlFence(raw: string): string {
   const s = String(raw || '').trim()
   const m = FENCE_UNWRAP_RE.exec(s)
-  return m?.[1] ? m[1].trim() : s
+  return m?.[2] ? m[2].trim() : s
 }
 
 /**
- * Detect whether a string contains a complete HTML document (including fenced ```html
- * or bare ``` HTML blocks) suitable for sandboxed HUD rendering.
+ * Detect whether a string contains a complete HTML document (including fenced ```html,
+ * 4-backtick ````html, or bare ``` HTML blocks) suitable for sandboxed HUD rendering.
  */
 export function extractHtmlDocument(text: string): string | null {
   if (!text) return null
-  const fenceRe = /```(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)```/gi
+  const fenceRe = /(`{3,})(?:html)?(?:\s*\n|\s+)(?=<|<!)([\s\S]*?)\1/gi
   let fence: RegExpExecArray | null
   while ((fence = fenceRe.exec(text)) !== null) {
-    if (fence[1]) {
-      const inner = fence[1].trim()
+    if (fence[2]) {
+      const inner = fence[2].trim()
       if (/<!doctype\s+html|<html\b|<style\b|<script\b/i.test(inner)) {
         return inner
       }
@@ -237,7 +237,7 @@ export function extractHtmlDocument(text: string): string | null {
 
 function classifyArtifactPosition(rule: RegexRule, matchedText: string): 'top' | 'bottom' {
   const sig = `${rule.name || ''}\n${rule.findRegex || ''}\n${matchedText.slice(0, 120)}`
-  if (/(?:think_nya|thinking|<think\b|思维链|draft_notes|\bcot\b)/i.test(sig)) {
+  if (/(?:think_nya|thinking|<\/?think(?=[\s/>])|思维链|思考|draft_notes|\bcot\b)/i.test(sig)) {
     return 'top'
   }
   return 'bottom'
@@ -367,11 +367,14 @@ export function detectHtmlDialect(raw: string): HtmlDialect {
     return 'media'
   }
 
-  if (!hasScriptOrStyle && /^<details\b[\s\S]*<\/details>$/i.test(unwrapped)) {
+  const hasRichInlineLayout =
+    /\bstyle\s*=/i.test(unwrapped) || /<(?:div|section|article|table|header|main|nav|form|svg)\b/i.test(unwrapped)
+
+  if (!hasScriptOrStyle && !hasRichInlineLayout && /^<details\b[\s\S]*<\/details>$/i.test(unwrapped)) {
     return 'details'
   }
 
-  if (hasScriptOrStyle || /<(?:div|section|article|table|header|main|nav|form|svg)\b/i.test(unwrapped)) {
+  if (hasScriptOrStyle || hasRichInlineLayout) {
     return 'fragment'
   }
 

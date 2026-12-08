@@ -34,15 +34,19 @@ export function extractInteractiveOptions(text: string): string[] {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/``(?:(?!``)[^\n])+``/g, ' ')
     .replace(/`[^`\n]+`/g, ' ')
-    .replace(/<(think_nya~?|thinking|think|draft_notes)\b[^>]*>(?:(?!<\1\b)[\s\S])*?<\/\1>/gi, ' ')
+    .replace(
+      /<(think_nya~?|report_nya~?|thinking|think|thought|cot|os|draft_notes|思考|内心独白)(?=[\s/>])[^>]*>(?:(?!<\1(?=[\s/>]))[\s\S])*?<\/\1>/gi,
+      ' ',
+    )
+    .replace(/^(?![\s\S]*?<think(?:ing)?(?=[\s/>]))[\s\S]*?<\/think(?:ing)?>/i, ' ')
 
-  // 1. Explicit <option> / <choice> tags inside <options>, <choices>, <choice>, <SUOT>, or <行动选项>
+  // 1. Explicit <option> / <choice> tags inside <options>, <choices>, <choice>, <branches>, <SUOT>, <行动选项>, <剧情选项>, <选项>
   const containerRe =
-    /<(options|choices|choice|SUOT|行动选项)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi
+    /<(options|choices|choice|branches|SUOT|行动选项|剧情选项|选项)(?=[\s/>])[^>]*>((?:(?!<\1(?=[\s/>]))[\s\S])*?)<\/\1>/gi
   let cm: RegExpExecArray | null
   while ((cm = containerRe.exec(cleanSource)) !== null) {
     const body = cm[2] ?? ''
-    const itemRe = /<(?:option|choice)\b[^>]*>([\s\S]*?)<\/(?:option|choice)>/gi
+    const itemRe = /<(?:option|choice)(?=[\s/>])[^>]*>([\s\S]*?)<\/(?:option|choice)>/gi
     let im: RegExpExecArray | null
     let foundTag = false
     while ((im = itemRe.exec(body)) !== null) {
@@ -108,8 +112,11 @@ export function parseStatusFallback(
   const text = String(messageText || '')
   const options = extractInteractiveOptions(text)
 
-  // Stage 1: Explicit <Status_block> / <状况> / <StatusBar>
-  const explicitMatch = /<(Status_block|状况|StatusBar|status)\b[^>]*>([\s\S]*?)<\/\1>/i.exec(text)
+  // Stage 1: Explicit <Status_block> / <状况> / <状态栏> / <角色状态> / <当前状态> / <角色状态面板> / <状态面板> / <StatusBar>
+  const explicitMatch =
+    /<(Status_block|状况|状态栏|角色状态|当前状态|角色状态面板|状态面板|StatusBar|status)(?=[\s/>])[^>]*>([\s\S]*?)<\/\1>/i.exec(
+      text,
+    )
   if (explicitMatch?.[2]) {
     const fields = parseStructuredLines(explicitMatch[2])
     if (fields.length > 0) {

@@ -179,6 +179,220 @@ export interface WorldbookSelectionResult {
   matchedNames: string[]
 }
 
+// ── Scan window ──────────────────────────────────────────────────────────────
+
+/** One recent conversation message, in the order the model will see it. */
+export interface ScanMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
+
+export interface WorldbookScanOptions {
+  /** Only scan the last N messages (0 = everything). ST's `scan depth`, but safer defaults. */
+  depth?: number
+  /** Never let historical AI prose trigger entries (user input only). */
+  userOnly?: boolean
+  /** Per-message character cap for assistant text (0 = unlimited). Head+tail are kept. */
+  assistantChars?: number
+  /** Hard cap on injected entries per request (0 = unlimited). */
+  maxEntries?: number
+}
+
+const DEFAULT_SCAN_DEPTH = 2
+const DEFAULT_ASSISTANT_CHARS = 400
+const DEFAULT_MAX_ENTRIES = 12
+
+/** Inline chain-of-thought / hidden-scratchpad blocks that must never trigger lore or leak back to AI. */
+const HIDDEN_BLOCK_RE =
+  /<(think_nya~?|report_nya~?|think|thinking|thought|cot|analysis|reasoning|scratchpad|inner|VariableThink|draft_notes|思考|内心独白)(?=[\s/>])[^>]*>[\s\S]*?<\/\1>/gi
+
+/** Prefill-opened thinking prefix (no opening `<think>`, ends with `</think>` / `</thinking>`). */
+const ORPHAN_PREFILL_THINK_RE = /^(?![\s\S]*?<think(?:ing)?(?=[\s/>]))[\s\S]*?<\/think(?:ing)?>/i
+
+/**
+ * ST SPreset / CatGodML / Clewd internal control markers that are meant to be
+ * consumed by ST extensions and must NEVER leak raw into plain-text prompts or lore scans.
+ *
+ * Matches:
+ *  - `<<<|catgodml|...>>>` (including directives containing `|` or `<tag>` inside)
+ *  - `<|sep|>`, `<|merge|>`, `<|no-trans|>` and similar `<|...|>` short control tokens
+ *  - `<run_tool_replacement>`
+ *  - `<regex order=N>"/...":"..."</regex>` Clewd/SPreset prompt-level regex directives
+ */
+const PRESET_CONTROL_MARKUP_RE =
+  /<<<\|[\s\S]*?>>>|<\|[^|>\n]{1,40}\|>|<run_tool_replacement>|<regex(?:\s+[^>]*)?>[\s\S]*?<\/regex>/gi
+
+export interface ClewdRegexRule {
+  order: number
+  findRegex: string
+  replaceString: string
+}
+
+const CLEWD_REGEX_TAG_RE = /<regex(?:\s+order\s*=\s*(\d+))?[^>]*>([\s\S]*?)<\/regex>/gi
+
+/**
+ * Parse a single Clewd `"pattern":"replacement"` pair without choking on raw regex
+ * escape sequences like `\s`, `\S`, `\[`, `\|`, `\/` that are invalid in strict JSON.
+ */
+function parseClewdPair(inner: string): { findRegex: string; replaceString: string } | null {
+  const s = inner.trim()
+  if (!s.startsWith('"')) return null
+
+  // 1. Read pattern string (preserve regex escapes like \s, \[, \|, \n, \/; only unescape \")
+  let i = 1
+  let pattern = ''
+  let closedPattern = false
+  while (i < s.length) {
+    const ch = s[i]!
+    if (ch === '\\' && i + 1 < s.length) {
+      const next = s[i + 1]!
+      pattern += next === '"' ? '"' : `\\${next}`
+      i += 2
+      continue
+    }
+    if (ch === '"') {
+      closedPattern = true
+      i++
+      break
+    }
+    pattern += ch
+    i++
+  }
+  if (!closedPattern || !pattern) return null
+
+  // 2. Expect `:` separator followed by opening `"`
+  while (i < s.length && /\s/.test(s[i]!)) i++
+  if (s[i] !== ':') return null
+  i++
+  while (i < s.length && /\s/.test(s[i]!)) i++
+  if (s[i] !== '"') return null
+  i++
+
+  // 3. Read replacement string (decode standard \n, \r, \t, \", \\ escapes)
+  let replacement = ''
+  let closedRepl = false
+  while (i < s.length) {
+    const ch = s[i]!
+    if (ch === '\\' && i + 1 < s.length) {
+      const next = s[i + 1]!
+      if (next === 'n') replacement += '\n'
+      else if (next === 'r') replacement += '\r'
+      else if (next === 't') replacement += '\t'
+      else if (next === '"') replacement += '"'
+      else if (next === '\\') replacement += '\\'
+      else replacement += `\\${next}`
+      i += 2
+      continue
+    }
+    if (ch === '"') {
+      closedRepl = true
+      i++
+      break
+    }
+    replacement += ch
+    i++
+  }
+  if (!closedRepl) return null
+  return { findRegex: pattern, replaceString: replacement }
+}
+
+/**
+ * Parse Clewd / SPreset `<regex order=3>"/find/flags":"replace"</regex>` directives embedded
+ * inside prompt modules (e.g. Kemini Aether's `➡️clewd正则`).
+ */
+export function extractClewdRegexRules(text: string): ClewdRegexRule[] {
+  const s = String(text || '')
+  if (!s.includes('<regex')) return []
+  const rules: ClewdRegexRule[] = []
+  CLEWD_REGEX_TAG_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = CLEWD_REGEX_TAG_RE.exec(s)) !== null) {
+    const order = m[1] ? Number(m[1]) : 0
+    const inner = (m[2] ?? '').trim()
+    const pair = parseClewdPair(inner)
+    if (pair) {
+      rules.push({
+        order: Number.isFinite(order) ? order : 0,
+        findRegex: pair.findRegex,
+        replaceString: pair.replaceString,
+      })
+    }
+  }
+  return rules
+}
+
+/** Quick detector for SPreset / Meowssiah control syntax before stripping. */
+export function hasSpresetControlMarkup(text: string): boolean {
+  const s = String(text || '')
+  return s.includes('<run_tool_replacement>') || s.includes('<<<|catgodml|')
+}
+
+/**
+ * Strip inert ST SPreset / CatGodML / Clewd control tags from prompt text while preserving
+ * all real narrative / rule prose and clean paragraph breaks.
+ */
+export function stripPresetControlMarkup(text: string, opts: { preserveSeparator?: string } = {}): string {
+  const sep = opts.preserveSeparator
+  const cleaned = String(text || '').replace(PRESET_CONTROL_MARKUP_RE, (match) =>
+    sep && match === sep ? match : '',
+  )
+  return cleaned
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Strip hidden reasoning and ST markup from a message before keyword matching or history replay.
+ * Also handles prefill-opened `...思考...</think>` prefixes and trailing `<!--</think>-->` markers.
+ */
+export function stripScanNoise(text: string): string {
+  return String(text || '')
+    .replace(HIDDEN_BLOCK_RE, ' ')
+    .replace(ORPHAN_PREFILL_THINK_RE, ' ')
+    .replace(/<!--\s*<\/think>\s*-->/gi, ' ')
+    .replace(PRESET_CONTROL_MARKUP_RE, ' ')
+    .replace(/\u0000/g, ' ')
+}
+
+/** Keep the opening and closing slice of a long assistant message. */
+function clipAssistantText(text: string, limit: number): string {
+  if (limit <= 0) return text
+  if (text.length <= limit) return text
+  const head = Math.ceil(limit * 0.65)
+  const tail = limit - head
+  return `${text.slice(0, head)}\n…\n${text.slice(text.length - tail)}`
+}
+
+/**
+ * Build the keyword haystack from a role-aware recent-message window.
+ *
+ * This is the fix for "turn 1 works, turn 2 gets refused": scanning the previous
+ * assistant message in full (often 5k–7k chars) re-triggered most of the lorebook and
+ * grew the system prompt by thousands of characters between turns. Now the assistant
+ * contribution is a short head+tail excerpt and hidden `think` blocks are excluded.
+ */
+export function buildWorldbookHaystack(
+  messages: ScanMessage[],
+  options: WorldbookScanOptions = {},
+): string {
+  const depth = Number.isFinite(options.depth) ? Math.max(0, Math.round(options.depth as number)) : DEFAULT_SCAN_DEPTH
+  const userOnly = options.userOnly === true
+  const assistantChars = Number.isFinite(options.assistantChars)
+    ? Math.max(0, Math.round(options.assistantChars as number))
+    : DEFAULT_ASSISTANT_CHARS
+
+  const window = depth > 0 ? messages.slice(-depth) : messages.slice()
+  const parts: string[] = []
+  for (const msg of window) {
+    if (!msg || !msg.text) continue
+    if (msg.role === 'assistant' && userOnly) continue
+    const clean = stripScanNoise(msg.text)
+    parts.push(msg.role === 'assistant' ? clipAssistantText(clean, assistantChars) : clean)
+  }
+  return parts.join('\n\n')
+}
+
 /**
  * Select active entries across a list of worldbooks given recent conversation text.
  * `overrideMode`: 'inherit' respects each book's `triggerMode`; 'full' / 'keyword' overrides all.
@@ -188,8 +402,12 @@ export function selectWorldbookEntries(
   recentText: string,
   overrideMode: 'inherit' | WorldbookTriggerMode = 'inherit',
   maxChars = 48000,
+  options: WorldbookScanOptions = {},
 ): WorldbookSelectionResult {
-  const haystack = String(recentText || '').toLowerCase()
+  const haystack = stripScanNoise(String(recentText || '')).toLowerCase()
+  const maxEntries = Number.isFinite(options.maxEntries)
+    ? Math.max(0, Math.round(options.maxEntries as number))
+    : DEFAULT_MAX_ENTRIES
   const matched: WorldbookEntry[] = []
 
   for (const book of books) {
@@ -225,12 +443,16 @@ export function selectWorldbookEntries(
   // Sort by order ascending (stable)
   matched.sort((a, b) => a.order - b.order)
 
+  // Cap the per-request entry count before the character budget: an over-eager match
+  // storm is what makes the model refuse on the second turn.
+  const capped = maxEntries > 0 ? matched.slice(0, maxEntries) : matched
+
   const beforeEntries: WorldbookEntry[] = []
   const afterEntries: WorldbookEntry[] = []
   const matchedNames: string[] = []
   let usedChars = 0
 
-  for (const entry of matched) {
+  for (const entry of capped) {
     if (usedChars + entry.content.length > maxChars && matchedNames.length > 0) {
       break
     }

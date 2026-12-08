@@ -308,7 +308,7 @@ export function decorateMessageElement(
   // 4. Interactive <options> / <choices> / <choice> / <SUOT>
   const options = extractInteractiveOptions(rawText)
   const optionsClaimedByHtml = claimedArtifactNorms.some((norm) =>
-    /<(?:options|choices|choice|SUOT|行动选项)\b/i.test(norm),
+    /<(?:options|choices|choice|branches|SUOT|行动选项|剧情选项|选项)(?=[\s/>])/i.test(norm),
   )
   const renderedOptions = options.length > 0 && !optionsClaimedByHtml
   if (renderedOptions) {
@@ -361,7 +361,7 @@ export function decorateMessageElement(
   let renderedFallback = false
   if (!renderedStatusHud && enableFallback) {
     const hasStatusHint =
-      /<(?:Status_block|状况|StatusBar|status)\b/i.test(rawText) ||
+      /<(?:Status_block|状况|状态栏|角色状态|当前状态|角色状态面板|状态面板|StatusBar|status)(?=[\s/>])/i.test(rawText) ||
       /[⏰🕒📍🗺️👤❤️💖💰🎒⚡🔥🌤️📅]\s*[^:：\n]{1,20}[:：]/.test(rawText) ||
       /(?:【|\[)(?:角色状态|状态栏|当前状态)(?:】|\])/.test(rawText) ||
       hasVarDirectives

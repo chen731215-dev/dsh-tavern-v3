@@ -2,6 +2,83 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.3.4 — 兼容「三人逆行 v10.0」与「Meowssiah 2.1.9-3」最新特性与前端美化修复（2026-12-09）
+
+深度审计并适配最新版的「三人逆行 v10.0」与「小猫之神 Meowssiah 2.1.9-3」预设，修复 5 项真实运行与前端渲染兼容缺陷：
+
+- **保留 `@slot:chatHistory` 之前的多角色破限/握手结构（`三人逆行 v10.0`）**：
+  - `applyStPromptLayout()` 此前将历史前所有模块拍平为单条 `system` 消息，丢失了「系统致信 → `assistant` 角色握手接信 → 设定世界书」的多角色结构；现检测到 `preHistorySegments` 含 `assistant` / `user` 时按角色分段输出（同时保证 DeepSeek/pi-ai 路由合法性）。
+- **修复 4 反引号 HTML 围栏与富样式 `<details style="...">` 样式被剥离 Bug（`三人逆行 v10.0`）**：
+  - `unwrapHtmlFence()` 与 `extractHtmlDocument()` 升级支持 3 个及以上反引号围栏（如 `对话-渲染 v7.1` 的 ```` ````html ```` 72KB 皮肤）。
+  - `detectHtmlDialect()` 区分纯文本 `<details>` 与带内联 `style=` / `<div>` / `<svg>` 的富样式美化卡片（如 `摘要-简约美化-YO`、`双子札记-简约美化-YO`、`平行世界-简约美化-YO`），后者正确路由至沙盒 HUD 保留完整 CSS 排版，不再被原生卡片剥离样式。
+  - `classifyArtifactPosition()` 补充匹配 `</think` 与 `思考`，确保预填型 CoT 正则（如 `CoT-简约美化-YO`）始终挂在消息顶部。
+- **对齐 `Meowssiah 2.1.9-3` 新增 `OutputPreprocessing` 与 `toolCallFormatter`**：
+  - `convertPseudoToolStream()` 在工具调用同轮自动剥除模型在正文文本块里先吐出的野生 `<think>...</think>` 杂讯，并为 `<think_nya>` 输出补齐 `<!--</think>-->` 收尾标记。
+- **防止预设超大 `max_tokens`（30000 / 65535）触发 8K/16K 模型 400 报错**：
+  - `llm-interceptor.ts` 在 `prepareCall()` 回调中根据 `modelInfo.defaultMaxTokens` 自动向下钳位超限 `maxTokens`，既不限制 Gemini 等长输出模型，又能避免小输出上限模型直接 400。
+- **扩展 MoM / Prism / YO 主流标签原生兜底**：
+  - `semantic-tags.ts` / `status-fallback.ts` / `display-pipeline.ts` 新增 `<branches>`（快捷选项）、`<meow_FM>`（剧情摘要）、`<aftertalk>`（幕后札记）、`<parallel_world>`（平行世界）、`<time_format>`（场景时间）、`<角色状态面板>` / `<状态面板>`、`<os>`（内心独白）以及 `<VariableCheck>` / `<math>` / `<Q>...</WF>` / `<Shiosai>` / `<snow>` / `<htm1fenge>` / `<finish>` 静默折叠。
+
+## 3.3.3 — 兼容 Kemini Aether（SPreset ChatSquash / parse_clewd 正则）与主流 ST 预设/中文美化标签（2026-12-09）
+
+全面兼容以 **Kemini Aether** 为代表的 `SPreset.ChatSquash` + Clewd `<regex order=N>` 压平型预设，并修复主流 SillyTavern 预设与前端中文语义标签的底层兼容缺陷：
+
+- **修复显式正则标志强制加 `g` 导致双倍匹配 Bug（致命）**：
+  - `compileRegexPattern()` 此前会对 `/pattern/flags` 强行追加 `g` 标志，导致 `/(.*)/s`（如 Kemini Aether 的 `aether opus底部正则`）在末尾空串触发二次匹配，凭空产出重复的 `</additional_settings><additional_settings>`；现严格保留作者显式声明的 flags，仅对裸模式默认启用 `g`。
+- **完整支持 `SPreset.ChatSquash` 与 `parse_clewd` `<regex order=N>` 引擎**：
+  - 预设导入器自动提取 `extensions.SPreset.ChatSquash` 元数据（`user_prefix`、`char_prefix`、`squashed_post_history`、`stop_string`、`squashed_separator_string` 等）与 `extensions.SPreset.RegexBinding.regexes` 兜底正则绑定。
+  - `worldbook.ts` 新增 `extractClewdRegexRules()`，自动从提示词中提取并剥除 `<regex order=N>"pattern":"replacement"</regex>` 指令，不再把原始 `<regex order=3>` 规则文本泄漏给模型。
+  - 请求期改写新增 Mode B（`buildChatSquashRequest`）：开启「请求期改写 + SPreset 自动兼容」后，自动将历史对话按 `ChatSquash` 规则拼接压平、按 `squashed_separator_string`（如 `<|no-trans|>`）拆分分段，并按 `order` 升序执行全部 Clewd 请求改写正则（如 `Human:` → `User:`、清理空 `<additional_settings>`、移除 `<深度2>` 等）。
+- **末尾 `assistant` Prefill 顺序修正与安全开关**：
+  - 修复 `buildSystemPrompt()` 把插件附加的文风/作者注释/NSFW 拼接到预设末尾 `assistant` 预填之后的问题，改为自动插入到末尾 `assistant` 预填之前。
+  - 新增 `requestRewriteAllowPrefill` 配置开关（默认关闭）：默认丢弃末尾合成 `assistant` 预填，避免不支持 assistant prefill 的代理/厂商直接报 400；使用支持预填的直连或反代时可一键开启。
+  - 开启「请求期改写 + 提示词隔离 + 限制编码工具」时不再注入英文编程工具声明（`RESTRICT_TOOLS_NOTE`），避免工具段为空时反而向模型暗示编码工具存在。
+- **主流 ST 前端美化与中文标签边界 Bug 修复**：
+  - 修复 JavaScript 正则 `\b` 无法匹配中文字符边界的隐蔽 Bug（此前 `<正文>`、`<行动选项>`、`<状况>` 全部匹配失败），在 `semantic-tags.ts`、`status-fallback.ts`、`display-pipeline.ts` 中统一改为 `(?=[\s/>])`。
+  - 扩展主流 ST 语义标签原生卡片兼容：新增 `<thought>` / `<cot>` / `<思考>` / `<内心独白>` / 预填未闭合开头的 `...思考...</think>` 折叠卡、`<小剧场>` / `<背景剧情>` / `<refine>` / `<润色>` / `<memory>` / `<记忆>` / `<小总结>` / `<摘要>` 折叠卡、`<吐槽>` / `<作者的话>` / `<猫猫留言>` 留言卡、`<状态栏>` / `<角色状态>` / `<当前状态>` 状态卡、`<剧情选项>` / `<选项>` 交互按钮以及 `<story>` / `<maintext>` / `<done>` 外层正文壳剥离。
+
+## 3.3.2 — 完整 SPreset/小猫之神工具通道、ST 历史前后拆分与 3.3.1 关键 Bug 修复（2026-12-09）
+
+深度审计并重写 3.3.1 修复中的核心缺陷，进一步对齐 SillyTavern 与「小猫之神（Meowssiah 2.1.7）」的真实请求结构：
+
+- **修复 3.3.1 四个致命/隐蔽 Bug**：
+  - **设置面板无法保存（致命）**：`PromptsTab.tsx` 的 `handleSaveCfg()` 遗漏了 3.3.1 新增的全部 10 项配置字段（世界书扫描窗口、提示词隔离、采样开关、请求期改写与伪工具），导致用户点击保存后全部回退默认值；现已补全全部字段保存。
+  - **`llm-pi-ai` 停止串崩溃（致命）**：DSH 的 `dsh-llm-pi-ai` 适配器（Gemini / OpenAI / Anthropic / 自定义反代）遇到 `options.stop` 会直接抛出 `UNSUPPORTED_OPTION`；现改为仅对原生 DeepSeek 路线透传 `stop`，避免任何 pi-ai 模型报错。
+  - **默认模式下仍泄漏 `You are a coding agent` 与 `runtime-context`**：3.3.1 的 `filterTavernAssembly` 保留了 `deployment:persona-prefix` / `deployment:persona-suffix` 且未清空 `assembly.contexts`，导致未选「酒馆模式」Agent 预设时编程身份与运行时上下文依然进入提示词；现已彻底置空所有非 `tavern:*` 段落与运行时上下文。
+  - **`<<<|catgodml|...>>>` 正则失效与 UI 预览不一致**：修复了 `worldbook.ts` 中无法匹配含 `|` / `>` 的 `<<<|catgodml|...>>>` 标记的正则（并在纯文本组装阶段自动剥除残留控制标记，不再把 `<|sep|><|merge|><run_tool_replacement>` 原样发给模型）；修复 `buildSessionDetail` 未传 `recentMessages` 与 `prompt-hooks.ts` 硬编码 `.slice(-8)` 导致扫描深度设置不生效的问题。
+- **真正对齐 SillyTavern 请求拓扑（请求期改写增强）**：
+  - **ST `@slot:chatHistory` 前后拆分与 `injection_position=1` 深度注入**：`buildSystemPrompt()` 新增结构化 `stLayout` 输出，开启请求期改写后，把 `@slot:chatHistory` 之后的 `jailbreak` / 文风 / 格式 / 作者注释 / 自定义提示段真正放到最新消息末尾，不再全部压在顶部系统提示词。
+  - **精确 ST 聊天楼层深度 & 历史 DSH 噪声清理**：`rewriteRequestHistory()` 先剔除历史里残留的 `agent-instructions` / `skill-catalog` / `runtime-context` / `time-context`，再按纯聊天消息（`user`/`assistant`）计算 `depth`，并防止剥离 CoT 后出现空 `assistant` 消息或损坏 `replayState`。
+  - **自动压低原生思考强度**：通过 `llm.prepareCall(controls, signal, configure)` 读取模型 `reasoning.efforts`，自动选择 `off` 或最低支持档位（不支持推理开关的模型自动跳过，不抛错），避免 Gemini 等模型在原生思考阶段提前触发拒答；同时跳过带 `options.purpose` 的辅助调用（如会话标题生成 / 压缩总结）并剔除默认模式下的编码工具。
+- **完整 SPreset / 小猫之神工具流通道（自动识别）**：
+  - 预设导入器自动提取 `SPreset` 元数据（`FinalRequestProcessing`、`ToolBindings` 回复工具名、原生思考抑制）；即使旧库里已导入的小猫之神预设也会通过 `<run_tool_replacement>` / `catgodml` 标记自动识别。
+  - 开启请求期改写 + SPreset 自动兼容后，自动构建与原版小猫之神一致的线格式：极简系统提示（`EFFORT LEVEL: 0.`）+ `context(init_world)` 基线 + 历史 `soliumbra_reply` 工具调用/结果对 + 末尾 `context(sync)` 同步 + `{ think_nya, game_content }` 双字段工具定义。
+  - 响应流折叠器完整对齐 Meowssiah `toolCallFormatter`：同时支持 `{ think_nya, game_content, game, options, summary, comment }` 与 `{ text }`、不重复包裹已有标签、支持 `max-tokens` 截断流的部分 JSON 恢复、正确将 `finish.reason` 从 `tool-calls` 规范化为 `stop` 并剥离失效 `replayState`。
+
+## 3.3.1 — 对齐 SillyTavern：预设导入保真、第二轮防暴增、酒馆提示词隔离（2026-12-09）
+
+针对「同一张卡、同一个写作预设（小猫之神 Meowssiah 2.1.7），SillyTavern 能写、dsh-tavern 第一轮能出第二轮被拒」的定位修复。
+
+- **预设导入不再吞条目（导入保真）**：
+  - `jailbreak` / `enhanceDefinitions` 不再被当作结构性占位符丢弃——它们是 ST 里的普通可注入提示（如「继续游戏」「（不要关）召唤术」）；现在只要有正文就导入。
+  - 分隔线过滤改为「名称与正文都只是装饰字符」才跳过：`----角色控制----`、`----涩涩内容----`、`----文风要求----` 等带正文的分区条目全部保留。
+  - 保留 ST `injection_depth` / `injection_position`：depth>0 的模块按「近期注入」放到提示词尾部，而不是被压到顶部当全局规则。
+  - 保留预设 `temperature` / `max_tokens` / `stop`（`top_p`、`top_k` DSH 无对应覆盖，仅记录）；导入时标记无法执行的 ST 扩展（`SPreset`、`tavern_helper`），在预设描述里明确提示「需要请求重写的预设无法等价运行」。
+- **第二轮世界书暴增修复（本次拒答的主因）**：
+  - 新增扫描窗口：默认只扫描最近 **2 条**消息；历史 AI 消息只取**开头 65% + 结尾 35% 的 400 字摘录**；单次请求最多注入 **12 条**词条。上一轮 6k 字长文不再把整个世界书重新触发（复现场景：3 条 → 13 条、system 增加 5094 字）。
+  - 扫描前剥离 `<think_nya>` / `<think>` / `<thinking>` 等思考块与 `<<<|…|>>>`、`<|…|>` 伪工具标记，思考内容不再参与关键词匹配（`promptOnly` 正则无法改写模型历史，这是等效兜底）。
+- **酒馆模式提示词隔离**：
+  - 新增 `system-prompt/assemble` 拦截：酒馆会话把 DSH 编程身份（`harness:identity`）、`tool:*` 指引等系统段**置空**（空文本即撤回指令），只保留角色卡 / 世界书 / 写作预设段落；不再保留 `You are an AI agent powered by DeepSeek Harness` 与 Web GUI 尾注。
+  - 新增 `agent/pre-step` 前置过滤：酒馆会话剔除 `agent-instructions`（AGENTS.md）与 `skill-catalog` 上下文消息，避免数千字工程说明进入扮演上下文。
+- **采样参数接管**：新增 `agent/request` 监听，把预设导入的 `temperature` / `max_tokens` / `stop` 应用到酒馆会话（保留 provider / model / reasoningEffort 不变）。
+- **设置面板**：新增「第二轮防暴增（世界书触发范围）」（扫描深度 / 仅用户输入 / AI 摘录字数 / 单次条目上限）与「酒馆模式提示词隔离」（隔离开关、预设采样开关）。
+- **实验：请求期改写（等价 ST `SPreset` / `promptOnly`，默认关闭）**：
+  - 新增 `llm/stream` 拦截器：在 `llm/stream` 瀑布里构造一份改写后的请求（清洗后的 messages + 可选伪工具 schema），用 `llm.prepareCall().stream()` 自己派发；`WeakSet` 标记自家请求，嵌套派发直达适配器，不会递归。
+  - 历史清洗：剥离 `<think_nya>` / `<analysis>` 等隐藏思考块、丢弃历史 `reasoning` 内容块、按 ST 的 placement / minDepth / maxDepth 只套用 `promptOnly` 正则（不改聊天记录）。
+  - 伪工具通道：可配置工具名（默认空=关，等价 `soliumbra_reply`），开启时把工具集替换为仅该工具（与 SPreset 一致，避免中途调用编码工具），并把它作为唯一正文通道写进系统提示；响应侧把该工具的 `tool-call` 流折叠回普通 `text` 块（其他工具调用原样透传）。DSH 没有 `tool_choice`，无法强制模型调用，只能靠提示，模型不调用时正文照常输出。
+  - 代价与开关：开启后发出的请求不再等于会话日志（DSH 的「可重建」保证失效），且被自己派发的请求会跳过内侧监听器，因此默认关闭，设置面板有独立开关与说明。
+- **门禁**：`tsc --noEmit` + 构建 + 63/63 测试全绿（新增用例：导入保真、扫描窗口裁剪与思考块剥离、第二轮暴增复现与修复、位置语义、请求期清洗、伪工具流折叠、宿主拦截器集成）。
+
 ## 3.3.0 — 深度架构重构、dsh-go Schema 修复与 HUD 布局修正（2026-12-06）
 
 - **dsh-go 原生适配重写与 Schema 合规修复**：

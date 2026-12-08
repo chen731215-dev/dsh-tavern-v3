@@ -17,7 +17,7 @@ export interface SemanticCotBlock {
 }
 
 export interface SemanticDetailsBlock {
-  kind: 'summary' | 'recap' | 'theater' | 'background' | 'details'
+  kind: 'summary' | 'recap' | 'theater' | 'background' | 'refine' | 'memory' | 'details'
   title: string
   body: string
   rawMatch: string
@@ -83,15 +83,20 @@ function stripOuterDetails(inner: string, defaultTitle: string): { title: string
   return { title, body }
 }
 
-const COT_RE = /<(think_nya~?|thinking|think|draft_notes)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi
-const WRAPPER_CARD_RE = /<(recap|theater|background)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi
-const DETAILS_RE = /<details\b[^>]*>((?:(?!<details\b)[\s\S])*?)<\/details>/gi
-const SUMMARY_RE = /<summary\b[^>]*>((?:(?!<summary\b)[\s\S])*?)<\/summary>/gi
-const COMMENT_RE = /<comment\b[^>]*>((?:(?!<comment\b)[\s\S])*?)<\/comment>/gi
-const WRAPPER_TAG_RE = /<\/?(?:game|content|正文|response|gametext|TXT|now_plot|scene)\b[^>]*>/gi
+const COT_RE =
+  /<(think_nya~?|report_nya~?|thinking|think|thought|cot|os|draft_notes|思考|内心独白)(?=[\s/>])[^>]*>((?:(?!<\1(?=[\s/>]))[\s\S])*?)<\/\1>/gi
+const WRAPPER_CARD_RE =
+  /<(recap|theater|background|小剧场|背景剧情|refine|润色|memory|记忆|meow_FM|parallel_world|time_format)(?=[\s/>])[^>]*>((?:(?!<\1(?=[\s/>]))[\s\S])*?)<\/\1>/gi
+const DETAILS_RE = /<details(?=[\s/>])[^>]*>((?:(?!<details(?=[\s/>]))[\s\S])*?)<\/details>/gi
+const SUMMARY_RE =
+  /<(summary|小总结|摘要)(?=[\s/>])[^>]*>((?:(?!<\1(?=[\s/>]))[\s\S])*?)<\/\1>/gi
+const COMMENT_RE =
+  /<(comment|aftertalk|吐槽|作者的话|猫猫留言)(?=[\s/>])[^>]*>((?:(?!<\1(?=[\s/>]))[\s\S])*?)<\/\1>/gi
+const WRAPPER_TAG_RE =
+  /<\/?(?:game|content|正文|story|maintext|response|gametext|TXT|now_plot|scene|done|finish)(?=[\s/>])[^>]*>/gi
 
 const pairedDirective = (openTag: string, closeTag = openTag): string =>
-  `<${openTag}\\b[^>]*>(?:(?!<${openTag}\\b)[\\s\\S])*?<\\/${closeTag}>`
+  `<${openTag}(?=[\\s/>])[^>]*>(?:(?!<${openTag}(?=[\\s/>]))[\\s\\S])*?<\\/${closeTag}>`
 
 const SILENT_DIRECTIVE_RE = new RegExp(
   [
@@ -100,14 +105,27 @@ const SILENT_DIRECTIVE_RE = new RegExp(
     pairedDirective('VariableInsert'),
     pairedDirective('VariableEdit'),
     pairedDirective('VariableDelete'),
+    pairedDirective('VariableCheck'),
     pairedDirective('initvar'),
     pairedDirective('JSONPatch'),
     pairedDirective('tableEdit'),
     pairedDirective('Analysis'),
     pairedDirective('VariableThink'),
     pairedDirective('era_data'),
+    pairedDirective('Disclaimer'),
+    pairedDirective('core_memory'),
+    pairedDirective('math'),
+    pairedDirective('Q', 'WF'),
+    pairedDirective('Shiosai'),
+    pairedDirective('snow'),
+    pairedDirective('htm1fenge'),
     pairedDirective('Status_block'),
     pairedDirective('状况'),
+    pairedDirective('状态栏'),
+    pairedDirective('角色状态'),
+    pairedDirective('当前状态'),
+    pairedDirective('角色状态面板'),
+    pairedDirective('状态面板'),
     pairedDirective('StatusBar'),
     pairedDirective('status'),
     pairedDirective('status_current_variables'),
@@ -117,8 +135,11 @@ const SILENT_DIRECTIVE_RE = new RegExp(
     pairedDirective('options'),
     pairedDirective('choices'),
     pairedDirective('choice'),
+    pairedDirective('branches'),
     pairedDirective('SUOT'),
     pairedDirective('行动选项'),
+    pairedDirective('剧情选项'),
+    pairedDirective('选项'),
   ].join('|'),
   'gi',
 )
@@ -148,7 +169,7 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     }
   }
 
-  // 1. CoT / reasoning blocks (<think_nya>, <thinking>, <think>, <draft_notes>)
+  // 1. CoT / reasoning blocks (<think_nya>, <thinking>, <think>, <thought>, <cot>, <思考>, <内心独白>, ...)
   const cotSpans: TextSpan[] = []
   COT_RE.lastIndex = 0
   let m: RegExpExecArray | null
@@ -158,7 +179,12 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     const rawMatch = source.slice(start, end)
     const body = source.slice(start + m[0].indexOf('>') + 1, end - (`</${m[1]}>`.length)).trim()
     const tagLower = (m[1] || '').toLowerCase()
-    const title = tagLower === 'draft_notes' ? '💭 构思草稿' : '💭 思考过程'
+    const title =
+      tagLower === 'draft_notes'
+        ? '💭 构思草稿'
+        : tagLower === '内心独白' || tagLower === 'os'
+          ? '💭 内心独白'
+          : '💭 思考过程'
     cotSpans.push({ start, end })
     if (body) {
       cotBlocks.push({ title, body, rawMatch, start, end })
@@ -168,7 +194,28 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
   }
   claimStepSpans(cotSpans)
 
-  // 2. <recap> / <theater> / <background> cards (skip if inside CoT)
+  // 1b. Prefill-opened leading CoT (`...思考...</think>` or `</thinking>` without preceding opening tag)
+  const orphanThinkMatch = /^(\s*)((?:(?!<think(?:ing)?(?=[\s/>]))[\s\S])*?)<\/(think(?:ing)?)>/i.exec(masked)
+  if (orphanThinkMatch) {
+    const start = 0
+    const end = orphanThinkMatch[0].length
+    const overlapsExisting = ownedContainerSpans.some((sp) => sp.start < end && sp.end > start)
+    const rawMatch = source.slice(start, end)
+    const bodyStart = (orphanThinkMatch[1] ?? '').length
+    const bodyEnd = end - (`</${orphanThinkMatch[3]}>`.length)
+    const body = source.slice(bodyStart, bodyEnd).trim()
+    const containsStoryTag = /<(?:game|content|正文|story|maintext|Status_block|状况|StatusBar)(?=[\s/>])/i.test(body)
+    if (!overlapsExisting && !containsStoryTag) {
+      claimStepSpans([{ start, end }])
+      if (body) {
+        cotBlocks.push({ title: '💭 思考过程', body, rawMatch, start, end })
+      } else {
+        silentDirectiveBlocks.push(rawMatch)
+      }
+    }
+  }
+
+  // 2. <recap> / <theater> / <background> / <小剧场> / <refine> / <memory> cards (skip if inside CoT)
   const cardSpans: TextSpan[] = []
   WRAPPER_CARD_RE.lastIndex = 0
   while ((m = WRAPPER_CARD_RE.exec(masked)) !== null) {
@@ -177,16 +224,34 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     if (insideSpans(start, end, ownedContainerSpans)) continue
     cardSpans.push({ start, end })
     const rawMatch = source.slice(start, end)
-    const kind = (m[1] || '').toLowerCase() as 'recap' | 'theater' | 'background'
+    const rawKind = (m[1] || '').toLowerCase()
+    const kind: SemanticDetailsBlock['kind'] =
+      rawKind === 'recap' || rawKind === 'meow_fm'
+        ? 'recap'
+        : rawKind === 'theater' || rawKind === '小剧场' || rawKind === 'parallel_world'
+          ? 'theater'
+          : rawKind === 'background' || rawKind === '背景剧情' || rawKind === 'time_format'
+            ? 'background'
+            : rawKind === 'refine' || rawKind === '润色'
+              ? 'refine'
+              : 'memory'
     const innerStart = start + m[0].indexOf('>') + 1
     const innerEnd = end - (`</${m[1]}>`.length)
     const inner = source.slice(innerStart, innerEnd)
     const defaultTitle =
-      kind === 'recap'
-        ? '📋 本轮场记摘要'
-        : kind === 'theater'
-          ? '🎭 角色小剧场'
-          : '📖 背景剧情'
+      rawKind === 'parallel_world'
+        ? '🎭 平行世界'
+        : rawKind === 'time_format'
+          ? '⏰ 场景时间'
+          : kind === 'recap'
+            ? '📋 本轮场记摘要'
+            : kind === 'theater'
+              ? '🎭 角色小剧场'
+              : kind === 'background'
+                ? '📖 背景剧情'
+                : kind === 'refine'
+                  ? '✨ 文本润色'
+                  : '🧠 剧情记忆'
     const parsed = stripOuterDetails(inner, defaultTitle)
     if (parsed.body) {
       detailsBlocks.push({
@@ -228,7 +293,7 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
   }
   claimStepSpans(detailsSpans)
 
-  // 4. Standalone <summary>...</summary> (not inside <details> / <recap> / <theater> / CoT)
+  // 4. Standalone <summary> / <小总结> / <摘要> (not inside <details> / <recap> / <theater> / CoT)
   const summarySpans: TextSpan[] = []
   SUMMARY_RE.lastIndex = 0
   while ((m = SUMMARY_RE.exec(masked)) !== null) {
@@ -238,7 +303,7 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     summarySpans.push({ start, end })
     const rawMatch = source.slice(start, end)
     const innerStart = start + m[0].indexOf('>') + 1
-    const innerEnd = end - '</summary>'.length
+    const innerEnd = end - (`</${m[1]}>`.length)
     const body = source.slice(innerStart, innerEnd).trim()
     if (body) {
       detailsBlocks.push({
@@ -255,7 +320,7 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
   }
   claimStepSpans(summarySpans)
 
-  // 5. <comment>...</comment> (not inside CoT)
+  // 5. <comment> / <吐槽> / <作者的话> / <猫猫留言> (not inside CoT)
   const commentSpans: TextSpan[] = []
   COMMENT_RE.lastIndex = 0
   while ((m = COMMENT_RE.exec(masked)) !== null) {
@@ -265,7 +330,7 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     commentSpans.push({ start, end })
     const rawMatch = source.slice(start, end)
     const innerStart = start + m[0].indexOf('>') + 1
-    const innerEnd = end - '</comment>'.length
+    const innerEnd = end - (`</${m[1]}>`.length)
     const body = source.slice(innerStart, innerEnd).trim()
     if (body) {
       commentBlocks.push({
@@ -281,8 +346,8 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
   }
   claimStepSpans(commentSpans)
 
-  // 5b. Unclosed trailing <comment>...</comment> fallback when reply truncated cleanly at end
-  const unclosedCmt = /<comment\b[^>]*>([\s\S]+)$/i.exec(masked)
+  // 5b. Unclosed trailing <comment> / <吐槽> fallback when reply truncated cleanly at end
+  const unclosedCmt = /<(comment|吐槽|作者的话|猫猫留言)(?=[\s/>])[^>]*>([\s\S]+)$/i.exec(masked)
   if (
     unclosedCmt &&
     !insideSpans(unclosedCmt.index, unclosedCmt.index + unclosedCmt[0].length, ownedContainerSpans)
@@ -291,7 +356,11 @@ export function extractSemanticTags(rawText: string): SemanticTagExtraction {
     const end = start + unclosedCmt[0].length
     const innerStart = start + unclosedCmt[0].indexOf('>') + 1
     const tailRaw = source.slice(innerStart, end)
-    if (!/<\/?(?:game|content|think_nya|thinking|summary|options|choices|UpdateVariable)\b/i.test(tailRaw)) {
+    if (
+      !/<\/?(?:game|content|正文|story|maintext|think_nya|thinking|think|summary|小总结|options|choices|行动选项|UpdateVariable)(?=[\s/>])/i.test(
+        tailRaw,
+      )
+    ) {
       const rawMatch = source.slice(start, end)
       const body = tailRaw.trim()
       claimStepSpans([{ start, end }])

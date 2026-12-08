@@ -349,6 +349,20 @@ export function PromptsTab() {
         restrictCodingTools: cfgDraft.restrictCodingTools,
         allowWebSearchHint: cfgDraft.allowWebSearchHint,
         injectVariablesToPrompt: cfgDraft.injectVariablesToPrompt,
+        worldbookScanDepth: cfgDraft.worldbookScanDepth,
+        worldbookScanUserOnly: cfgDraft.worldbookScanUserOnly,
+        worldbookScanAssistantChars: cfgDraft.worldbookScanAssistantChars,
+        worldbookMaxEntries: cfgDraft.worldbookMaxEntries,
+        presetSamplingEnabled: cfgDraft.presetSamplingEnabled,
+        tavernPromptIsolation: cfgDraft.tavernPromptIsolation,
+        experimentalRequestRewrite: cfgDraft.experimentalRequestRewrite,
+        requestRewriteStripCot: cfgDraft.requestRewriteStripCot,
+        requestRewritePromptOnly: cfgDraft.requestRewritePromptOnly,
+        requestRewriteSplitHistory: cfgDraft.requestRewriteSplitHistory,
+        requestRewriteSuppressReasoning: cfgDraft.requestRewriteSuppressReasoning,
+        spresetAutoCompat: cfgDraft.spresetAutoCompat,
+        requestRewriteAllowPrefill: cfgDraft.requestRewriteAllowPrefill,
+        pseudoReplyTool: cfgDraft.pseudoReplyTool,
         nsfwEnabled: cfgDraft.nsfwEnabled,
         nsfwPrompt: cfgDraft.nsfwPrompt,
       })
@@ -933,6 +947,12 @@ export function PromptsTab() {
                     {(preset.regexScripts?.length ?? 0) > 0 && (
                       <Badge tone="brand">正则 {preset.regexScripts!.length} 条</Badge>
                     )}
+                    {preset.spresetMeta?.hasFinalRequestProcessing && (
+                      <Badge tone="warn">SPreset 工具流</Badge>
+                    )}
+                    {!preset.spresetMeta?.hasFinalRequestProcessing && preset.spresetMeta?.chatSquash?.enabled && (
+                      <Badge tone="warn">SPreset ChatSquash</Badge>
+                    )}
                   </div>
                   {preset.description && <div className="tv3-list-sub">{preset.description}</div>}
                 </div>
@@ -1044,6 +1064,216 @@ export function PromptsTab() {
                 onChange={(injectVariablesToPrompt) => patchCfg({ injectVariablesToPrompt })}
               />
             </div>
+          </CollapsibleCard>
+
+          <CollapsibleCard title="第二轮防暴增（世界书触发范围）" defaultOpen>
+            <div className="tv3-toggle-row">
+              <div className="tv3-toggle-text">
+                <span className="tv3-toggle-title">只用用户输入触发世界书</span>
+                <span className="tv3-toggle-desc">
+                  开启后历史 AI 正文完全不再触发词条；关闭时仍会扫描最近窗口内的 AI 摘录（推荐关闭以防设定漂移）。
+                </span>
+              </div>
+              <Toggle
+                label="只用用户输入触发世界书"
+                checked={cfgDraft.worldbookScanUserOnly}
+                onChange={(worldbookScanUserOnly) => patchCfg({ worldbookScanUserOnly })}
+              />
+            </div>
+            <Field
+              label="扫描深度（最近消息条数）"
+              hint="0 = 扫描全部历史；默认 2 只扫描最近一轮，避免上一轮长文把整个世界书重新触发。"
+            >
+              <input
+                className="tv3-input"
+                type="number"
+                min={0}
+                max={40}
+                style={{ maxWidth: 120 }}
+                value={cfgDraft.worldbookScanDepth}
+                onChange={(e) =>
+                  patchCfg({
+                    worldbookScanDepth: Number.isFinite(Number(e.target.value)) ? Number(e.target.value) : 2,
+                  })
+                }
+              />
+            </Field>
+            <Field
+              label="历史 AI 消息参与扫描的字数上限"
+              hint="只取该条消息的开头与结尾；0 = 不截断。设为 400 可显著降低关键词误触发。"
+            >
+              <input
+                className="tv3-input"
+                type="number"
+                min={0}
+                max={8000}
+                style={{ maxWidth: 120 }}
+                value={cfgDraft.worldbookScanAssistantChars}
+                onChange={(e) =>
+                  patchCfg({
+                    worldbookScanAssistantChars: Number.isFinite(Number(e.target.value))
+                      ? Number(e.target.value)
+                      : 400,
+                  })
+                }
+              />
+            </Field>
+            <Field label="单次请求最多注入条目数" hint="0 = 不限；默认 12，防止前几轮就把整个世界书灌进系统提示词。">
+              <input
+                className="tv3-input"
+                type="number"
+                min={0}
+                max={200}
+                style={{ maxWidth: 120 }}
+                value={cfgDraft.worldbookMaxEntries}
+                onChange={(e) =>
+                  patchCfg({
+                    worldbookMaxEntries: Number.isFinite(Number(e.target.value))
+                      ? Number(e.target.value)
+                      : 12,
+                  })
+                }
+              />
+            </Field>
+          </CollapsibleCard>
+
+          <CollapsibleCard title="酒馆模式提示词隔离">
+            <div className="tv3-toggle-row">
+              <div className="tv3-toggle-text">
+                <span className="tv3-toggle-title">屏蔽 DSH 编程身份与 AGENTS.md / 技能目录</span>
+                <span className="tv3-toggle-desc">
+                  酒馆会话中清空“编程智能体”身份、工具说明与工作区指令，只保留角色卡 / 世界书 / 写作预设，避免模型以“编码助手”口吻拒答。
+                </span>
+              </div>
+              <Toggle
+                label="屏蔽编程身份与工作区指令"
+                checked={cfgDraft.tavernPromptIsolation}
+                onChange={(tavernPromptIsolation) => patchCfg({ tavernPromptIsolation })}
+              />
+            </div>
+            <div className="tv3-toggle-row">
+              <div className="tv3-toggle-text">
+                <span className="tv3-toggle-title">应用预设导入的采样参数</span>
+                <span className="tv3-toggle-desc">
+                  使用 ST 预设里的 temperature / 最大输出 / 停止串（DSH 不提供 top_p、top_k 覆盖）。
+                </span>
+              </div>
+              <Toggle
+                label="应用预设采样参数"
+                checked={cfgDraft.presetSamplingEnabled}
+                onChange={(presetSamplingEnabled) => patchCfg({ presetSamplingEnabled })}
+              />
+            </div>
+          </CollapsibleCard>
+
+          <CollapsibleCard
+            title="实验：请求期改写（等价 ST 的 SPreset / promptOnly）"
+            badge={<Badge tone={cfgDraft.experimentalRequestRewrite ? 'warn' : 'neutral'}>{cfgDraft.experimentalRequestRewrite ? '已启用' : '默认关闭'}</Badge>}
+          >
+            <div className="tv3-toggle-row">
+              <div className="tv3-toggle-text">
+                <span className="tv3-toggle-title">启用请求期历史清洗</span>
+                <span className="tv3-toggle-desc">
+                  发包前重写 messages：剥离历史里的 think 隐藏思考、按 placement/depth 套用预设 promptOnly 正则。
+                  注意：开启后发出的请求不再等于会话日志（DSH 的「可重建」保证失效），出问题请关掉。
+                </span>
+              </div>
+              <Toggle
+                label="启用请求期历史清洗"
+                checked={cfgDraft.experimentalRequestRewrite}
+                onChange={(experimentalRequestRewrite) => patchCfg({ experimentalRequestRewrite })}
+              />
+            </div>
+            {cfgDraft.experimentalRequestRewrite && (
+              <>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">自动兼容 SPreset（小猫之神工具流 / ChatSquash + Clewd 正则）</span>
+                    <span className="tv3-toggle-desc">
+                      自动识别小猫之神等工具流预设（context + soliumbra_reply），以及 Kemini Aether 等 ChatSquash 预设（自动拼接历史、按分隔符切分并执行 Clewd regex）。
+                    </span>
+                  </div>
+                  <Toggle
+                    label="自动兼容 SPreset"
+                    checked={cfgDraft.spresetAutoCompat}
+                    onChange={(spresetAutoCompat) => patchCfg({ spresetAutoCompat })}
+                  />
+                </div>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">保留末尾 assistant 预填（卡思维链）</span>
+                    <span className="tv3-toggle-desc">
+                      部分预设末尾带 role:assistant 预填（如 &lt;think&gt;）。仅 Claude 或支持 prefill 的反代建议开启；默认关闭以防 OpenAI / Gemini / DeepSeek 报 400 或空回。
+                    </span>
+                  </div>
+                  <Toggle
+                    label="保留末尾 assistant 预填"
+                    checked={cfgDraft.requestRewriteAllowPrefill}
+                    onChange={(requestRewriteAllowPrefill) => patchCfg({ requestRewriteAllowPrefill })}
+                  />
+                </div>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">按 ST 历史槽位拆分前后文与深度注入</span>
+                    <span className="tv3-toggle-desc">
+                      把 @slot:chatHistory 之后的续写规则（jailbreak / 文风 / 格式 / 作者注释）放回最新消息末尾，不再全压在顶部系统提示。
+                    </span>
+                  </div>
+                  <Toggle
+                    label="按 ST 历史槽位拆分前后文"
+                    checked={cfgDraft.requestRewriteSplitHistory}
+                    onChange={(requestRewriteSplitHistory) => patchCfg({ requestRewriteSplitHistory })}
+                  />
+                </div>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">自动压低模型原生思考强度</span>
+                    <span className="tv3-toggle-desc">
+                      发包时将模型原生 reasoningEffort 压至 off 或最低支持档位（避免 Gemini 等模型在原生思考阶段提前拒答，交由预设自身 think_nya 思考）。
+                    </span>
+                  </div>
+                  <Toggle
+                    label="自动压低模型原生思考强度"
+                    checked={cfgDraft.requestRewriteSuppressReasoning}
+                    onChange={(requestRewriteSuppressReasoning) => patchCfg({ requestRewriteSuppressReasoning })}
+                  />
+                </div>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">剥离隐藏思考块</span>
+                    <span className="tv3-toggle-desc">移除历史中的 think_nya / think / thinking / analysis 等标签，思考内容不再回传给模型。</span>
+                  </div>
+                  <Toggle
+                    label="剥离隐藏思考块"
+                    checked={cfgDraft.requestRewriteStripCot}
+                    onChange={(requestRewriteStripCot) => patchCfg({ requestRewriteStripCot })}
+                  />
+                </div>
+                <div className="tv3-toggle-row">
+                  <div className="tv3-toggle-text">
+                    <span className="tv3-toggle-title">应用预设 promptOnly 正则</span>
+                    <span className="tv3-toggle-desc">按 ST 的 placement / minDepth / maxDepth 规则（仅计聊天楼层深度）清洗发给模型的历史，不改动聊天记录。</span>
+                  </div>
+                  <Toggle
+                    label="应用预设 promptOnly 正则"
+                    checked={cfgDraft.requestRewritePromptOnly}
+                    onChange={(requestRewritePromptOnly) => patchCfg({ requestRewritePromptOnly })}
+                  />
+                </div>
+                <Field
+                  label="自定义伪回复工具名（留空 = 自动/关闭）"
+                  hint="SPreset 预设开启自动兼容时会自动使用 soliumbra_reply；非 SPreset 预设可在此手动指定工具名。模型不调用时正文照常输出。"
+                >
+                  <input
+                    className="tv3-input"
+                    style={{ maxWidth: 260 }}
+                    placeholder="留空或填 soliumbra_reply"
+                    value={cfgDraft.pseudoReplyTool}
+                    onChange={(e) => patchCfg({ pseudoReplyTool: e.target.value })}
+                  />
+                </Field>
+              </>
+            )}
           </CollapsibleCard>
 
           <CollapsibleCard

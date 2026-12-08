@@ -13,15 +13,26 @@ import type {
   AssembledPrompt,
   CharacterCard,
   PlayerPersona,
+  PromptRoleSegment,
   PromptSectionStats,
   SessionBinding,
   SessionMemory,
+  StPromptLayout,
   TavernConfig,
   Worldbook,
   WritingPreset,
 } from './types'
 import { expandMacros, sanitizeModelOutput, sanitizePromptText, type MacroContext } from './macro-engine'
-import { selectWorldbookEntries } from './worldbook'
+import {
+  buildWorldbookHaystack,
+  extractClewdRegexRules,
+  hasSpresetControlMarkup,
+  selectWorldbookEntries,
+  stripPresetControlMarkup,
+  type ClewdRegexRule,
+  type ScanMessage,
+  type WorldbookScanOptions,
+} from './worldbook'
 import { formatVariablesCompact } from './var-engine'
 
 const ANTI_CLICHE_RULES = [
@@ -33,6 +44,11 @@ const ANTI_CLICHE_RULES = [
 
 const RESTRICT_TOOLS_NOTE =
   '【扮演模式说明】当前为纯角色扮演/小说互动会话，除非用户明确提出技术或文件操作请求，否则不要主动调用代码、终端或文件工具，专注剧情演绎。'
+
+const pseudoToolNote = (name: string, useSpresetSchema: boolean): string =>
+  useSpresetSchema
+    ? `【输出通道】本次会话请通过工具 \`${name}\` 回复：先在参数 \`think_nya\` 中写出详细软萌思考，再在参数 \`game_content\` 中写出完整正式回复（含要求标签），不要直接输出普通消息。`
+    : `【输出通道】本次会话请通过工具 \`${name}\` 回复：把完整正文（含原有标记）放进参数 text，不要直接输出普通消息，也不要加解释或前言。`
 
 const WEB_SEARCH_HINT =
   '【联网提示】若剧情涉及现实世界最新资料且确有必要，可适度使用搜索工具核实信息。'
@@ -46,7 +62,10 @@ export interface PromptBuildInput {
   config: TavernConfig
   memory: SessionMemory | null
   variables: Record<string, unknown> | null
+  /** Plain-text recent window (legacy fallback; prefer `recentMessages`) */
   recentText: string
+  /** Role-aware recent window so assistant prose can be clipped separately */
+  recentMessages?: ScanMessage[]
   lastUserMessage?: string
   lastCharMessage?: string
   /** True when the active DSH Agent Preset is already a zero-tool Tavern preset (omits redundant coding-tool restraint note) */
@@ -139,19 +158,84 @@ function buildCardBlock(card: CharacterCard | null, macros: MacroContext): strin
 interface EvaluatedModule {
   id: string
   name: string
+  role: 'system' | 'user' | 'assistant'
   body: string
+  /** Body preserving ChatSquash separator (e.g. `<|no-trans|>`) when ChatSquash is enabled */
+  layoutBody: string
+  /** ST injection_position === 1: in-chat injection at `injectionDepth` */
+  isTail: boolean
+  injectionDepth: number
+  /** True when the raw module contained `<<<|catgodml|historyEnd>>>` (implicit post-history split) */
+  startsPostHistory: boolean
 }
 
-function evaluateWritingModules(preset: WritingPreset | null, macros: MacroContext): EvaluatedModule[] {
-  if (!preset) return []
+interface WritingPresetEvaluation {
+  modules: EvaluatedModule[]
+  isSpresetMeowssiah: boolean
+  detectedReplyTool?: string
+  clewdRegexRules: ClewdRegexRule[]
+}
+
+function evaluateWritingModules(preset: WritingPreset | null, macros: MacroContext): WritingPresetEvaluation {
+  if (!preset) return { modules: [], isSpresetMeowssiah: false, clewdRegexRules: [] }
   const out: EvaluatedModule[] = []
+  const clewdRegexRules: ClewdRegexRule[] = []
+  let hasMarkup = preset.spresetMeta?.hasFinalRequestProcessing === true
+  let detectedReplyTool = preset.spresetMeta?.replyToolName
+  const cs = preset.spresetMeta?.chatSquash
+  const preserveSep =
+    cs?.enabled && cs.enableSquashedSeparator && cs.squashedSeparatorString
+      ? cs.squashedSeparatorString
+      : undefined
+
   for (const mod of preset.modules) {
     if (!mod.enabled || !mod.content.trim()) continue
-    const body = expandMacros(mod.content, macros).trim()
-    if (!body) continue
-    out.push({ id: mod.id, name: mod.name, body })
+    if (!hasMarkup && hasSpresetControlMarkup(mod.content)) {
+      hasMarkup = true
+    }
+    if (!detectedReplyTool && /\bsoliumbra_reply\b/i.test(mod.content)) {
+      detectedReplyTool = 'soliumbra_reply'
+    }
+    const expanded = expandMacros(mod.content, macros)
+    // Extract Clewd `<regex order=N>"/...":"..."</regex>` rules before stripping them from prose.
+    if (expanded.includes('<regex')) {
+      clewdRegexRules.push(...extractClewdRegexRules(expanded))
+    }
+    const startsPostHistory =
+      /<<<\|catgodml\|historyEnd>>>/i.test(expanded) || mod.id === 'jailbreak'
+    // Strip inert SPreset/CatGodML/Clewd directives so raw extension syntax never pollutes plain prompts.
+    const body = stripPresetControlMarkup(expanded)
+    const layoutBody = preserveSep
+      ? stripPresetControlMarkup(expanded, { preserveSeparator: preserveSep })
+      : body
+    if (!body && !layoutBody) continue
+    // ST only injects "in chat" when `injection_position === 1` (at depth). With the default
+    // position 0, `injection_depth: 4` is inert metadata — importing presets set it on almost
+    // every prompt, so treating depth alone as "tail" would reorder the whole preset.
+    const isTail =
+      mod.injectionPosition !== undefined && Math.round(Number(mod.injectionPosition)) === 1
+    const depthNum = Number(mod.injectionDepth)
+    const injectionDepth = Number.isFinite(depthNum) && depthNum >= 0 ? Math.round(depthNum) : 0
+    out.push({
+      id: mod.id,
+      name: mod.name,
+      role: mod.role === 'user' || mod.role === 'assistant' ? mod.role : 'system',
+      body: body || layoutBody,
+      layoutBody: layoutBody || body,
+      isTail,
+      injectionDepth,
+      startsPostHistory,
+    })
   }
-  return out
+  if (hasMarkup && !detectedReplyTool) {
+    detectedReplyTool = 'soliumbra_reply'
+  }
+  return {
+    modules: out,
+    isSpresetMeowssiah: hasMarkup,
+    detectedReplyTool,
+    clewdRegexRules,
+  }
 }
 
 function findImplicitCharWrapperPair(mods: EvaluatedModule[]): { openIdx: number; closeIdx: number } | null {
@@ -176,7 +260,12 @@ function findImplicitCharWrapperPair(mods: EvaluatedModule[]): { openIdx: number
   return null
 }
 
-function buildStyleBlock(config: TavernConfig, macros: MacroContext, isZeroToolPreset?: boolean): string {
+function buildStyleBlock(
+  config: TavernConfig,
+  macros: MacroContext,
+  isZeroToolPreset?: boolean,
+  spresetActive?: boolean,
+): string {
   const parts: string[] = []
   if (config.extraPrompt.trim()) {
     parts.push(`# 全局附加要求\n${expandMacros(config.extraPrompt, macros).trim()}`)
@@ -188,8 +277,21 @@ function buildStyleBlock(config: TavernConfig, macros: MacroContext, isZeroToolP
   if (banned.length > 0) {
     parts.push(`禁用词/避免表达：${banned.join('、')}`)
   }
-  if (config.restrictCodingTools && !isZeroToolPreset) {
+  // When request rewrite + isolation is ALREADY stripping coding tools at the request layer
+  // (or SPreset / zero-tool preset is active), omit the coding-tool restraint note so it never
+  // pollutes RP prompts or gets appended behind a trailing assistant prefill.
+  const toolsStrippedAtRequest =
+    config.experimentalRequestRewrite === true &&
+    config.tavernPromptIsolation === true &&
+    config.restrictCodingTools === true
+  if (config.restrictCodingTools && !isZeroToolPreset && !spresetActive && !toolsStrippedAtRequest) {
     parts.push(RESTRICT_TOOLS_NOTE)
+  }
+  // Only advertise the pseudo reply tool when the request layer actually injects it;
+  // when full SPreset auto-compat is active, the SPreset sync channel owns its instructions.
+  if (config.experimentalRequestRewrite && !spresetActive && config.pseudoReplyTool && config.pseudoReplyTool.trim()) {
+    const toolName = config.pseudoReplyTool.trim()
+    parts.push(pseudoToolNote(toolName, false))
   }
   if (config.allowWebSearchHint) {
     parts.push(WEB_SEARCH_HINT)
@@ -221,14 +323,41 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
 
   // 1. Evaluate writingPreset FIRST in exact module order so {{setvar}} / {{setglobalvar}}
   //    switch modules populate shared macroVars before card, worldbooks, style, authorNote, and nsfwPrompt.
-  const evaluatedModules = evaluateWritingModules(input.writingPreset, macros)
-  const writingPresetChars = evaluatedModules.reduce((sum, m) => sum + m.body.length, 0)
+  const evaluated = evaluateWritingModules(input.writingPreset, macros)
+  const allEvaluated = evaluated.modules
+  const writingPresetChars = allEvaluated.reduce((sum, m) => sum + m.body.length, 0)
+  // ST `injection_position === 1` modules are "in-chat at depth" injections:
+  // they belong inside/near recent turns (never at the top of the system rules).
+  const tailModules = allEvaluated.filter((m) => m.isTail)
+  const tailModuleText = tailModules.map((m) => m.body).join('\n\n')
+  const evaluatedModules = allEvaluated.filter((m) => !m.isTail)
+  const spresetAutoActive =
+    input.config.experimentalRequestRewrite === true &&
+    input.config.spresetAutoCompat !== false &&
+    evaluated.isSpresetMeowssiah
 
-  // 2. Worldbook selection
+  // 2. Worldbook selection — scanned over a bounded, role-aware window so the previous
+  //    assistant reply cannot re-trigger the whole lorebook on the next turn.
+  const scanOptions: WorldbookScanOptions = {
+    depth: input.config.worldbookScanDepth,
+    userOnly: input.config.worldbookScanUserOnly,
+    assistantChars: input.config.worldbookScanAssistantChars,
+    maxEntries: input.config.worldbookMaxEntries,
+  }
+  const scanText =
+    input.recentMessages && input.recentMessages.length > 0
+      ? buildWorldbookHaystack(input.recentMessages, scanOptions)
+      : buildWorldbookHaystack([{ role: 'user', text: input.recentText }], {
+          depth: 0,
+          userOnly: false,
+          assistantChars: 0,
+        })
   const wbResult = selectWorldbookEntries(
     input.worldbooks,
-    input.recentText,
+    scanText,
     input.binding.worldbookMode,
+    48000,
+    scanOptions,
   )
   const wbBeforeText = wbResult.beforeEntries
     .map((e) => `### ${e.name}\n${expandMacros(e.content, macros).trim()}`)
@@ -250,7 +379,7 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     ? expandMacros(input.card.scenario, macros).trim()
     : ''
   const personaText = buildPersonaBlock(input.persona, macros)
-  const styleText = buildStyleBlock(input.config, macros, input.isZeroToolPreset)
+  const styleText = buildStyleBlock(input.config, macros, input.isZeroToolPreset, spresetAutoActive)
   const memoryText = buildMemoryBlock(input.memory)
   const variablesText =
     input.config.injectVariablesToPrompt && input.variables && Object.keys(input.variables).length > 0
@@ -264,7 +393,38 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     : ''
 
   // 4. Assemble segments using ST-native slotOrder (if present), implicit char//char wrapper, or clean fallback
+  //    Track BOTH the flat `segments` (for DSH systemPrompt) AND true pre/post-history split (`stLayout`)
+  //    so request-layer rewriting can place post-history modules after the actual conversation turns.
   const segments: string[] = []
+  const preSegments: string[] = []
+  const preRoleSegments: PromptRoleSegment[] = []
+  const postSegments: PromptRoleSegment[] = []
+  const inChatInjections: PromptRoleSegment[] = tailModules.map((m) => ({
+    role: m.role,
+    content: sanitizePromptText(m.layoutBody),
+    injectionDepth: m.injectionDepth,
+  }))
+  const pushPre = (text: string, role: PromptRoleSegment['role'] = 'system', layoutText?: string) => {
+    if (!text) return
+    segments.push(text)
+    preSegments.push(text)
+    preRoleSegments.push({ role, content: layoutText || text })
+  }
+  const pushPost = (content: string, role: PromptRoleSegment['role'] = 'system', layoutText?: string) => {
+    if (!content) return
+    segments.push(content)
+    postSegments.push({ role, content: layoutText || content })
+  }
+  /** Insert plugin-owned post-history guidance BEFORE any trailing `assistant` prefill module. */
+  const pushPostBeforeAssistantPrefill = (content: string) => {
+    if (!content) return
+    segments.push(content)
+    let insertAt = postSegments.length
+    while (insertAt > 0 && postSegments[insertAt - 1]!.role === 'assistant') {
+      insertAt--
+    }
+    postSegments.splice(insertAt, 0, { role: 'system', content })
+  }
   const slotOrder = input.writingPreset?.slotOrder
   const hasExplicitSlots =
     Array.isArray(slotOrder) && slotOrder.some((token) => token.startsWith('@slot:'))
@@ -278,106 +438,128 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     let placedWbAfter = false
     let placedCard = false
     let placedPersona = false
+    let passedChatHistory = false
 
     const appendCardBundle = () => {
       if (placedCard || !cardText) return
       placedCard = true
-      segments.push(cardText)
+      pushPre(cardText)
     }
 
     for (const token of slotOrder) {
       if (token === '@slot:worldInfoBefore') {
         if (wbBeforeText && !placedWbBefore) {
           placedWbBefore = true
-          segments.push(wbBeforeText)
+          pushPre(wbBeforeText)
         }
       } else if (token === '@slot:worldInfoAfter') {
         if (wbAfterText && !placedWbAfter) {
           placedWbAfter = true
-          segments.push(wbAfterText)
+          pushPre(wbAfterText)
         }
       } else if (token === '@slot:personaDescription') {
         if (personaText && input.persona?.position !== 'depth' && !placedPersona) {
           placedPersona = true
-          segments.push(personaText)
+          pushPre(personaText)
         }
       } else if (token === '@slot:charDescription') {
         if (hasSplitCardSlots) {
           placedCard = true
-          if (cardDescText) segments.push(cardDescText)
+          if (cardDescText) pushPre(cardDescText)
           if (input.card?.systemPrompt?.trim()) {
-            segments.push(expandMacros(input.card.systemPrompt, macros).trim())
+            pushPre(expandMacros(input.card.systemPrompt, macros).trim())
           }
         } else {
           appendCardBundle()
         }
       } else if (token === '@slot:charPersonality') {
-        if (cardPersonalityText) segments.push(cardPersonalityText)
+        if (cardPersonalityText) pushPre(cardPersonalityText)
       } else if (token === '@slot:scenario') {
-        if (cardScenarioText) segments.push(cardScenarioText)
+        if (cardScenarioText) pushPre(cardScenarioText)
       } else if (token === '@slot:chatHistory') {
-        // Place session memory & variables right at the chat-history boundary
-        if (memoryText) segments.push(memoryText)
-        if (variablesText) segments.push(variablesText)
+        // Place session memory & variables right at the chat-history boundary,
+        // and route everything after `@slot:chatHistory` into `postSegments`.
+        if (memoryText) pushPre(memoryText)
+        if (variablesText) pushPre(variablesText)
+        passedChatHistory = true
       } else {
         const mod = modById.get(token)
         if (mod && !placedModIds.has(mod.id)) {
           placedModIds.add(mod.id)
-          segments.push(mod.body)
+          if (passedChatHistory) {
+            pushPost(mod.body, mod.role, mod.layoutBody)
+          } else {
+            pushPre(mod.body, mod.role, mod.layoutBody)
+          }
         }
       }
     }
 
     // Append any unplaced resources cleanly so nothing configured by user is ever silently dropped
-    if (wbBeforeText && !placedWbBefore) segments.unshift(wbBeforeText)
-    if (personaText && !placedPersona && input.persona?.position !== 'depth') segments.push(personaText)
-    if (cardText && !placedCard) segments.push(cardText)
-    if (wbAfterText && !placedWbAfter) segments.push(wbAfterText)
+    if (wbBeforeText && !placedWbBefore) {
+      segments.unshift(wbBeforeText)
+      preSegments.unshift(wbBeforeText)
+      preRoleSegments.unshift({ role: 'system', content: wbBeforeText })
+    }
+    if (personaText && !placedPersona && input.persona?.position !== 'depth') pushPre(personaText)
+    if (cardText && !placedCard) pushPre(cardText)
+    if (wbAfterText && !placedWbAfter) pushPre(wbAfterText)
     for (const mod of evaluatedModules) {
-      if (!placedModIds.has(mod.id)) segments.push(mod.body)
+      if (!placedModIds.has(mod.id)) {
+        if (passedChatHistory) pushPost(mod.body, mod.role, mod.layoutBody)
+        else pushPre(mod.body, mod.role, mod.layoutBody)
+      }
     }
     if (!slotOrder.includes('@slot:chatHistory')) {
-      if (memoryText) segments.push(memoryText)
-      if (variablesText) segments.push(variablesText)
+      if (memoryText) pushPre(memoryText)
+      if (variablesText) pushPre(variablesText)
     }
-    if (styleText) segments.push(styleText)
-    if (authorNoteText) segments.push(authorNoteText)
-    if (postHistoryText) segments.push(postHistoryText)
+    if (tailModuleText) segments.push(tailModuleText)
+    if (styleText) pushPostBeforeAssistantPrefill(styleText)
+    if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+    if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
   } else {
     const charPair = findImplicitCharWrapperPair(evaluatedModules)
     if (charPair) {
       // Already-imported ST preset with explicit <char> / </char> wrapper modules (e.g. Meowssiah):
       // wrap worldbooks + card cleanly between the opener and closer in ST order!
       for (let i = 0; i <= charPair.openIdx; i++) {
-        segments.push(evaluatedModules[i]!.body)
+        const mod = evaluatedModules[i]!
+        pushPre(mod.body, mod.role, mod.layoutBody)
       }
-      if (wbBeforeText) segments.push(wbBeforeText)
-      if (personaText && input.persona?.position === 'before') segments.push(personaText)
-      if (cardText) segments.push(cardText)
-      if (personaText && (!input.persona || input.persona.position === 'after')) segments.push(personaText)
-      if (wbAfterText) segments.push(wbAfterText)
+      if (wbBeforeText) pushPre(wbBeforeText)
+      if (personaText && input.persona?.position === 'before') pushPre(personaText)
+      if (cardText) pushPre(cardText)
+      if (personaText && (!input.persona || input.persona.position === 'after')) pushPre(personaText)
+      if (wbAfterText) pushPre(wbAfterText)
+      let inPost = false
       for (let i = charPair.openIdx + 1; i < evaluatedModules.length; i++) {
-        segments.push(evaluatedModules[i]!.body)
+        const mod = evaluatedModules[i]!
+        if (mod.startsPostHistory) inPost = true
+        if (inPost) pushPost(mod.body, mod.role, mod.layoutBody)
+        else pushPre(mod.body, mod.role, mod.layoutBody)
       }
-      if (memoryText) segments.push(memoryText)
-      if (variablesText) segments.push(variablesText)
-      if (styleText) segments.push(styleText)
-      if (authorNoteText) segments.push(authorNoteText)
-      if (postHistoryText) segments.push(postHistoryText)
+      if (memoryText) pushPre(memoryText)
+      if (variablesText) pushPre(variablesText)
+      if (tailModuleText) segments.push(tailModuleText)
+      if (styleText) pushPostBeforeAssistantPrefill(styleText)
+      if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+      if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
     } else {
       // Standard fallback assembly (pure writing-preset content without UI headings)
       const writingPresetText = evaluatedModules.map((m) => m.body).join('\n\n')
-      if (wbBeforeText) segments.push(`# 世界书设定（前置）\n${wbBeforeText}`)
-      if (personaText && input.persona?.position === 'before') segments.push(personaText)
-      if (cardText) segments.push(cardText)
-      if (personaText && (!input.persona || input.persona.position === 'after')) segments.push(personaText)
-      if (wbAfterText) segments.push(`# 世界书设定\n${wbAfterText}`)
-      if (writingPresetText) segments.push(writingPresetText)
-      if (styleText) segments.push(styleText)
-      if (memoryText) segments.push(memoryText)
-      if (variablesText) segments.push(variablesText)
-      if (authorNoteText) segments.push(authorNoteText)
-      if (postHistoryText) segments.push(postHistoryText)
+      if (wbBeforeText) pushPre(`# 世界书设定（前置）\n${wbBeforeText}`)
+      if (personaText && input.persona?.position === 'before') pushPre(personaText)
+      if (cardText) pushPre(cardText)
+      if (personaText && (!input.persona || input.persona.position === 'after')) pushPre(personaText)
+      if (wbAfterText) pushPre(`# 世界书设定\n${wbAfterText}`)
+      if (writingPresetText) pushPre(writingPresetText)
+      if (styleText) pushPostBeforeAssistantPrefill(styleText)
+      if (memoryText) pushPre(memoryText)
+      if (variablesText) pushPre(variablesText)
+      if (tailModuleText) segments.push(tailModuleText)
+      if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+      if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
     }
   }
 
@@ -386,6 +568,9 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     // depth 0 = closest to top, depth 4 = closest to end
     const insertIdx = Math.min(Math.round((depth / 4) * segments.length), segments.length)
     segments.splice(insertIdx, 0, personaText)
+    const preInsertIdx = Math.min(Math.round((depth / 4) * preSegments.length), preSegments.length)
+    preSegments.splice(preInsertIdx, 0, personaText)
+    preRoleSegments.splice(preInsertIdx, 0, { role: input.persona.role || 'system', content: personaText })
   }
 
   const rawCardSection = segments.filter(Boolean).join('\n\n')
@@ -397,6 +582,29 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
       ? expandMacros(input.config.nsfwPrompt, macros).trim()
       : ''
   const nsfwSection = sanitizePromptText(rawNsfw)
+  if (nsfwSection) {
+    let insertAt = postSegments.length
+    while (insertAt > 0 && postSegments[insertAt - 1]!.role === 'assistant') {
+      insertAt--
+    }
+    postSegments.splice(insertAt, 0, { role: 'system', content: nsfwSection })
+  }
+
+  const chatSquash = input.writingPreset?.spresetMeta?.chatSquash
+  const stLayout: StPromptLayout = {
+    preHistorySystem: sanitizePromptText(preSegments.filter(Boolean).join('\n\n')),
+    preHistorySegments: preRoleSegments
+      .map((seg) => ({ ...seg, content: sanitizePromptText(seg.content) }))
+      .filter((seg) => seg.content.trim().length > 0),
+    inChatInjections: inChatInjections.filter((seg) => seg.content.trim().length > 0),
+    postHistorySegments: postSegments
+      .map((seg) => ({ ...seg, content: sanitizePromptText(seg.content) }))
+      .filter((seg) => seg.content.trim().length > 0),
+    isSpresetMeowssiah: evaluated.isSpresetMeowssiah,
+    ...(evaluated.detectedReplyTool ? { detectedReplyTool: evaluated.detectedReplyTool } : {}),
+    ...(chatSquash?.enabled ? { chatSquash } : {}),
+    ...(evaluated.clewdRegexRules.length > 0 ? { clewdRegexRules: evaluated.clewdRegexRules } : {}),
+  }
 
   // 6. Truthful section stats matching promptPreview 1:1
   const totalChars = cardSection.length + nsfwSection.length
@@ -415,5 +623,5 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     matchedWorldbookEntries: wbResult.matchedNames,
   }
 
-  return { cardSection, nsfwSection, stats }
+  return { cardSection, nsfwSection, stats, stLayout }
 }

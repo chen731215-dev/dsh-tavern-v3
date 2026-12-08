@@ -13,9 +13,14 @@ import {
   resolvePaths,
   type TavernPaths,
 } from '../storage/index'
-import { registerPromptHooks, registerSessionLifecycleHooks } from './prompt-hooks'
+import {
+  registerPromptHooks,
+  registerRequestPipelineHooks,
+  registerSessionLifecycleHooks,
+} from './prompt-hooks'
 import { createTavernRequestHandler, registerRoutes } from './routes'
 import { registerDshGo } from './dshgo'
+import { registerLlmInterceptors } from './llm-interceptor'
 
 export { registerDshGo } from './dshgo'
 // Pure dsh-go view builders, exported for unit tests (no runtime side effects).
@@ -110,7 +115,45 @@ export function createTavernHost(
     mountPromptHooks(ctx)
   }
 
-  // 2. Session lifecycle hooks (`session/event` auto-summary) mounted directly on `ctx`,
+  // 2. Request-pipeline hooks (`system-prompt/assemble` isolation + `agent/request` sampling)
+  //    MUST live on the root ctx: they are scope-filtered dispatches that the
+  //    `systemPrompt` sub-injection is not guaranteed to observe.
+  try {
+    const disposePipeline = registerRequestPipelineHooks(ctx, { paths, libraryStore, sessionStore })
+    if (typeof ctx.effect === 'function') {
+      try {
+        const offPipeline = ctx.effect(() => disposePipeline, 'tavern.request-pipeline-hooks')
+        disposers.push(typeof offPipeline === 'function' ? offPipeline : disposePipeline)
+      } catch (err) {
+        appendPluginLog(paths, 'WARN', 'ctx.effect for request pipeline hooks failed; keeping direct disposer', err)
+        disposers.push(disposePipeline)
+      }
+    } else {
+      disposers.push(disposePipeline)
+    }
+  } catch (err) {
+    appendPluginLog(paths, 'ERROR', 'Failed to initialize request pipeline hooks', err)
+  }
+
+  // 2b. Experimental request-layer rewrite (ST SPreset / promptOnly emulation, opt-in)
+  try {
+    const disposeLlm = registerLlmInterceptors(ctx, { paths, libraryStore, sessionStore })
+    if (typeof ctx.effect === 'function') {
+      try {
+        const offLlm = ctx.effect(() => disposeLlm, 'tavern.llm-interceptors')
+        disposers.push(typeof offLlm === 'function' ? offLlm : disposeLlm)
+      } catch (err) {
+        appendPluginLog(paths, 'WARN', 'ctx.effect for llm interceptors failed; keeping direct disposer', err)
+        disposers.push(disposeLlm)
+      }
+    } else {
+      disposers.push(disposeLlm)
+    }
+  } catch (err) {
+    appendPluginLog(paths, 'ERROR', 'Failed to initialize llm interceptors', err)
+  }
+
+  // 3. Session lifecycle hooks (`session/event` auto-summary) mounted directly on `ctx`,
   //    independent of optional `systemPrompt` injection
   try {
     const disposeLifecycle = registerSessionLifecycleHooks(ctx, { paths, libraryStore, sessionStore })
@@ -130,7 +173,7 @@ export function createTavernHost(
     appendPluginLog(paths, 'ERROR', 'Failed to initialize session lifecycle hooks', err)
   }
 
-  // 3. Guaranteed `/api/tavern` prefix route registration owned by Cordis effect lifecycle
+  // 4. Guaranteed `/api/tavern` prefix route registration owned by Cordis effect lifecycle
   const registerAndTrackRoutes = () => registerRoutes(ctx, deps)
   if (typeof ctx.effect === 'function') {
     const offEffect = ctx.effect(registerAndTrackRoutes, 'tavern.routes')
@@ -141,7 +184,7 @@ export function createTavernHost(
     disposers.push(registerAndTrackRoutes())
   }
 
-  // 4. dsh-go native adapter (dormant unless the host provides the `dshGo` bridge).
+  // 5. dsh-go native adapter (dormant unless the host provides the `dshGo` bridge).
   //    Resilient: any failure here only logs; routes & web client are unaffected.
   try {
     const offDshGo = registerDshGo(ctx, { paths, libraryStore, sessionStore })

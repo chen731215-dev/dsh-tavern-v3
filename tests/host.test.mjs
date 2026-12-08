@@ -18,6 +18,8 @@ function makeMockCtx(opts = {}) {
   const sessionEventListeners = []
   const sessionCreatedListeners = []
   const inboxClaimedListeners = []
+  const assembleListeners = []
+  const requestListeners = []
   const registeredRoutes = []
 
   const ctx = {
@@ -61,6 +63,8 @@ function makeMockCtx(opts = {}) {
         'session/event': sessionEventListeners,
         'session/created': sessionCreatedListeners,
         'agent/inbox/claimed': inboxClaimedListeners,
+        'system-prompt/assemble': assembleListeners,
+        'agent/request': requestListeners,
       }
       const list = map[event] ?? null
       if (list) list.push(fn)
@@ -75,6 +79,14 @@ function makeMockCtx(opts = {}) {
       const dispose = fn()
       return typeof dispose === 'function' ? dispose : () => {}
     },
+    ...(opts.llmSub
+      ? {
+          inject(names, cb) {
+            if (Array.isArray(names) && names.includes('llm')) cb(opts.llmSub)
+            return () => {}
+          },
+        }
+      : {}),
     get(name) {
       return ctx[name]
     },
@@ -86,6 +98,8 @@ function makeMockCtx(opts = {}) {
     sessionEventListeners,
     sessionCreatedListeners,
     inboxClaimedListeners,
+    assembleListeners,
+    requestListeners,
     registeredRoutes,
   }
 }
@@ -1050,6 +1064,555 @@ test('Mid-session binding edit triggers startsRequestSeries, current-turn claime
     }
     assert.equal(d2.startsRequestSeries, true, 'Mid-session binding change must set startsRequestSeries: true so DSH re-baselines node-0 system prompt')
     assert.deepEqual(d2.messages, [uMsg2], 'agent/pre-step must NEVER mutate decision.messages')
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Host request rewrite (opt-in): rewrites history, injects pseudo tool and folds its call back into text', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    let seenRequest = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return {
+            config,
+            stream(request) {
+              seenRequest = request
+              return (async function* () {
+                yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+                yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'soliumbra_reply', argumentsDelta: '{"text":"' }
+                yield { type: 'tool-call-delta', index: 0, id: 'c1', argumentsDelta: '风起。"}' }
+                yield {
+                  type: 'block-end',
+                  index: 0,
+                  block: { type: 'tool-call', id: 'c1', name: 'soliumbra_reply', arguments: '{"text":"风起。"}' },
+                }
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              })()
+            },
+          }
+        },
+      },
+    }
+
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    host.libraryStore.updateConfig({
+      experimentalRequestRewrite: true,
+      requestRewriteStripCot: true,
+      requestRewritePromptOnly: true,
+      pseudoReplyTool: 'soliumbra_reply',
+    })
+    const preset = host.libraryStore.savePreset({
+      id: 'wp-rx',
+      name: '清洗预设',
+      modules: [],
+      regexScripts: [
+        {
+          id: 'hide-cot',
+          name: '思维链对AI隐藏',
+          findRegex: '/<inner>x<\\/inner>/g',
+          replaceString: '',
+          placement: [2],
+          promptOnly: true,
+          minDepth: 1,
+          enabled: true,
+        },
+      ],
+      updatedAt: Date.now(),
+    })
+    host.sessionStore.saveBinding('s-rx', {
+      enabled: true,
+      cardId: null,
+      writingPresetId: preset.id,
+      personaId: null,
+      worldbookIds: [],
+      greetingIndex: 0,
+      authorNote: '',
+      worldbookMode: 'keyword',
+    })
+
+    assert.equal(typeof llmListener, 'function', 'llm/stream interceptor must register when llm is available')
+
+    const options = {
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      sessionId: 's-rx',
+      tools: [],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '继续' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '思考' },
+            { type: 'text', text: '<think_nya>隐藏</think_nya><inner>x</inner>正文' },
+          ],
+        },
+      ],
+    }
+    const chunks = []
+    for await (const chunk of llmListener(options, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {
+      chunks.push(chunk)
+    }
+
+    // 1) the dispatched request carries cleaned history
+    assert.ok(seenRequest, 'nested dispatch must build a rewritten request')
+    const assistant = seenRequest.messages[1]
+    assert.equal(assistant.content.length, 1, 'reasoning block is dropped')
+    assert.ok(!assistant.content[0].text.includes('隐藏'))
+    assert.ok(!assistant.content[0].text.includes('<inner>'))
+    assert.ok(assistant.content[0].text.includes('正文'))
+
+    // 2) pseudo tool schema is injected once
+    const names = seenRequest.tools.map((t) => t.name)
+    assert.deepEqual(names, ['soliumbra_reply'])
+
+    // 3) the tool call never reaches the loop; it becomes prose
+    const textEnd = chunks.filter((c) => c.type === 'block-end')
+    assert.equal(textEnd.length, 1)
+    assert.equal(textEnd[0].block.type, 'text')
+    assert.equal(textEnd[0].block.text, '风起。')
+    assert.ok(!chunks.some((c) => c.type === 'tool-call-delta'))
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.3.2 Host prompt isolation blanks deployment:persona-prefix & contexts; sampling guards pi-ai stop crash', async () => {
+  const home = makeTmpHome()
+  try {
+    const { ctx, assembleListeners, requestListeners } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    const preset = host.libraryStore.savePreset({
+      id: 'wp-samp',
+      name: '带停止串预设',
+      modules: [{ id: 'm1', name: '主规则', content: '纯扮演规则', enabled: true, role: 'system', order: 0 }],
+      sampling: { temperature: 1.09, maxTokens: 4096, stop: ['</game>'] },
+      updatedAt: Date.now(),
+    })
+    host.sessionStore.saveBinding('s-iso', {
+      enabled: true,
+      cardId: null,
+      writingPresetId: preset.id,
+      personaId: null,
+      worldbookIds: [],
+      greetingIndex: 0,
+      authorNote: '',
+      worldbookMode: 'keyword',
+    })
+
+    // 1. system-prompt/assemble must blank harness:identity, deployment:persona-prefix (coding agent!), tool:*, AND contexts
+    assert.equal(assembleListeners.length, 1)
+    const rawAssembly = {
+      sections: [
+        { name: 'harness:identity', order: -1000, text: 'You are an AI agent powered by DeepSeek Harness.' },
+        { name: 'deployment:persona-prefix', order: 0, text: 'You are a coding agent...' },
+        { name: 'tavern:core', order: 100, text: '纯扮演规则' },
+        { name: 'tool:bash', order: 1000, text: 'Use bash carefully.' },
+        { name: 'deployment:persona-suffix', order: 10200, text: 'Web GUI note.' },
+      ],
+      contexts: [
+        { name: 'working-directory', text: 'Working directory: /workspace' },
+        { name: 'sandbox-policy', text: 'Sandbox: full' },
+      ],
+      variables: {},
+    }
+    const isolated = await assembleListeners[0](
+      rawAssembly,
+      { agent: { session: { id: 's-iso' } } },
+      async () => rawAssembly,
+    )
+    const byName = new Map(isolated.sections.map((s) => [s.name, s.text]))
+    assert.equal(byName.get('harness:identity'), '')
+    assert.equal(byName.get('deployment:persona-prefix'), '', 'Coding agent persona-prefix MUST be emptied')
+    assert.equal(byName.get('deployment:persona-suffix'), '')
+    assert.equal(byName.get('tool:bash'), '')
+    assert.equal(byName.get('tavern:core'), '纯扮演规则')
+    assert.deepEqual(isolated.contexts, [], 'Runtime contexts MUST be emptied in Tavern isolation')
+
+    // 2. agent/request must NOT forward `stop` to pi-ai providers (gemini/openai/etc.), but SHOULD forward to deepseek
+    assert.equal(requestListeners.length, 1)
+    const geminiCfg = await requestListeners[0](
+      { agent: { session: { id: 's-iso' } } },
+      async () => ({ provider: 'gemini', model: 'pg-gemini-4-neon' }),
+    )
+    assert.equal(geminiCfg.temperature, 1.09)
+    assert.equal(geminiCfg.maxTokens, 4096)
+    assert.equal(geminiCfg.stop, undefined, 'Must NOT forward stop to llm-pi-ai routes (throws UNSUPPORTED_OPTION)')
+
+    const dsCfg = await requestListeners[0](
+      { agent: { session: { id: 's-iso' } } },
+      async () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }),
+    )
+    assert.deepEqual(dsCfg.stop, ['</game>'], 'Native DeepSeek route should still receive stop')
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.3.2 Host SPreset auto-compat: skips auxiliary purpose calls, suppresses reasoningEffort, builds full context+soliumbra_reply flow', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    let seenRequest = null
+    let seenControls = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config, _signal, configure) {
+          const fakeModelInfo = {
+            provider: config.provider,
+            id: config.model,
+            reasoning: {
+              efforts: [
+                { id: 'off', name: 'Off' },
+                { id: 'low', name: 'Low' },
+                { id: 'high', name: 'High' },
+              ],
+              defaultEffort: 'high',
+            },
+          }
+          const finalControls = typeof configure === 'function' ? { ...configure(config, fakeModelInfo), provider: config.provider, model: config.model } : config
+          seenControls = finalControls
+          return {
+            config: finalControls,
+            stream(request) {
+              seenRequest = request
+              return (async function* () {
+                const args = JSON.stringify({
+                  think_nya: '本喵来写第二轮喵~',
+                  game_content: '<game>\n雨声敲窗。\n</game>',
+                })
+                yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+                yield { type: 'tool-call-delta', index: 0, id: 'c9', name: 'soliumbra_reply', argumentsDelta: args }
+                yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c9', name: 'soliumbra_reply', arguments: args } }
+                yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { response: {}, blocks: [{ type: 'tool-call' }] } }
+              })()
+            },
+          }
+        },
+      },
+    }
+
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    host.libraryStore.updateConfig({
+      experimentalRequestRewrite: true,
+      requestRewriteStripCot: true,
+      requestRewritePromptOnly: true,
+      requestRewriteSuppressReasoning: true,
+      spresetAutoCompat: true,
+    })
+    const preset = host.libraryStore.savePreset({
+      id: 'wp-meow',
+      name: '小猫之神',
+      modules: [
+        { id: 'init', name: '初始化', content: '<|sep|><run_tool_replacement>小猫之神用reply工具', enabled: true, role: 'system', order: 0 },
+        { id: 'jailbreak', name: '继续游戏', content: '<<<|catgodml|historyEnd>>>|小猫之神|继续写喵', enabled: true, role: 'system', order: 1 },
+      ],
+      slotOrder: ['init', '@slot:chatHistory', 'jailbreak'],
+      spresetMeta: { hasFinalRequestProcessing: true, replyToolName: 'soliumbra_reply', suppressNativeReasoning: true },
+      updatedAt: Date.now(),
+    })
+    host.sessionStore.saveBinding('s-meow', {
+      enabled: true,
+      cardId: null,
+      writingPresetId: preset.id,
+      personaId: null,
+      worldbookIds: [],
+      greetingIndex: 0,
+      authorNote: '',
+      worldbookMode: 'keyword',
+    })
+
+    // 1. Auxiliary call (`purpose: 'session-title'`) must pass through untouched
+    let auxPassthrough = false
+    for await (const _ of llmListener(
+      { provider: 'gemini', model: 'pg-gemini-4-neon', sessionId: 's-meow', purpose: 'session-title', messages: [] },
+      async function* () {
+        auxPassthrough = true
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    )) {}
+    assert.equal(auxPassthrough, true, 'Auxiliary calls with purpose must NOT be intercepted')
+    assert.equal(seenRequest, null)
+
+    // 2. Normal Turn 2 request auto-activates SPreset tool-channel + suppresses reasoningEffort -> 'off'
+    const turn2 = {
+      provider: 'gemini',
+      model: 'pg-gemini-4-neon',
+      reasoningEffort: 'high',
+      sessionId: 's-meow',
+      tools: [{ name: 'bash', description: 'shell', parameters: {} }],
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'full prompt' }] },
+        { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'AGENTS.md' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一句' }] },
+        { role: 'assistant', source: { kind: 'model', provider: 'gemini', model: 'pg-gemini-4-neon' }, content: [{ type: 'text', text: '<think_nya>旧思考</think_nya><game>第一轮</game>' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第二句' }] },
+      ],
+    }
+    const outChunks = []
+    for await (const c of llmListener(turn2, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {
+      outChunks.push(c)
+    }
+
+    assert.equal(seenControls.reasoningEffort, 'off', 'Native reasoning must be lowered to off when supported')
+    assert.equal(seenRequest.reasoningEffort, 'off', 'Final request must not leak original high reasoningEffort')
+    assert.deepEqual(seenRequest.tools.map((t) => t.name), ['soliumbra_reply', 'context'])
+    assert.equal(seenRequest.messages[0].content[0].text, 'SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.')
+    assert.ok(!JSON.stringify(seenRequest.messages).includes('AGENTS.md'), 'Historical AGENTS.md must be stripped')
+    assert.ok(!JSON.stringify(seenRequest.messages).includes('旧思考'), 'Historical <think_nya> must be stripped')
+
+    const blockEnd = outChunks.find((c) => c.type === 'block-end')
+    assert.ok(blockEnd.block.text.includes('<think_nya>\n本喵来写第二轮喵~\n</think_nya>'))
+    assert.ok(blockEnd.block.text.includes('<game>\n雨声敲窗。\n</game>'))
+    const finish = outChunks.find((c) => c.type === 'finish')
+    assert.deepEqual(finish.reason, { kind: 'stop' })
+    assert.equal(finish.replayState, undefined)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.3.2 UI regression guard: PromptsTab handleSaveCfg persists every v3.3.1/v3.3.2 config field', () => {
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/client/workspace/PromptsTab.tsx'),
+    'utf8',
+  )
+  const saveBlockMatch = /const handleSaveCfg = async \(\) => \{[\s\S]*?\n  \}/.exec(src)
+  assert.ok(saveBlockMatch, 'handleSaveCfg must exist in PromptsTab.tsx')
+  const saveBlock = saveBlockMatch[0]
+  const requiredFields = [
+    'worldbookScanDepth',
+    'worldbookScanUserOnly',
+    'worldbookScanAssistantChars',
+    'worldbookMaxEntries',
+    'presetSamplingEnabled',
+    'tavernPromptIsolation',
+    'experimentalRequestRewrite',
+    'requestRewriteStripCot',
+    'requestRewritePromptOnly',
+    'requestRewriteSplitHistory',
+    'requestRewriteSuppressReasoning',
+    'requestRewriteAllowPrefill',
+    'spresetAutoCompat',
+    'pseudoReplyTool',
+  ]
+  for (const field of requiredFields) {
+    assert.ok(
+      saveBlock.includes(field),
+      `PromptsTab handleSaveCfg MUST persist "${field}" (regression guard for v3.3.1 save bug)`,
+    )
+  }
+})
+
+test('v3.3.3 Host SPreset ChatSquash + Clewd regex end-to-end: executes <regex order=N>, strips coding tools, respects requestRewriteAllowPrefill', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    let seenRequest = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return {
+            config,
+            stream(request) {
+              seenRequest = request
+              return (async function* () {
+                yield { type: 'block-start', index: 0, blockType: 'text' }
+                yield { type: 'text-delta', index: 0, text: '<正文>雪落庭院。</正文>' }
+                yield { type: 'block-end', index: 0, block: { type: 'text', text: '<正文>雪落庭院。</正文>' } }
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              })()
+            },
+          }
+        },
+      },
+    }
+
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    host.libraryStore.updateConfig({
+      experimentalRequestRewrite: true,
+      requestRewriteStripCot: true,
+      requestRewritePromptOnly: true,
+      requestRewriteAllowPrefill: false,
+      spresetAutoCompat: true,
+      tavernPromptIsolation: true,
+      restrictCodingTools: true,
+    })
+
+    const preset = host.libraryStore.savePreset({
+      id: 'wp-kemini',
+      name: 'Kemini Aether',
+      modules: [
+        {
+          id: 'head',
+          name: '主设定',
+          content: '系统设定<|no-trans|>世界背景\n<regex order=3>"Human:":"User:"</regex>',
+          enabled: true,
+          role: 'system',
+          order: 0,
+        },
+        {
+          id: 'prefill',
+          name: '预填',
+          content: '<think>\n',
+          enabled: true,
+          role: 'assistant',
+          order: 1,
+        },
+      ],
+      slotOrder: ['head', '@slot:chatHistory', 'prefill'],
+      spresetMeta: {
+        hasFinalRequestProcessing: false,
+        suppressNativeReasoning: false,
+        chatSquash: {
+          enabled: true,
+          role: 'user',
+          userPrefix: 'Human: ',
+          charPrefix: 'Assistant: ',
+          enableSquashedSeparator: true,
+          squashedSeparatorString: '<|no-trans|>',
+          squashedPostHistory: 'Human: 继续续写',
+          parseClewd: true,
+        },
+      },
+      updatedAt: Date.now(),
+    })
+
+    host.sessionStore.saveBinding('s-kemini', {
+      enabled: true,
+      cardId: null,
+      writingPresetId: preset.id,
+      personaId: null,
+      worldbookIds: [],
+      greetingIndex: 0,
+      authorNote: '',
+      worldbookMode: 'keyword',
+    })
+
+    const req = {
+      provider: 'gemini',
+      model: 'gemini-2.5-pro',
+      sessionId: 's-kemini',
+      tools: [{ name: 'bash', description: 'shell', parameters: {} }],
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'raw sys' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '你好' }] },
+      ],
+    }
+
+    for await (const _ of llmListener(req, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {}
+
+    assert.ok(seenRequest, 'ChatSquash mode must intercept and dispatch rewritten request')
+    assert.deepEqual(seenRequest.tools, [], 'Coding tools must be stripped in tavern isolated rewrite mode')
+    const serialized = JSON.stringify(seenRequest.messages)
+    assert.ok(!serialized.includes('<regex order=3>'), 'Clewd regex directives must not reach model')
+    assert.ok(!serialized.includes('Human:'), 'Clewd Human: -> User: replacement must execute')
+    assert.ok(serialized.includes('User: 你好'))
+    assert.ok(serialized.includes('User: 继续续写'))
+    assert.notEqual(
+      seenRequest.messages[seenRequest.messages.length - 1].role,
+      'assistant',
+      'With requestRewriteAllowPrefill=false, trailing assistant prefill must be omitted',
+    )
+
+    // Enable allowPrefill and re-dispatch -> trailing assistant prefill must be preserved
+    host.libraryStore.updateConfig({ requestRewriteAllowPrefill: true })
+    seenRequest = null
+    for await (const _ of llmListener(req, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {}
+    assert.equal(seenRequest.messages[seenRequest.messages.length - 1].role, 'assistant')
+    assert.ok(seenRequest.messages[seenRequest.messages.length - 1].content[0].text.includes('<think>'))
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.3.4 Host llm-interceptor clamps oversized preset maxTokens (e.g. 65535) to modelInfo.defaultMaxTokens', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    let seenControls = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config, _signal, configure) {
+          const modelInfo = { provider: config.provider, id: config.model, defaultMaxTokens: 8192 }
+          const finalControls = typeof configure === 'function' ? configure(config, modelInfo) : config
+          seenControls = finalControls
+          return {
+            config: finalControls,
+            stream() {
+              return (async function* () {
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              })()
+            },
+          }
+        },
+      },
+    }
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+    host.libraryStore.updateConfig({ experimentalRequestRewrite: true, requestRewriteStripCot: true })
+    host.sessionStore.saveBinding('s-clamp', {
+      enabled: true, cardId: null, writingPresetId: null, personaId: null, worldbookIds: [], greetingIndex: 0, authorNote: '', worldbookMode: 'keyword',
+    })
+
+    const req = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      maxTokens: 65535,
+      sessionId: 's-clamp',
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+        { role: 'assistant', source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-chat' }, content: [{ type: 'text', text: '<think>old</think>reply' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] },
+      ],
+    }
+    for await (const _ of llmListener(req, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {}
+    assert.equal(seenControls.maxTokens, 8192, 'Preset maxTokens 65535 must clamp to route defaultMaxTokens 8192')
 
     host.dispose()
   } finally {

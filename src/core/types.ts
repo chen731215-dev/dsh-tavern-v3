@@ -116,6 +116,52 @@ export interface WritingModule {
   enabled: boolean
   role: 'system' | 'user' | 'assistant'
   order: number
+  /**
+   * ST `injection_depth`. 0 = closest to the latest turn (ST default, bottom of context),
+   * >0 = pushed further up the history. Modules with depth > 0 are emitted at the tail of
+   * our system section (they are "recent turn" instructions, never top-of-prompt rules).
+   */
+  injectionDepth?: number
+  /** ST `injection_position`: 0 = relative to depth, 1 = after the whole chat history */
+  injectionPosition?: number
+}
+
+/** ST sampling scalars we can actually forward to DSH (`top_p` / `top_k` have no host equivalent). */
+export interface WritingPresetSampling {
+  temperature?: number
+  maxTokens?: number
+  stop?: string[]
+  /** Preserved for diagnostics only — DSH exposes no per-request top_p/top_k override. */
+  topP?: number
+  topK?: number
+}
+
+/** SPreset `ChatSquash` configuration imported from ST presets (e.g. Kemini Aether / Clewd). */
+export interface WritingPresetChatSquash {
+  enabled: boolean
+  parseClewd?: boolean
+  role?: 'follow' | 'user' | 'system'
+  userPrefix?: string
+  userSuffix?: string
+  charPrefix?: string
+  charSuffix?: string
+  prefixSystem?: string
+  suffixSystem?: string
+  enableSquashedSeparator?: boolean
+  squashedSeparatorRegex?: boolean
+  squashedSeparatorString?: string
+  squashedPostHistory?: string
+}
+
+/** Metadata extracted from ST `extensions.SPreset` so request rewrite can auto-emulate it. */
+export interface WritingPresetSpresetMeta {
+  hasFinalRequestProcessing: boolean
+  /** Detected reply tool name (e.g. `soliumbra_reply`) from ToolBindings / FinalRequestProcessing */
+  replyToolName?: string
+  /** True when SPreset explicitly suppresses native reasoning (`EFFORT LEVEL: 0.` / removes `reasoning_effort`) */
+  suppressNativeReasoning?: boolean
+  /** Imported `SPreset.ChatSquash` configuration (for Clewd / squashed-history presets) */
+  chatSquash?: WritingPresetChatSquash
 }
 
 export interface WritingPreset {
@@ -127,6 +173,12 @@ export interface WritingPreset {
   slotOrder?: string[]
   /** Preserved SillyTavern preset `extensions.regex_scripts` */
   regexScripts?: RegexRule[]
+  /** Sampling scalars imported from the ST preset (applied through `agent/request`) */
+  sampling?: WritingPresetSampling
+  /** ST extensions present in the source file that this plugin cannot natively run in browser (`SPreset`, `tavern_helper`) */
+  unsupportedExtensions?: string[]
+  /** Detected SPreset request-rewriting capabilities for automatic request-layer compatibility */
+  spresetMeta?: WritingPresetSpresetMeta
   updatedAt: number
 }
 
@@ -253,6 +305,41 @@ export interface TavernConfig {
   greetingRotation: number
   /** Summary LLM settings */
   summaryLlm: SummaryLlmConfig
+  /** 世界书触发扫描 */
+  /** 只扫描最近 N 条消息（0 = 全部），默认 2，避免上一轮长文反触发整个世界书 */
+  worldbookScanDepth: number
+  /** 仅用用户输入触发关键词（完全不扫描历史 AI 输出） */
+  worldbookScanUserOnly: boolean
+  /** 每条历史 AI 消息参与扫描的最大字符数（0 = 不限），默认 400 */
+  worldbookScanAssistantChars: number
+  /** 单次请求最多注入的世界书条目数（0 = 不限），默认 12 */
+  worldbookMaxEntries: number
+  /** 应用预设导入的 sampling（temperature / stop）到酒馆会话请求 */
+  presetSamplingEnabled: boolean
+  /** 酒馆会话拦截 DSH 编程/智能体系统段与 AGENTS.md、技能目录（纯净扮演提示词） */
+  tavernPromptIsolation: boolean
+  /**
+   * 实验性：请求期改写历史 messages（ST SPreset / promptOnly 的等价实现）。
+   * 开启后请求不再等于会话日志，属于越权拦截，默认关闭。
+   */
+  experimentalRequestRewrite: boolean
+  /** 请求期剥离历史里的 think/analysis 等隐藏思考块 */
+  requestRewriteStripCot: boolean
+  /** 请求期应用写作预设里 promptOnly 的正则（按 placement / depth） */
+  requestRewritePromptOnly: boolean
+  /** 请求期按 ST `@slot:chatHistory` / `injection_position=1` 将历史前后规则拆回真实位置 */
+  requestRewriteSplitHistory: boolean
+  /** 请求期自动压低模型原生思考强度（优先 off，否则选最低档），避免原生 CoT 触发拒答 */
+  requestRewriteSuppressReasoning: boolean
+  /** 检测到 SPreset（如小猫之神工具流 / Kemini Aether ChatSquash）时自动启用对应请求兼容通道 */
+  spresetAutoCompat: boolean
+  /** 允许在消息末尾保留预设的 `role: assistant` 预填（如 `<think>`）；仅 Claude/支持 prefill 的接口建议开启，默认关闭以防 OpenAI/Gemini/DeepSeek 报 400 或空回 */
+  requestRewriteAllowPrefill: boolean
+  /**
+   * 伪回复工具名（对应 ST 的 soliumbra_reply）。空 = 关闭（或由 SPreset 自动检测接管）。
+   * DSH 无 tool_choice，通过系统提示与工具流上下文引导模型调用；模型不调用时正文照常走普通消息。
+   */
+  pseudoReplyTool: string
   /** Whether legacy v2 data has been imported */
   legacyImportedAt?: number
 }
@@ -274,10 +361,37 @@ export interface PromptSectionStats {
   matchedWorldbookEntries: string[]
 }
 
+export interface PromptRoleSegment {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+  /** Present for `injection_position === 1` (in-chat depth injection: 0 = after latest message) */
+  injectionDepth?: number
+}
+
+export interface StPromptLayout {
+  /** Pre-history framing (persona, worldInfoBefore, card, worldInfoAfter, memory, variables) */
+  preHistorySystem: string
+  /** Ordered pre-history segments preserving original ST roles (used by ChatSquash & role-aware splits) */
+  preHistorySegments?: PromptRoleSegment[]
+  /** Modules with ST `injection_position === 1` (injected into chat history at `injectionDepth`) */
+  inChatInjections: PromptRoleSegment[]
+  /** Post-history framing (modules after `@slot:chatHistory`, style, authorNote, postHistory, nsfw) */
+  postHistorySegments: PromptRoleSegment[]
+  /** True when preset carries SPreset/Meowssiah control markers (`<run_tool_replacement>` / `catgodml` / `spresetMeta`) */
+  isSpresetMeowssiah: boolean
+  /** Auto-detected reply tool name (e.g. `soliumbra_reply`) */
+  detectedReplyTool?: string
+  /** Active `SPreset.ChatSquash` config when the preset uses squashed history + Clewd regexes */
+  chatSquash?: WritingPresetChatSquash
+  /** Raw Clewd `<regex order=N>"/...":"..."</regex>` rules extracted from enabled preset modules */
+  clewdRegexRules?: Array<{ order: number; findRegex: string; replaceString: string }>
+}
+
 export interface AssembledPrompt {
   cardSection: string
   nsfwSection: string
   stats: PromptSectionStats
+  stLayout?: StPromptLayout
 }
 
 // ── Status Fallback Data ─────────────────────────────────────────────────────

@@ -271,6 +271,16 @@ function computeBindingPromptStamp(binding: SessionBinding, config: TavernConfig
     bannedWords: config.bannedWords,
     restrictCodingTools: config.restrictCodingTools,
     injectVariablesToPrompt: config.injectVariablesToPrompt,
+    tavernPromptIsolation: config.tavernPromptIsolation,
+    worldbookScanDepth: config.worldbookScanDepth,
+    worldbookScanUserOnly: config.worldbookScanUserOnly,
+    worldbookScanAssistantChars: config.worldbookScanAssistantChars,
+    worldbookMaxEntries: config.worldbookMaxEntries,
+    experimentalRequestRewrite: config.experimentalRequestRewrite,
+    requestRewriteSplitHistory: config.requestRewriteSplitHistory,
+    spresetAutoCompat: config.spresetAutoCompat,
+    requestRewriteAllowPrefill: config.requestRewriteAllowPrefill,
+    pseudoReplyTool: config.pseudoReplyTool,
   })
 }
 
@@ -395,8 +405,163 @@ function syncVariablesFromMessages(
   return vars.state
 }
 
-function isSummarizableTurnEndReason(reason: unknown): boolean {
-  if (reason === undefined || reason === null) return true
+/** Context messages DSH injects for coding work — never useful (and often harmful) in RP. */
+const DROPPED_CONTEXT_KINDS = new Set(['agent-instructions', 'skill-catalog'])
+
+function isDroppedContextMessage(message: unknown): boolean {
+  if (!isPlainObject(message)) return false
+  const source = isPlainObject(message.source) ? message.source : null
+  const kind = typeof source?.kind === 'string' ? source.kind : ''
+  return DROPPED_CONTEXT_KINDS.has(kind)
+}
+
+/** Sections the Tavern plugin owns outright. */
+const TAVERN_SECTION_PREFIX = 'tavern:'
+
+/** Providers handled by DSH's native DeepSeek Messages adapter (the only built-in adapter supporting `stop`). */
+const NATIVE_STOP_SUPPORTED_PROVIDER_RE = /^deepseek(?:-official|-account|-api-key)?$/i
+
+interface AssembledSectionLike {
+  name?: unknown
+  order?: unknown
+  text?: unknown
+  [key: string]: unknown
+}
+
+interface PromptAssemblyLike {
+  sections?: unknown
+  contexts?: unknown
+  variables?: unknown
+  [key: string]: unknown
+}
+
+/**
+ * Prompt isolation for Tavern sessions.
+ *
+ * DSH injects a coding-agent identity plus `tool:*` guidance into every request. In a
+ * role-play session that framing is what makes the model answer as a "coding agent"
+ * (and refuse fiction). We cannot delete a section that was already committed, but an
+ * EMPTY section text withdraws its instructions — that is the documented contract of the
+ * `system-prompt/assemble` waterfall, so we keep the names and blank the text.
+ */
+function filterTavernAssembly(
+  ctx: unknown,
+  paths: TavernPaths,
+  libraryStore: LibraryStore,
+  sessionStore: SessionStore,
+  assembly: unknown,
+  context: unknown,
+  loggedOnce?: Set<string>,
+): unknown {
+  if (!isPlainObject(assembly)) return assembly
+  const config = libraryStore.getConfig()
+  if (!config.tavernPromptIsolation) return assembly
+
+  const { sessionId, parentSessionId } = extractSessionIdsFromContext(context)
+  if (!sessionId) return assembly
+  const binding = resolveEffectiveBinding(
+    ctx,
+    paths,
+    sessionStore,
+    libraryStore,
+    sessionId,
+    parentSessionId,
+  )
+  if (!binding.enabled) return assembly
+
+  const record = assembly as PromptAssemblyLike
+  if (!Array.isArray(record.sections)) return assembly
+
+  let changed = false
+  const sections = (record.sections as AssembledSectionLike[]).map((section) => {
+    if (!isPlainObject(section)) return section
+    const name = typeof section.name === 'string' ? section.name : ''
+    if (!name) return section
+    // Keep ONLY Tavern's own sections; blank everything else including `harness:identity`,
+    // `deployment:persona-prefix` ("You are a coding agent..."), `tool:*`, and `web-surface`.
+    if (name.startsWith(TAVERN_SECTION_PREFIX)) return section
+    if (typeof section.text === 'string' && section.text.length === 0) return section
+    changed = true
+    // Keep order/name so the incumbent-update machinery still retires the old text.
+    return { ...section, text: '' }
+  })
+  // Also strip optional runtime-context snapshots (`working-directory`, `sandbox-policy`,
+  // `web-surface`, `plugin-clis`, etc.) so default-mode sessions stay clean even if the user
+  // did not select the `tavern` DSH Agent Preset.
+  const hasContexts = Array.isArray(record.contexts) && record.contexts.length > 0
+  if (hasContexts) changed = true
+  if (!changed) return assembly
+  if (loggedOnce && !loggedOnce.has(sessionId)) {
+    loggedOnce.add(sessionId)
+    appendPluginLog(
+      paths,
+      'INFO',
+      `Tavern prompt isolation applied to ${sessionId} (DSH coding sections & runtime contexts emptied)`,
+    )
+  }
+  return {
+    ...record,
+    sections,
+    ...(hasContexts ? { contexts: [] } : {}),
+  }
+}
+
+/**
+ * Forward the imported ST preset's sampling scalars (`temperature`, `stop`, `max_tokens`)
+ * to the request. DSH exposes no `top_p` / `top_k` override, so those stay cosmetic.
+ * Provider / model / reasoning effort are preserved exactly as the loop decided.
+ */
+function applyPresetSampling(
+  ctx: unknown,
+  paths: TavernPaths,
+  libraryStore: LibraryStore,
+  sessionStore: SessionStore,
+  config: Record<string, unknown>,
+  payload: unknown,
+): Record<string, unknown> {
+  const pluginConfig = libraryStore.getConfig()
+  if (!pluginConfig.presetSamplingEnabled) return config
+  if (!isPlainObject(payload)) return config
+
+  const { sessionId, parentSessionId } = extractSessionIdsFromContext(payload)
+  if (!sessionId) return config
+
+  const binding = resolveEffectiveBinding(
+    ctx,
+    paths,
+    sessionStore,
+    libraryStore,
+    sessionId,
+    parentSessionId,
+  )
+  if (!binding.enabled) return config
+
+  const preset = resolveSessionResources(binding, libraryStore).writingPreset
+  const sampling = preset?.sampling
+  if (!sampling) return config
+
+  const next: Record<string, unknown> = { ...config }
+  if (typeof sampling.temperature === 'number' && Number.isFinite(sampling.temperature)) {
+    next.temperature = Math.min(Math.max(sampling.temperature, 0), 2)
+  }
+  if (typeof sampling.maxTokens === 'number' && Number.isFinite(sampling.maxTokens) && sampling.maxTokens > 0) {
+    next.maxTokens = Math.round(sampling.maxTokens)
+  }
+  // CRITICAL: DSH's `llm-pi-ai` adapter (used for Gemini/OpenAI/Anthropic/custom proxies)
+  // throws `LlmError('llm-pi-ai does not support GenerateOptions.stop', 'UNSUPPORTED_OPTION')`
+  // whenever `stop` is defined. Only forward `stop` to native DeepSeek routes that support it.
+  const provider = typeof config.provider === 'string' ? config.provider : ''
+  if (
+    Array.isArray(sampling.stop) &&
+    sampling.stop.length > 0 &&
+    NATIVE_STOP_SUPPORTED_PROVIDER_RE.test(provider)
+  ) {
+    next.stop = sampling.stop.slice(0, 4)
+  }
+  return next
+}
+
+function isSummarizableTurnEndReason(reason: unknown): boolean {  if (reason === undefined || reason === null) return true
   if (typeof reason === 'string') {
     return reason === 'completed' || reason === 'max-tokens'
   }
@@ -447,6 +612,13 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
                 .slice(-12)
                 .map((m) => m.text)
                 .join('\n\n')
+              // Role-aware window: honor user's configured `worldbookScanDepth` (0 = all) instead of
+              // silently truncating to 8 messages.
+              const scanSlice =
+                config.worldbookScanDepth > 0
+                  ? messages.slice(-Math.max(config.worldbookScanDepth, 12))
+                  : messages
+              const recentMessages = scanSlice.map((m) => ({ role: m.role, text: m.text }))
               const variables = syncVariablesFromMessages(
                 sessionStore,
                 sessionId,
@@ -466,6 +638,7 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
                 memory,
                 variables,
                 recentText,
+                recentMessages,
                 lastUserMessage,
                 lastCharMessage,
                 isZeroToolPreset,
@@ -533,6 +706,75 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
   } else {
     appendPluginLog(paths, 'INFO', 'Optional service systemPrompt not present; prompt sections skipped')
   }
+
+  return () => {
+    while (disposers.length > 0) {
+      const dispose = disposers.pop()
+      try {
+        dispose?.()
+      } catch {
+        // ignore disposal errors
+      }
+    }
+  }
+}
+
+/**
+ * Register request-pipeline hooks on the HOST context (must be the same context that
+ * registers `agent/pre-step`, i.e. the plugin root — NOT the `systemPrompt` sub-scope):
+ *  - `system-prompt/assemble` — blank the DSH coding/agent sections in Tavern sessions
+ *  - `agent/request`          — apply the imported preset's temperature / stop / max_tokens
+ */
+export function registerRequestPipelineHooks(ctx: unknown, deps: PromptHooksDeps): () => void {
+  const { paths, libraryStore, sessionStore } = deps
+  const disposers: Array<() => void> = []
+  const loggedIsolation = new Set<string>()
+  const eventCtx = ctx as EventContextLike | null
+  if (!eventCtx || typeof eventCtx.on !== 'function') return () => {}
+
+  disposers.push(
+    safeRegister(paths, 'event:system-prompt/assemble', () =>
+      eventCtx.on!(
+        'system-prompt/assemble',
+        async (assembly: unknown, context: unknown, next: unknown) => {
+          const delegate =
+            typeof next === 'function' ? (next as () => Promise<unknown>) : async () => assembly
+          const result = await delegate()
+          try {
+            return filterTavernAssembly(
+              ctx,
+              paths,
+              libraryStore,
+              sessionStore,
+              result,
+              context,
+              loggedIsolation,
+            )
+          } catch (err) {
+            appendPluginLog(paths, 'WARN', 'system-prompt/assemble isolation failed', err)
+            return result
+          }
+        },
+        { prepend: true },
+      ),
+    ),
+  )
+
+  disposers.push(
+    safeRegister(paths, 'event:agent/request', () =>
+      eventCtx.on!('agent/request', async (payload: unknown, next: unknown) => {
+        const delegate =
+          typeof next === 'function' ? (next as () => Promise<Record<string, unknown>>) : async () => ({})
+        const config = await delegate()
+        try {
+          return applyPresetSampling(ctx, paths, libraryStore, sessionStore, config, payload)
+        } catch (err) {
+          appendPluginLog(paths, 'WARN', 'agent/request sampling override failed', err)
+          return config
+        }
+      }),
+    ),
+  )
 
   return () => {
     while (disposers.length > 0) {
@@ -715,6 +957,48 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
           }
           return decision
         }),
+      ),
+    )
+
+    // D. Prompt isolation: drop workspace AGENTS.md and the skill catalog from the
+    //    admitted batch in Tavern sessions. Registered with `prepend` so this listener is
+    //    the OUTERMOST one and therefore sees (and can strip) what inner listeners inserted.
+    disposers.push(
+      safeRegister(paths, 'event:agent/pre-step:isolation', () =>
+        eventCtx.on!(
+          'agent/pre-step',
+          async (stepCtx: unknown, next?: unknown) => {
+            const invokeNext =
+              typeof next === 'function'
+                ? (next as () => Promise<unknown>)
+                : async () => ({ kind: 'enter', messages: [] })
+            const decision = await invokeNext()
+            try {
+              if (disposed || !isPlainObject(decision) || decision.kind !== 'enter') return decision
+              const config = libraryStore.getConfig()
+              if (!config.tavernPromptIsolation) return decision
+              const { sessionId, parentSessionId } = extractSessionIdsFromContext(stepCtx)
+              if (!sessionId) return decision
+              const binding = resolveEffectiveBinding(
+                ctx,
+                paths,
+                sessionStore,
+                libraryStore,
+                sessionId,
+                parentSessionId,
+              )
+              if (!binding.enabled) return decision
+              const messages = Array.isArray(decision.messages) ? decision.messages : []
+              const kept = messages.filter((m) => !isDroppedContextMessage(m))
+              if (kept.length === messages.length) return decision
+              return { ...decision, messages: kept }
+            } catch (err) {
+              appendPluginLog(paths, 'WARN', 'agent/pre-step isolation filter failed', err)
+              return decision
+            }
+          },
+          { prepend: true },
+        ),
       ),
     )
 

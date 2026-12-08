@@ -650,3 +650,764 @@ test('extractSemanticTags & extractInteractiveOptions: inline code or bare tag m
   assert.equal(sem3.commentBlocks.length, 1)
   assert.equal(sem3.commentBlocks[0].body, '结尾截断留言')
 })
+
+test('v3.3.1 ST import fidelity: keeps jailbreak / enhanceDefinitions / ----分区---- modules with real text', () => {
+  const prompts = [
+    { identifier: 'main', name: '主提示', content: '你是叙述者', role: 'system', enabled: true },
+    { identifier: 'enhanceDefinitions', name: '（不要关）召唤术', content: '开场设定 730 字正文', role: 'system', enabled: true, marker: false },
+    { identifier: 'jailbreak', name: '继续游戏', content: '衔接上一段剧情继续写', role: 'user', enabled: true },
+    { identifier: 'div1', name: '----角色控制----', content: '|小猫之神|控制角色语气与行动|用户|', role: 'system', enabled: true },
+    { identifier: 'div2', name: '----涩涩内容----', content: '描写要求正文', role: 'system', enabled: true },
+    { identifier: 'sep', name: '--------------------', content: '--------------------', role: 'system', enabled: true },
+    { identifier: 'empty', name: '空模块', content: '   ', role: 'system', enabled: true },
+    { identifier: 'deep', name: '近期提醒', content: '本轮不要总结', role: 'system', enabled: true, injection_depth: 2, injection_position: 0 },
+  ]
+  const order = prompts.map((p) => ({ identifier: p.identifier, enabled: true }))
+  const converted = core.convertStPreset({
+    name: '小猫之神',
+    temperature: 1.09,
+    openai_max_tokens: 4000,
+    stop: ['</game>'],
+    top_p: 0.98,
+    prompts,
+    prompt_order: [{ character_id: 100001, order }],
+    extensions: { SPreset: { FinalRequestProcessing: { script: 'x'.repeat(900) } }, regex_scripts: [] },
+  })
+
+  const names = converted.modules.map((m) => m.name)
+  assert.ok(names.includes('（不要关）召唤术'), 'enhanceDefinitions must survive import')
+  assert.ok(names.includes('继续游戏'), 'jailbreak must survive import')
+  assert.ok(names.includes('----角色控制----'), 'a divider-named module WITH text must survive')
+  assert.ok(!names.includes('--------------------'), 'pure decoration entries are still skipped')
+  assert.ok(!names.includes('空模块'), 'empty modules are still skipped')
+
+  const jail = converted.modules.find((m) => m.name === '继续游戏')
+  assert.equal(jail.role, 'user', 'ST role is preserved')
+  const deep = converted.modules.find((m) => m.name === '近期提醒')
+  assert.equal(deep.injectionDepth, 2, 'injection_depth survives import')
+  assert.deepEqual(converted.sampling, { temperature: 1.09, maxTokens: 4000, stop: ['</game>'], topP: 0.98 })
+  assert.deepEqual(converted.unsupportedExtensions, ['SPreset'])
+})
+
+test('v3.3.1 worldbook scan window: long assistant prose is clipped and think blocks never trigger lore', () => {
+  const filler = '普'.repeat(3000)
+  const hidden = '<think_nya>这里提到了灭世魔剑与禁忌仪式</think_nya>'
+  const assistantLong = `开头提到圣剑。${hidden}${filler}结尾再次提到圣剑。`
+  const hay = core.buildWorldbookHaystack(
+    [
+      { role: 'assistant', text: assistantLong },
+      { role: 'user', text: '我继续前进' },
+    ],
+    { depth: 2, assistantChars: 400 },
+  )
+  assert.ok(!hay.includes('灭世魔剑'), 'hidden CoT must never reach keyword matching')
+  assert.ok(hay.length < 900, 'assistant contribution must be clipped to the window budget')
+  assert.ok(hay.includes('圣剑'), 'head excerpt of the assistant reply is still scanned')
+
+  const userOnly = core.buildWorldbookHaystack(
+    [
+      { role: 'assistant', text: '圣剑' },
+      { role: 'user', text: '我继续前进' },
+    ],
+    { depth: 2, userOnly: true },
+  )
+  assert.ok(!userOnly.includes('圣剑'), 'userOnly drops all assistant text')
+
+  // Depth 1 must ignore everything older than the latest message.
+  const narrow = core.buildWorldbookHaystack(
+    [
+      { role: 'user', text: '旧消息：圣剑' },
+      { role: 'user', text: '新消息：无关键词' },
+    ],
+    { depth: 1 },
+  )
+  assert.ok(!narrow.includes('圣剑'), 'scan depth must exclude older messages')
+})
+
+test('v3.3.1 second-turn explosion guard: deep keywords in previous long reply do not re-trigger the lorebook', () => {
+  const wb = core.importWorldbookJson({
+    name: '大世界书',
+    entries: [
+      { key: ['圣剑'], content: '圣剑设定正文'.repeat(50), order: 1 },
+      { key: ['禁忌仪式'], content: '禁忌仪式设定'.repeat(50), order: 2 },
+    ],
+  })[0]
+  // Keyword sits deep in the MIDDLE of the reply — head/tail excerpts never see it.
+  const rawReply = `圣剑${'无'.repeat(1000)}禁忌仪式${'无'.repeat(1000)}`
+
+  // Production path: the reply goes through the bounded haystack first.
+  const clipped = core.buildWorldbookHaystack([{ role: 'assistant', text: rawReply }], {
+    depth: 1,
+    assistantChars: 400,
+  })
+  const before = core.selectWorldbookEntries([wb], clipped, 'keyword', 48000, { maxEntries: 12 })
+  assert.ok(!before.matchedNames.includes('禁忌仪式'), 'default clipping keeps deep-埋 keywords out')
+
+  // Legacy path (full text scanned) still reproduces the explosion this fix removes.
+  const legacy = core.selectWorldbookEntries([wb], rawReply, 'keyword', 48000, { maxEntries: 12 })
+  assert.deepEqual(legacy.matchedNames, ['圣剑', '禁忌仪式'], 'without clipping the legacy explosion still reproduces')
+})
+
+test('v3.3.1 injection_position semantics: depth metadata alone never reorders modules', () => {
+  const cfg = {
+    defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null, defaultWorldbookMode: 'keyword',
+    extraPrompt: '', antiClicheEnabled: false, bannedWords: [], restrictCodingTools: false, allowWebSearchHint: false,
+    injectVariablesToPrompt: false, nsfwEnabled: false, nsfwPrompt: '', enableCardHtmlSandbox: true,
+    enableStatusFallback: true, enableDisplayRegex: true, greetingRotation: 0,
+    summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 20 },
+  }
+  const preset = {
+    id: 'wp-pos', name: '位置语义', updatedAt: 1,
+    modules: [
+      { id: 'a', name: 'A', content: 'AAA', enabled: true, role: 'system', order: 0, injectionDepth: 4, injectionPosition: 0 },
+      { id: 'b', name: 'B', content: 'BBB', enabled: true, role: 'system', order: 1, injectionDepth: 2, injectionPosition: 1 },
+      { id: 'c', name: 'C', content: 'CCC', enabled: true, role: 'system', order: 2 },
+    ],
+  }
+  const out = core.buildSystemPrompt({
+    card: null, persona: null, worldbooks: [], writingPreset: preset,
+    binding: { sessionId: 's', enabled: true, cardId: null, writingPresetId: preset.id, personaId: null, worldbookIds: [], worldbookMode: 'keyword', greetingIndex: 0, authorNote: '', updatedAt: 1 },
+    config: cfg, memory: null, variables: null, recentText: '',
+  })
+  const s = out.cardSection
+  const iA = s.indexOf('AAA'), iC = s.indexOf('CCC'), iB = s.indexOf('BBB')
+  assert.ok(iA >= 0 && iC > iA, 'position 0 keeps the module in preset order')
+  assert.ok(iB > iC, 'injection_position 1 (in-chat) is emitted at the tail')
+})
+
+test('v3.3.1 request rewrite: strips hidden CoT + reasoning blocks and applies promptOnly rules by depth', () => {
+  const rules = [
+    {
+      id: 'cot', name: '思维链对AI隐藏', findRegex: '/<think_nya>[\\s\\S]*?<\\/think_nya>/g', replaceString: '',
+      placement: [2], promptOnly: true, minDepth: 1, maxDepth: null, enabled: true,
+    },
+    {
+      id: 'user-rx', name: '用户输入清洗', findRegex: '/（我）清除我/g', replaceString: '（我）',
+      placement: [1], promptOnly: true, enabled: true,
+    },
+    {
+      id: 'display-only', name: '仅显示', findRegex: '/只显示/g', replacementString: 'X',
+      replaceString: 'X', placement: [2], promptOnly: false, enabled: true,
+    },
+  ]
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: '系统提示保持不动 <think_nya>保留</think_nya>' }] },
+    { role: 'user', content: [{ type: 'text', text: '（我）清除我 继续' }] },
+    { role: 'assistant', content: [
+      { type: 'reasoning', text: '本轮思考' },
+      { type: 'text', text: '<think_nya>隐藏推演</think_nya>正文第一段 只显示' },
+    ] },
+    { role: 'user', content: [{ type: 'text', text: '下一句' }] },
+  ]
+
+  const out = core.rewriteRequestHistory(messages, { stripCot: true, dropReasoningBlocks: true, rules })
+  assert.equal(out.changed, true)
+  // system message untouched
+  assert.equal(out.messages[0].content[0].text, '系统提示保持不动 <think_nya>保留</think_nya>')
+  // placement 1 rule only touches user text
+  assert.equal(out.messages[1].content[0].text, '（我） 继续')
+  // reasoning block dropped, CoT + promptOnly rule applied on assistant text at depth >= minDepth
+  assert.equal(out.messages[2].content.length, 1)
+  assert.equal(out.messages[2].content[0].type, 'text')
+  assert.ok(!out.messages[2].content[0].text.includes('隐藏推演'))
+  assert.ok(out.messages[2].content[0].text.includes('只显示'), 'display-only rules never run in prompt mode')
+  assert.equal(out.messages[3].content[0].text, '下一句')
+})
+
+test('v3.3.1 request rewrite: no-op keeps the original array identity (cheap pass-through)', () => {
+  const messages = [{ role: 'user', content: [{ type: 'text', text: '干净输入' }] }]
+  const out = core.rewriteRequestHistory(messages, { stripCot: true, rules: [] })
+  assert.equal(out.changed, false)
+  assert.equal(out.messages, messages)
+})
+
+test('v3.3.1 pseudo reply tool: schema + tool-call chunks collapse into a text block', async () => {
+  const schema = core.buildPseudoReplyTool('soliumbra_reply')
+  assert.equal(schema.name, 'soliumbra_reply')
+  assert.deepEqual(schema.parameters.required, ['text'])
+  assert.equal(core.buildPseudoReplyTool('bad name!!').name, 'soliumbra_reply')
+
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '「前言」' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '「前言」' } },
+    { type: 'block-start', index: 1, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 1, id: 'c1', name: 'soliumbra_reply', argumentsDelta: '{"text":"' },
+    { type: 'tool-call-delta', index: 1, id: 'c1', argumentsDelta: '正文内容"}' },
+    { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'c1', name: 'soliumbra_reply', arguments: '{"text":"正文内容"}' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+  async function* source() {
+    for (const c of chunks) yield c
+  }
+  const out = []
+  for await (const c of core.convertPseudoToolStream(source(), 'soliumbra_reply')) out.push(c)
+
+  const textBlocks = out.filter((c) => c.type === 'block-end')
+  assert.equal(textBlocks.length, 2)
+  assert.equal(textBlocks[1].block.type, 'text')
+  assert.equal(textBlocks[1].block.text, '正文内容')
+  assert.ok(!out.some((c) => c.type === 'tool-call-delta'), 'pseudo tool call must not reach the loop as a tool call')
+  assert.equal(out[out.length - 1].type, 'finish')
+})
+
+test('v3.3.1 pseudo reply tool: unrelated tool calls pass through unchanged', async () => {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'x', name: 'bash', argumentsDelta: '{"cmd":"ls"}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'x', name: 'bash', arguments: '{"cmd":"ls"}' } },
+  ]
+  async function* source() {
+    for (const c of chunks) yield c
+  }
+  const out = []
+  for await (const c of core.convertPseudoToolStream(source(), 'soliumbra_reply')) out.push(c)
+  assert.equal(out.length, 3)
+  assert.equal(out[2].block.name, 'bash')
+})
+
+test('v3.3.2 CatGodML / SPreset control markup stripping, spresetMeta detection, and <think_nya~> lore exclusion', () => {
+  const rawSt = {
+    name: 'Meowssiah-Test',
+    temperature: 1.09,
+    prompts: [
+      {
+        identifier: 'init',
+        name: '初始化',
+        content: '{{trim}}<|sep|><|merge|>小猫之神会使用reply工具回复<run_tool_replacement><<<|catgodml|enableMenu>>>',
+        role: 'system',
+        enabled: true,
+      },
+      { identifier: 'charDescription', name: 'Char Description', marker: true },
+      { identifier: 'chatHistory', name: 'Chat History', marker: true },
+      {
+        identifier: 'jailbreak',
+        name: '继续游戏',
+        content: '<<<|catgodml|historyEnd>>>\n|小猫之神|继续吧喵',
+        role: 'system',
+        enabled: true,
+      },
+      {
+        identifier: 'fmt',
+        name: '格式',
+        content: '<<<|catgodml|menu:输出格式模块:📏<game>正文包裹>>>\n正文用<game></game>包裹',
+        role: 'system',
+        enabled: true,
+      },
+      {
+        identifier: 'tail-only-directive',
+        name: '【别关】',
+        content: '<<<|catgodml|setLastMessage:{{lastUserMessage}}>>>',
+        role: 'system',
+        enabled: true,
+      },
+    ],
+    prompt_order: [
+      {
+        character_id: 100001,
+        order: [
+          { identifier: 'init', enabled: true },
+          { identifier: 'charDescription', enabled: true },
+          { identifier: 'chatHistory', enabled: true },
+          { identifier: 'jailbreak', enabled: true },
+          { identifier: 'fmt', enabled: true },
+          { identifier: 'tail-only-directive', enabled: true },
+        ],
+      },
+    ],
+    extensions: {
+      SPreset: {
+        FinalRequestProcessing: {
+          enabled: true,
+          script: 'const x = "SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0."; delete request.reasoning_effort; ' + 'a'.repeat(600),
+        },
+        ToolBindings: {
+          t1: { enabled: true, resolvedName: 'soliumbra_reply' },
+        },
+      },
+    },
+  }
+
+  const preset = core.convertStPreset(rawSt)
+  assert.deepEqual(preset.spresetMeta, {
+    hasFinalRequestProcessing: true,
+    replyToolName: 'soliumbra_reply',
+    suppressNativeReasoning: true,
+  })
+
+  const cfg = {
+    defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null, defaultWorldbookMode: 'keyword',
+    extraPrompt: '', antiClicheEnabled: false, bannedWords: [], restrictCodingTools: true, allowWebSearchHint: false,
+    injectVariablesToPrompt: false, nsfwEnabled: false, nsfwPrompt: '', enableCardHtmlSandbox: true,
+    enableStatusFallback: true, enableDisplayRegex: true, greetingRotation: 0,
+    worldbookScanDepth: 2, worldbookScanUserOnly: false, worldbookScanAssistantChars: 400, worldbookMaxEntries: 12,
+    presetSamplingEnabled: true, tavernPromptIsolation: true,
+    experimentalRequestRewrite: true, requestRewriteStripCot: true, requestRewritePromptOnly: true,
+    requestRewriteSplitHistory: true, requestRewriteSuppressReasoning: true, spresetAutoCompat: true, pseudoReplyTool: '',
+    summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 20 },
+  }
+  const assembled = core.buildSystemPrompt({
+    card: { id: 'c1', name: '昔涟', description: '设定', personality: '', scenario: '', firstMessage: '', alternateGreetings: [], tags: [], regexScripts: [], helperScripts: [], initvarData: null, compatSummary: {}, updatedAt: 1 },
+    persona: null, worldbooks: [], writingPreset: preset,
+    binding: { sessionId: 's', enabled: true, cardId: 'c1', writingPresetId: preset.id, personaId: null, worldbookIds: [], worldbookMode: 'keyword', greetingIndex: 0, authorNote: '', updatedAt: 1 },
+    config: cfg, memory: null, variables: null, recentText: '你好', lastUserMessage: '你好',
+  })
+
+  assert.ok(!/catgodml|<\|sep\|>|<\|merge\|>|<run_tool_replacement>/i.test(assembled.cardSection), 'All inert SPreset/CatGodML control markers must be stripped from prompt')
+  assert.ok(!assembled.cardSection.includes('【扮演模式说明】'), 'Coding tool restraint note must not leak into active SPreset mode')
+  assert.ok(assembled.cardSection.includes('正文用<game></game>包裹'))
+  assert.equal(assembled.stLayout.isSpresetMeowssiah, true)
+  assert.equal(assembled.stLayout.detectedReplyTool, 'soliumbra_reply')
+  assert.ok(assembled.stLayout.preHistorySystem.includes('设定'))
+  assert.ok(!assembled.stLayout.preHistorySystem.includes('继续吧喵'), 'Post-history jailbreak must not stay in preHistorySystem')
+  assert.ok(assembled.stLayout.postHistorySegments.some((s) => s.content.includes('继续吧喵')))
+
+  // Verify `<think_nya~>` and `<<<|catgodml|...>>>` are stripped before worldbook scan
+  const cleanedScan = core.stripScanNoise('<think_nya~>禁忌词</think_nya~><!--</think>--><<<|catgodml|menu:a:<tag>>>>保留正文')
+  assert.ok(!cleanedScan.includes('禁忌词'))
+  assert.ok(!cleanedScan.includes('catgodml'))
+  assert.ok(cleanedScan.includes('保留正文'))
+})
+
+test('v3.3.2 ST chat-only depth, DSH context stripping, and ST pre/post-history split', () => {
+  const rules = [
+    {
+      id: 'hide-old-cot',
+      name: '隐藏旧楼层',
+      findRegex: '/<secret>[\\s\\S]*?<\\/secret>/g',
+      replaceString: '',
+      placement: [2],
+      promptOnly: true,
+      minDepth: 1,
+      maxDepth: null,
+      enabled: true,
+    },
+  ]
+  const rawMessages = [
+    { role: 'system', content: [{ type: 'text', text: 'OLD_COMBINED_SYSTEM' }] },
+    { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'AGENTS.md' }] },
+    { role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: '<available_skills>' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一句' }] },
+    {
+      role: 'assistant',
+      source: { kind: 'model', provider: 'gemini', model: 'm', replayState: { response: {}, blocks: [] } },
+      content: [{ type: 'text', text: '<secret>内部</secret>第一轮正文' }],
+    },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第二句' }] },
+    // DSH appends runtime-context AFTER the latest user message; ST depth must ignore it!
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Working directory: /tmp' }] },
+  ]
+
+  const cleaned = core.rewriteRequestHistory(rawMessages, { stripCot: true, stripDshContext: true, rules })
+  assert.equal(cleaned.droppedContextCount, 3)
+  assert.equal(cleaned.messages.length, 4) // system, user1, assistant1, user2
+  assert.equal(cleaned.messages[2].content[0].text, '第一轮正文', 'assistant1 at chat-depth 1 must match minDepth: 1')
+  assert.equal(cleaned.messages[2].source.replayState, undefined, 'modified assistant must drop stale replayState')
+
+  const layout = {
+    preHistorySystem: 'PRE_WORLD_AND_CARD',
+    inChatInjections: [{ role: 'system', content: 'IN_CHAT_DEPTH_1', injectionDepth: 1 }],
+    postHistorySegments: [{ role: 'system', content: 'POST_JAILBREAK_AND_STYLE' }],
+    isSpresetMeowssiah: false,
+  }
+  const split = core.applyStPromptLayout(cleaned.messages, layout, { provider: 'gemini', model: 'm' })
+  assert.equal(split.changed, true)
+  assert.equal(split.messages[0].role, 'system')
+  assert.equal(split.messages[0].content[0].text, 'PRE_WORLD_AND_CARD')
+  // Last message must be POST_JAILBREAK_AND_STYLE (after user2!)
+  assert.equal(split.messages[split.messages.length - 1].content[0].text, 'POST_JAILBREAK_AND_STYLE')
+  // IN_CHAT_DEPTH_1 sits right before user2
+  const user2Idx = split.messages.findIndex((m) => m.content[0].text === '第二句')
+  assert.equal(split.messages[user2Idx - 1].content[0].text, 'IN_CHAT_DEPTH_1')
+})
+
+test('v3.3.2 SPreset tool-channel builder & Meowssiah multi-field + truncated stream folding', async () => {
+  const layout = {
+    preHistorySystem: '世界设定与角色卡',
+    inChatInjections: [],
+    postHistorySegments: [{ role: 'system', content: '文风与格式要求' }],
+    isSpresetMeowssiah: true,
+    detectedReplyTool: 'soliumbra_reply',
+  }
+  const turn2Msgs = [
+    { role: 'system', content: [{ type: 'text', text: 'old' }] },
+    { role: 'user', content: [{ type: 'text', text: '开场输入' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '<game>第一轮回复</game>' }] },
+    { role: 'user', content: [{ type: 'text', text: '第二轮输入' }] },
+  ]
+  const sp = core.buildSpresetToolChannelRequest(turn2Msgs, layout, { provider: 'gemini', model: 'pg-gemini-4-neon' })
+  assert.equal(sp.messages[0].content[0].text, core.SPRESET_MINIMAL_SYSTEM)
+  assert.deepEqual(sp.tools.map((t) => t.name), ['soliumbra_reply', 'context'])
+  assert.deepEqual(sp.tools[0].parameters.required, ['think_nya', 'game_content'])
+  assert.equal(sp.messages[2].content[0].name, 'context')
+  assert.equal(sp.messages[3].role, 'tool')
+  assert.ok(sp.messages[3].content[0].text.includes('世界设定与角色卡'))
+  assert.ok(sp.messages[3].content[0].text.includes('开场输入'))
+  assert.equal(sp.messages[4].content[0].name, 'soliumbra_reply')
+  assert.equal(sp.messages[5].role, 'tool')
+  assert.ok(sp.messages[5].content[0].text.includes('第二轮输入'))
+  assert.equal(sp.messages[6].content[0].name, 'context')
+  assert.equal(sp.messages[7].role, 'tool')
+
+  // Multi-field Meowssiah output (does NOT double-wrap existing <game>) + finish reason & replayState normalization
+  const multiArgs = JSON.stringify({
+    think_nya: '先想想剧情喵~',
+    game_content: '<game>\n月色如水。\n</game>\n<options><option>推门</option></options>',
+  })
+  async function* multiStream() {
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'soliumbra_reply', argumentsDelta: multiArgs }
+    yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c1', name: 'soliumbra_reply', arguments: multiArgs } }
+    yield {
+      type: 'finish',
+      reason: { kind: 'tool-calls' },
+      replayState: { response: { stopReason: 'toolUse' }, blocks: [{ type: 'tool-call' }] },
+    }
+  }
+  const chunks = []
+  for await (const c of core.convertPseudoToolStream(multiStream(), 'soliumbra_reply')) chunks.push(c)
+  assert.equal(chunks[0].type, 'block-start')
+  assert.equal(chunks[0].block, undefined, 'block-start must not carry stray block field')
+  const endChunk = chunks.find((c) => c.type === 'block-end')
+  assert.ok(endChunk.block.text.includes('<think_nya>\n先想想剧情喵~\n</think_nya>'))
+  assert.ok(endChunk.block.text.includes('<game>\n月色如水。\n</game>'))
+  assert.equal((endChunk.block.text.match(/<game>/g) || []).length, 1, 'Must never double-wrap <game>')
+  const finishChunk = chunks.find((c) => c.type === 'finish')
+  assert.deepEqual(finishChunk.reason, { kind: 'stop' }, 'tool-calls finish must normalize to stop')
+  assert.equal(finishChunk.replayState, undefined, 'stale tool-call replayState must be stripped')
+
+  // Truncated max-tokens stream must still recover prose instead of dropping the chapter
+  async function* truncatedStream() {
+    yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+    yield { type: 'tool-call-delta', index: 0, id: 'c2', name: 'soliumbra_reply', argumentsDelta: '{"think_nya":"思考喵","game_content":"长篇正文被截断到这' }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  }
+  const truncOut = []
+  for await (const c of core.convertPseudoToolStream(truncatedStream(), 'soliumbra_reply')) truncOut.push(c)
+  const recovered = truncOut.find((c) => c.type === 'block-end')
+  assert.ok(recovered, 'truncated pseudo-tool call must recover partial text before finish')
+  assert.ok(recovered.block.text.includes('长篇正文被截断到这'))
+})
+
+test('v3.3.3 regex-engine: preserves explicit /pattern/flags without forcing g (fixes /(.*)/s double-match)', () => {
+  const aetherBottomRule = {
+    id: 'aether-bottom',
+    name: 'aether opus底部正则',
+    findRegex: '/(.*)/s',
+    replaceString: '$1</additional_settings><additional_settings>',
+    placement: [1],
+    promptOnly: true,
+    enabled: true,
+  }
+  const applied = core.applyRegexRules('用户输入正文', [aetherBottomRule], {
+    placement: 1,
+    mode: 'prompt',
+    depth: 0,
+  })
+  assert.equal(
+    applied.text,
+    '用户输入正文</additional_settings><additional_settings>',
+    'Explicit /(.*)/s without g must match ONCE, never appending duplicate suffix',
+  )
+
+  // Bare patterns without /.../ delimiters still default to global replacement
+  const bareRule = {
+    id: 'bare-g',
+    name: '裸模式全局替换',
+    findRegex: 'foo',
+    replaceString: 'bar',
+    placement: [2],
+    promptOnly: false,
+    enabled: true,
+  }
+  const bareApplied = core.applyRegexRules('foo and foo', [bareRule], {
+    placement: 2,
+    mode: 'display',
+    depth: 0,
+  })
+  assert.equal(bareApplied.text, 'bar and bar')
+})
+
+test('v3.3.3 Kemini Aether SPreset ChatSquash + parse_clewd <regex order=N> + assistant prefill guard', () => {
+  const rawKemini = {
+    name: 'Kemini Aether-Test',
+    temperature: 1,
+    openai_max_tokens: 8192,
+    prompts: [
+      {
+        identifier: 'sys-head',
+        name: 'System Head',
+        content: '你是专业小说家。\n<|no-trans|>\n世界观背景',
+        role: 'system',
+        enabled: true,
+      },
+      {
+        identifier: 'clewd-rules',
+        name: 'Aether Clewd Regex',
+        content:
+          '<regex order=3>"<additional_settings>\\s*</additional_settings>":""</regex>\n' +
+          '<regex order=3>"Human:":"User:"</regex>\n' +
+          '<regex order=4>"<深度2>[\\s\\S]*?</深度2>":""</regex>',
+        role: 'system',
+        enabled: true,
+      },
+      { identifier: 'chatHistory', name: 'Chat History', marker: true },
+      {
+        identifier: 'in-chat-d2',
+        name: '深度2提示',
+        content: '<深度2>内部临时标记</深度2>保持紧张感',
+        role: 'system',
+        injection_position: 1,
+        injection_depth: 2,
+        enabled: true,
+      },
+      {
+        identifier: 'post-rule',
+        name: '尾部指令',
+        content: '<additional_settings>   </additional_settings>请写1200字以上正文',
+        role: 'user',
+        enabled: true,
+      },
+      {
+        identifier: 'prefill-ast',
+        name: '回复预填',
+        content: '<think>\n',
+        role: 'assistant',
+        enabled: true,
+      },
+    ],
+    prompt_order: [
+      {
+        character_id: 100001,
+        order: [
+          { identifier: 'sys-head', enabled: true },
+          { identifier: 'clewd-rules', enabled: true },
+          { identifier: 'chatHistory', enabled: true },
+          { identifier: 'in-chat-d2', enabled: true },
+          { identifier: 'post-rule', enabled: true },
+          { identifier: 'prefill-ast', enabled: true },
+        ],
+      },
+    ],
+    extensions: {
+      SPreset: {
+        ChatSquash: {
+          enabled: true,
+          role: 'user',
+          enable_stop_string: true,
+          stop_string: '**[END]**',
+          user_prefix: 'Human: ',
+          user_suffix: '',
+          char_prefix: 'Assistant: ',
+          char_suffix: '',
+          prefix_system: '',
+          suffix_system: '',
+          enable_squashed_separator: true,
+          squashed_separator_string: '<|no-trans|>',
+          squashed_post_history: 'Human: 请继续创作',
+          parse_clewd: true,
+        },
+        RegexBinding: {
+          regexes: [
+            {
+              id: 'sp-rx-1',
+              scriptName: '底部包裹',
+              findRegex: '/(.*)/s',
+              replaceString: '$1',
+              placement: [1],
+              promptOnly: true,
+              disabled: false,
+            },
+          ],
+        },
+      },
+    },
+  }
+
+  const preset = core.convertStPreset(rawKemini)
+  assert.equal(preset.spresetMeta?.chatSquash?.enabled, true)
+  assert.equal(preset.spresetMeta?.chatSquash?.parseClewd, true)
+  assert.equal(preset.spresetMeta?.chatSquash?.squashedSeparatorString, '<|no-trans|>')
+  assert.equal(preset.regexScripts.length, 1, 'Must import SPreset.RegexBinding.regexes fallback')
+
+  const cfg = {
+    defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null, defaultWorldbookMode: 'keyword',
+    extraPrompt: '', antiClicheEnabled: false, bannedWords: [], restrictCodingTools: true, allowWebSearchHint: false,
+    injectVariablesToPrompt: false, nsfwEnabled: false, nsfwPrompt: '', enableCardHtmlSandbox: true,
+    enableStatusFallback: true, enableDisplayRegex: true, greetingRotation: 0,
+    worldbookScanDepth: 2, worldbookScanUserOnly: false, worldbookScanAssistantChars: 400, worldbookMaxEntries: 12,
+    presetSamplingEnabled: true, tavernPromptIsolation: true,
+    experimentalRequestRewrite: true, requestRewriteStripCot: true, requestRewritePromptOnly: true,
+    requestRewriteSplitHistory: true, requestRewriteSuppressReasoning: true, requestRewriteAllowPrefill: false,
+    spresetAutoCompat: true, pseudoReplyTool: '',
+    summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 20 },
+  }
+  const assembled = core.buildSystemPrompt({
+    card: { id: 'c1', name: '艾莉丝', description: '旅途伙伴', personality: '', scenario: '', firstMessage: '', alternateGreetings: [], tags: [], regexScripts: [], helperScripts: [], initvarData: null, compatSummary: {}, updatedAt: 1 },
+    persona: null, worldbooks: [], writingPreset: preset,
+    binding: { sessionId: 's', enabled: true, cardId: 'c1', writingPresetId: preset.id, personaId: null, worldbookIds: [], worldbookMode: 'keyword', greetingIndex: 0, authorNote: '作者补充：氛围偏温柔', updatedAt: 1 },
+    config: cfg, memory: null, variables: null, recentText: '你好', lastUserMessage: '你好',
+  })
+
+  assert.ok(!assembled.cardSection.includes('<regex order=3>'), 'Clewd <regex> directives must never leak into prompt text')
+  assert.ok(!assembled.cardSection.includes('【扮演模式说明】'), 'RESTRICT_TOOLS_NOTE must be suppressed when requestRewrite + isolation + restrictCodingTools are active')
+  assert.equal(assembled.stLayout.clewdRegexRules?.length, 3)
+  assert.equal(assembled.stLayout.chatSquash?.enabled, true)
+
+  // Plugin author note must be inserted BEFORE trailing assistant prefill (<think>\n)
+  const postSegs = assembled.stLayout.postHistorySegments
+  assert.equal(postSegs[postSegs.length - 1].role, 'assistant')
+  assert.ok(postSegs[postSegs.length - 1].content.includes('<think>'))
+  const noteIdx = postSegs.findIndex((s) => s.content.includes('作者补充：氛围偏温柔'))
+  assert.ok(noteIdx >= 0 && noteIdx < postSegs.length - 1, 'Author note must precede trailing assistant prefill')
+
+  const chatMsgs = [
+    { role: 'system', content: [{ type: 'text', text: 'raw' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一回合输入' }] },
+    { role: 'assistant', source: { kind: 'model', provider: 'gemini', model: 'm' }, content: [{ type: 'text', text: '第一回合回应' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第二回合输入' }] },
+  ]
+
+  // Default: allowAssistantPrefill = false drops trailing synthetic assistant prefill
+  const squashedNoPrefill = core.buildChatSquashRequest(chatMsgs, assembled.stLayout, {
+    provider: 'gemini',
+    model: 'm',
+    allowAssistantPrefill: false,
+  })
+  assert.equal(squashedNoPrefill.changed, true)
+  const fullTextNoPrefill = squashedNoPrefill.messages.map((m) => m.content[0].text).join('\n---\n')
+  assert.ok(squashedNoPrefill.messages.length >= 2, 'squashed_separator_string <|no-trans|> must split squashed prompt into segments')
+  assert.ok(!fullTextNoPrefill.includes('<|no-trans|>'), 'Separator token must be consumed when splitting')
+  assert.ok(!fullTextNoPrefill.includes('Human:'), 'Clewd <regex order=3> Human: -> User: must execute')
+  assert.ok(fullTextNoPrefill.includes('User: 第一回合输入'))
+  assert.ok(fullTextNoPrefill.includes('User: 请继续创作'))
+  assert.ok(!fullTextNoPrefill.includes('<additional_settings>'), 'Clewd regex must strip empty <additional_settings>')
+  assert.ok(!fullTextNoPrefill.includes('<深度2>'), 'Clewd <regex order=4> must strip <深度2>...</深度2>')
+  assert.ok(fullTextNoPrefill.includes('保持紧张感'))
+  assert.notEqual(
+    squashedNoPrefill.messages[squashedNoPrefill.messages.length - 1].role,
+    'assistant',
+    'Trailing assistant prefill must be dropped when allowAssistantPrefill is false',
+  )
+
+  // Opt-in: allowAssistantPrefill = true keeps trailing assistant prefill
+  const squashedWithPrefill = core.buildChatSquashRequest(chatMsgs, assembled.stLayout, {
+    provider: 'gemini',
+    model: 'm',
+    allowAssistantPrefill: true,
+  })
+  const lastMsg = squashedWithPrefill.messages[squashedWithPrefill.messages.length - 1]
+  assert.equal(lastMsg.role, 'assistant')
+  assert.ok(lastMsg.content[0].text.includes('<think>'))
+})
+
+test('v3.3.3 mainstream ST CJK semantic tags & prefill-opened </think> card extraction', () => {
+  const sample = [
+    '这里是预填开启的思考推演内容。</think>',
+    '<正文>',
+    '雨夜的街道泛着霓虹微光。',
+    '</正文>',
+    '<小剧场>猫猫偷偷吃掉了小鱼干。</小剧场>',
+    '<小总结>主角抵达旧城区。</小总结>',
+    '<吐槽>这一段写得真有氛围！</吐槽>',
+    '<状况>',
+    '时间: 深夜 23:40',
+    '地点: 旧城区雨巷',
+    '好感度: 68',
+    '</状况>',
+    '<行动选项>',
+    '1. 推开酒馆木门',
+    '2. 在屋檐下继续观察',
+    '</行动选项>',
+  ].join('\n')
+
+  const extracted = core.extractSemanticTags(sample)
+  assert.equal(extracted.cotBlocks.length, 1, 'Prefill-opened ...思考...</think> must become a CoT card')
+  assert.equal(extracted.cotBlocks[0].body, '这里是预填开启的思考推演内容。')
+  assert.ok(extracted.wrapperTags.includes('<正文>') && extracted.wrapperTags.includes('</正文>'), 'CJK <正文> wrapper tags must match without ASCII \\b bug')
+  assert.ok(extracted.detailsBlocks.some((b) => b.kind === 'theater' && b.body.includes('小鱼干')))
+  assert.ok(extracted.detailsBlocks.some((b) => b.kind === 'summary' && b.body.includes('旧城区')))
+  assert.ok(extracted.commentBlocks.some((b) => b.body.includes('真有氛围')))
+  assert.ok(extracted.silentDirectiveBlocks.some((s) => s.includes('<状况>')))
+  assert.ok(extracted.silentDirectiveBlocks.some((s) => s.includes('<行动选项>')))
+
+  const opts = core.extractInteractiveOptions(sample)
+  assert.deepEqual(opts, ['推开酒馆木门', '在屋檐下继续观察'])
+
+  const status = core.parseStatusFallback(sample)
+  assert.ok(status && status.source === 'yaml')
+  assert.equal(status.fields.length, 3)
+  assert.equal(status.fields[0].key, '时间')
+  assert.deepEqual(status.options, ['推开酒馆木门', '在屋檐下继续观察'])
+})
+
+test('v3.3.4 4-backtick HTML fences, rich <details style> HUD classification, multi-role pre-history, 2.1.9-3 wild <think> strip & MoM/YO tags', async () => {
+  // 1. 4-backtick HTML fence unwraps cleanly (e.g. 三人逆行 v10.0 对话-渲染 v7.1)
+  const fourTick = '````html\n<!DOCTYPE html><html><body><div>ok</div></body></html>\n````'
+  assert.equal(core.detectHtmlDialect(fourTick), 'document')
+  assert.ok(core.unwrapHtmlFence(fourTick).startsWith('<!DOCTYPE html>'))
+  assert.ok(core.extractHtmlDocument(`前缀\n${fourTick}\n后缀`)?.startsWith('<!DOCTYPE html>'))
+
+  // 2. Plain <details> -> 'details', rich inline-styled <details style="..."> -> 'fragment'
+  assert.equal(core.detectHtmlDialect('<details><summary>背景剧情</summary>\n纯文本\n</details>'), 'details')
+  assert.equal(
+    core.detectHtmlDialect('<details style="margin:10px 0;border:1px solid #ccc"><summary style="font-weight:bold">摘要</summary><div style="display:grid">卡片</div></details>'),
+    'fragment',
+  )
+
+  // 3. Multi-role preHistorySegments (`[system, assistant, system]`, e.g. 三人逆行 v10.0) preserved in applyStPromptLayout
+  const layout = {
+    preHistorySystem: 'flat fallback',
+    preHistorySegments: [
+      { role: 'system', content: '致三人写手' },
+      { role: 'assistant', content: '我们接住了这封滚烫的信' },
+      { role: 'system', content: '活人感与角色设定' },
+    ],
+    inChatInjections: [],
+    postHistorySegments: [{ role: 'system', content: '尾部规则' }],
+    isSpresetMeowssiah: false,
+  }
+  const chat = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '开始吧' }] }]
+  const applied = core.applyStPromptLayout(chat, layout, { provider: 'gemini', model: 'm' })
+  assert.equal(applied.messages[0].role, 'system')
+  assert.equal(applied.messages[0].content[0].text, '致三人写手')
+  assert.equal(applied.messages[1].role, 'assistant')
+  assert.equal(applied.messages[1].content[0].text, '我们接住了这封滚烫的信')
+  assert.equal(applied.messages[1].source?.kind, 'model')
+  // System after assistant safely downgrades to user so DeepSeek/pi-ai never rejects mid-history system
+  assert.equal(applied.messages[2].role, 'user')
+  assert.equal(applied.messages[2].content[0].text, '活人感与角色设定')
+
+  // 4. Meowssiah 2.1.9-3 OutputPreprocessing: stray wild <think>...</think> stripped from text block + <!--</think>--> trailer
+  async function* stream219() {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '<think>野生思考</think>' } }
+    yield { type: 'block-start', index: 1, blockType: 'tool-call' }
+    const args = JSON.stringify({ think_nya: '软萌思考喵~', game_content: '<game>正片</game>' })
+    yield { type: 'tool-call-delta', index: 1, id: 'c1', name: 'soliumbra_reply', argumentsDelta: args }
+    yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'c1', name: 'soliumbra_reply', arguments: args } }
+    yield { type: 'finish', reason: { kind: 'tool-calls' } }
+  }
+  const out219 = []
+  for await (const c of core.convertPseudoToolStream(stream219(), 'soliumbra_reply')) out219.push(c)
+  const wildEnd = out219.find((c) => c.type === 'block-end' && c.index === 0)
+  assert.equal(wildEnd.block.text, '', 'Stray wild <think>...</think> must be stripped cleanly')
+  const toolEnd = out219.find((c) => c.type === 'block-end' && c.index === 1)
+  assert.ok(toolEnd.block.text.includes('</think_nya><!--</think>-->'))
+
+  // 5. MoM / 三人逆行 semantic tags (<branches>, <meow_FM>, <aftertalk>, <parallel_world>, <os>)
+  const s10Text = [
+    '<os>内心波动</os>',
+    '<time_format>time: 周五☆雨\nscene: 咖啡馆</time_format>',
+    '<meow_FM>time: 周五☆雨\nplot: 相遇</meow_FM>',
+    '<parallel_world>如果当初没撑伞</parallel_world>',
+    '<aftertalk>双子吐槽时间</aftertalk>',
+    '<branches>\nA. 递过热咖啡\nB. 保持沉默\n</branches>',
+  ].join('\n')
+  const sem = core.extractSemanticTags(s10Text)
+  assert.equal(sem.cotBlocks.length, 1)
+  assert.equal(sem.cotBlocks[0].title, '💭 内心独白')
+  assert.equal(sem.detailsBlocks.length, 3)
+  assert.equal(sem.commentBlocks.length, 1)
+  assert.deepEqual(core.extractInteractiveOptions(s10Text), ['递过热咖啡', '保持沉默'])
+})
