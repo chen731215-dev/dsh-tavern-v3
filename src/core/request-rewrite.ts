@@ -732,10 +732,54 @@ export function buildSpresetContextTool(): PseudoReplyToolSchema {
   }
 }
 
+export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
+
 export interface SpresetBuildOptions {
   provider: string
   model: string
   toolName?: string
+  /** Optional explicit pi-ai `api` string (e.g. `google-generative-ai`) detected from prior replayState. */
+  piReplayApi?: string
+  /** Original unstripped messages (used to auto-detect exact pi-ai `api` from prior assistant replayState). */
+  originalMessages?: RewriteMessageLike[]
+}
+
+const NATIVE_DEEPSEEK_PROVIDER_RE = /^deepseek(?:[-_]|$)/i
+
+function detectPiAiReplayApi(
+  provider: string,
+  model: string,
+  explicitApi?: string,
+  originalMessages?: RewriteMessageLike[],
+): string | undefined {
+  if (!provider || !model || NATIVE_DEEPSEEK_PROVIDER_RE.test(provider)) return undefined
+  if (explicitApi && explicitApi.trim()) return explicitApi.trim()
+
+  if (Array.isArray(originalMessages)) {
+    for (let i = originalMessages.length - 1; i >= 0; i--) {
+      const m = originalMessages[i]
+      if (!m || m.role !== 'assistant' || !isPlainRecord(m.source)) continue
+      const rs = isPlainRecord(m.source.replayState) ? m.source.replayState : null
+      const resp = rs && isPlainRecord(rs.response) ? rs.response : null
+      if (
+        resp &&
+        resp.kind === 'pi-ai' &&
+        resp.provider === provider &&
+        resp.model === model &&
+        typeof resp.api === 'string' &&
+        resp.api.length > 0
+      ) {
+        return resp.api
+      }
+    }
+  }
+
+  // Turn 1 before any model response exists: default Gemini routes to google-generative-ai
+  // so Gemini 2.5 / 3+ thinking models accept synthetic tool calls via skip_thought_signature_validator.
+  if (/gemini/i.test(provider) || /gemini/i.test(model)) {
+    return 'google-generative-ai'
+  }
+  return undefined
 }
 
 export interface SpresetRequestResult {
@@ -761,10 +805,38 @@ export function buildSpresetToolChannelRequest(
   options: SpresetBuildOptions,
 ): SpresetRequestResult {
   const toolName = sanitizeToolName(options.toolName || layout.detectedReplyTool || 'soliumbra_reply')
-  const modelSource = {
+  const provider = options.provider || 'tavern'
+  const model = options.model || 'tavern'
+  const piReplayApi = detectPiAiReplayApi(
+    provider,
+    model,
+    options.piReplayApi,
+    options.originalMessages ?? messages,
+  )
+  const modelSource: Record<string, unknown> = {
     kind: 'model',
-    provider: options.provider || 'tavern',
-    model: options.model || 'tavern',
+    provider,
+    model,
+    ...(piReplayApi
+      ? {
+          replayState: {
+            response: {
+              kind: 'pi-ai',
+              version: 2,
+              api: piReplayApi,
+              provider,
+              model,
+              stopReason: 'toolUse',
+            },
+            blocks: [
+              {
+                type: 'tool-call',
+                thoughtSignature: GEMINI_SKIP_THOUGHT_SIGNATURE,
+              },
+            ],
+          },
+        }
+      : {}),
   }
 
   // Extract ordered chat messages (`user` / `assistant`) from cleaned history.

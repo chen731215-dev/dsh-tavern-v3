@@ -374,6 +374,7 @@ function buildPlan(
       provider,
       model,
       toolName: manualPseudoTool || stLayout.detectedReplyTool || 'soliumbra_reply',
+      originalMessages: rawMessages,
     })
     workingMessages = spreset.messages
     overrides.messages = spreset.messages

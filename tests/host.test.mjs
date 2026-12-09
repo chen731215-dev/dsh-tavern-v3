@@ -1619,3 +1619,69 @@ test('v3.3.4 Host llm-interceptor clamps oversized preset maxTokens (e.g. 65535)
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('v3.3.5 Host fresh install defaults: request rewrite & worldbookScanUserOnly active out-of-the-box without config.json', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    let seenRequest = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return {
+            config,
+            stream(request) {
+              seenRequest = request
+              return (async function* () {
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              })()
+            },
+          }
+        },
+      },
+    }
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    // Verify fresh install (no config.json written) defaults
+    const cfg = host.libraryStore.getConfig()
+    assert.equal(cfg.experimentalRequestRewrite, true, 'experimentalRequestRewrite must default to true on fresh install')
+    assert.equal(cfg.worldbookScanUserOnly, true, 'worldbookScanUserOnly must default to true to prevent Turn 2 lore floods')
+
+    const preset = host.libraryStore.savePreset({
+      id: 'wp-meow-fresh',
+      name: 'Meowssiah-2.1.9-3',
+      modules: [{ id: 'm1', name: 'init', content: '小猫之神规则', enabled: true, role: 'system', order: 0 }],
+      spresetMeta: { hasFinalRequestProcessing: true, replyToolName: 'soliumbra_reply', suppressNativeReasoning: true },
+      updatedAt: Date.now(),
+    })
+    host.sessionStore.saveBinding('s-fresh', {
+      enabled: true, cardId: null, writingPresetId: preset.id, personaId: null, worldbookIds: [], greetingIndex: 0, authorNote: '', worldbookMode: 'keyword',
+    })
+
+    const req = {
+      provider: 'gemini',
+      model: 'pg-gemini-4-neon',
+      sessionId: 's-fresh',
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'raw' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一句' }] },
+      ],
+    }
+    for await (const _ of llmListener(req, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {}
+
+    assert.ok(seenRequest, 'Fresh install MUST auto-activate SPreset tool-channel without manual config save')
+    assert.deepEqual(seenRequest.tools.map((t) => t.name), ['soliumbra_reply', 'context'])
+    assert.equal(seenRequest.messages[2].source.replayState.blocks[0].thoughtSignature, 'skip_thought_signature_validator')
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

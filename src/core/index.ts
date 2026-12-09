@@ -1,6 +1,7 @@
 export * from './types'
 export * from './api-contract'
 export * from './macro-engine'
+export * from './ejs-template'
 export * from './regex-engine'
 export * from './worldbook'
 export * from './preset-converter'

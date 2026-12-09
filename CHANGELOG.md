@@ -2,6 +2,19 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.3.5 — 实机日志定位修复：开箱启用请求期改写、常驻世界书防顶掉、ST EJS 解析与 Gemini `thoughtSignature` 注入（2026-12-09）
+
+针对真机运行日志（`session-aa7f052a` / `session-3a342202`）中定位出的 4 个根因，做彻底底层修复，让新装/升级后的手机端与桌面端开箱即用：
+
+- **开箱自动启用请求期改写与防反触发默认项**（[library-store.ts](src/storage/library-store.ts)）：
+  - 全新安装或尚未生成 `library/config.json` 时，`experimentalRequestRewrite` 与 `worldbookScanUserOnly` 默认改为 `true`（仅作用于已开启酒馆模式的会话，普通编程会话完全零影响，仍可在设置面板随时手动关闭）。导入 `Meowssiah` / `Kemini Aether` 等 `SPreset` 预设后，无需先手点保存配置即可直接激活 `spreset-channel(soliumbra_reply)`、历史 `<think_nya>` 清洗、`promptOnly` 正则与原生思考压低。
+- **修复第 2 轮世界书洗牌顶掉常驻条目的致命 Bug**（[worldbook.ts](src/core/worldbook.ts)）：
+  - `selectWorldbookEntries()` 此前将 `constant`（蓝灯常驻）与 `keyword`（绿灯关键词触发）混在一起按 `order` 排序截断 `maxEntries`，导致第 2 轮命中的低 `order` 关键词条目把第 1 轮的常驻总纲/世界观顶出窗口、造成顶部 `system` 被整体重写暴涨。现改为**常驻条目严格优先保留**，关键词命中仅填充剩余配额，彻底消除第 2 轮世界书洗牌。
+- **新增零 `eval` 的 SillyTavern EJS 模板解析器**（[ejs-template.ts](src/core/ejs-template.ts)、[prompt-builder.ts](src/core/prompt-builder.ts)）：
+  - 纯手写递归下降求值器（零 `eval` / 零 `new Function`，安全审计 0 违规），原生解析角色卡世界书（如 `*_分阶段人设`）中的 `<%_ ... _%>`、`<%= ... %>`、`<%- ... %>`、`<%# ... %>`、`getvar(...)`、`getwi(...)`、`setvar(...)`、`hasvar(...)` 与 `if / else if / else` 分支，不再把原始 EJS 脚本泄漏给模型，且仅注入当前好感/进度对应的单阶段人设。
+- **为 Gemini / `dsh-llm-pi-ai` 合成工具调用注入 `thoughtSignature`**（[request-rewrite.ts](src/core/request-rewrite.ts)、[llm-interceptor.ts](src/host/llm-interceptor.ts)）：
+  - 对齐 DSH `dsh-llm-pi-ai` `replayedAssistant()` 与 Google Gemini 2.5/3+ 协议：在非 DeepSeek 原生路由的合成 `assistant(tool-call)` 消息（`context` / `soliumbra_reply`）上附带合法 `pi-ai` v2 `replayState`，自动注入 `thoughtSignature: 'skip_thought_signature_validator'`（优先继承历史消息的真实 `api`，首轮 Gemini 路由默认 `google-generative-ai`），避免思考型 Gemini 反代因缺少签名报 400 或拒绝调用工具；原生 DeepSeek 路由保持不附带该字段。
+
 ## 3.3.4 — 兼容「三人逆行 v10.0」与「Meowssiah 2.1.9-3」最新特性与前端美化修复（2026-12-09）
 
 深度审计并适配最新版的「三人逆行 v10.0」与「小猫之神 Meowssiah 2.1.9-3」预设，修复 5 项真实运行与前端渲染兼容缺陷：

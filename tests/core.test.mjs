@@ -1411,3 +1411,163 @@ test('v3.3.4 4-backtick HTML fences, rich <details style> HUD classification, mu
   assert.equal(sem.commentBlocks.length, 1)
   assert.deepEqual(core.extractInteractiveOptions(s10Text), ['递过热咖啡', '保持沉默'])
 })
+
+test('v3.3.5 worldbook constant protection: Turn 2 keyword hits NEVER evict Turn 1 constant entries', () => {
+  const wb = {
+    id: 'wb-const-guard',
+    name: '角色卡世界书',
+    enabled: true,
+    triggerMode: 'keyword',
+    source: 'embedded',
+    entries: [
+      // 10 constant entries with higher order numbers (50..59)
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `c-${i}`,
+        name: `常驻总纲_${i}`,
+        keys: [],
+        content: `核心设定_${i}`,
+        enabled: true,
+        constant: true,
+        position: 'before',
+        order: 50 + i,
+      })),
+      // 8 keyword entries with LOWER order numbers (1..8) that would previously evict constant entries!
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `k-${i}`,
+        name: `三月七_语料_${i}`,
+        keys: ['三月七'],
+        content: `三月七大段档案_${i}`,
+        enabled: true,
+        constant: false,
+        position: 'before',
+        order: 1 + i,
+      })),
+    ],
+    updatedAt: 1,
+  }
+
+  const res = core.selectWorldbookEntries([wb], '刚才提到了三月七', 'keyword', 48000, { maxEntries: 12 })
+  assert.equal(res.matchedNames.length, 12)
+  for (let i = 0; i < 10; i++) {
+    assert.ok(
+      res.matchedNames.includes(`常驻总纲_${i}`),
+      `Constant entry 常驻总纲_${i} MUST NOT be evicted by lower-order keyword hits`,
+    )
+  }
+  // Remaining 2 slots filled by lowest-order keyword entries
+  assert.ok(res.matchedNames.includes('三月七_语料_0'))
+  assert.ok(res.matchedNames.includes('三月七_语料_1'))
+  assert.ok(!res.matchedNames.includes('三月七_语料_2'))
+})
+
+test('v3.3.5 zero-eval ST EJS evaluator: resolves getvar(), getwi(), and staged if/else without leaking <%_ ... _%>', () => {
+  const wb = {
+    id: 'wb-ejs',
+    name: '翁法罗斯世界书',
+    enabled: true,
+    triggerMode: 'keyword',
+    source: 'embedded',
+    entries: [
+      {
+        id: 'e-stage',
+        name: '昔涟_分阶段人设',
+        keys: [],
+        content: [
+          '<%_ const aff = getvar("stat_data.昔涟.好感度") ?? 0; _%>',
+          '<%_ if (aff >= 60) { _%>',
+          '<%- getwi(null, "昔涟_亲密阶段") %>',
+          '<%_ } else if (aff >= 20) { _%>',
+          '当前阶段：熟悉（好感=<%= aff %>）',
+          '<%_ } else { _%>',
+          '当前阶段：初识',
+          '<%_ } _%>',
+        ].join('\n'),
+        enabled: true,
+        constant: true,
+        position: 'before',
+        order: 10,
+      },
+      {
+        id: 'e-intimate',
+        name: '昔涟_亲密阶段',
+        keys: ['__never_direct__'],
+        content: '已进入亲密信赖阶段（由 getwi 动态拉取）。',
+        enabled: true,
+        constant: false,
+        position: 'before',
+        order: 20,
+      },
+    ],
+    updatedAt: 1,
+  }
+
+  const outLow = core.evaluateEjsTemplate(wb.entries[0].content, {
+    variables: { 昔涟: { 好感度: 35 } },
+    worldbooks: [wb],
+  })
+  assert.ok(!outLow.includes('<%'), 'No raw EJS tags may survive evaluation')
+  assert.ok(outLow.includes('当前阶段：熟悉（好感=35）'))
+  assert.ok(!outLow.includes('亲密信赖阶段'))
+  assert.ok(!outLow.includes('初识'))
+
+  const outHigh = core.evaluateEjsTemplate(wb.entries[0].content, {
+    variables: { stat_data: { 昔涟: { 好感度: 85 } } },
+    worldbooks: [wb],
+  })
+  assert.ok(!outHigh.includes('<%'))
+  assert.ok(outHigh.includes('已进入亲密信赖阶段（由 getwi 动态拉取）。'))
+})
+
+test('v3.3.5 Gemini thoughtSignature replayState on SPreset synthetic tool calls (omitted on native DeepSeek)', () => {
+  const layout = {
+    preHistorySystem: '世界设定',
+    inChatInjections: [],
+    postHistorySegments: [{ role: 'system', content: '格式要求' }],
+    isSpresetMeowssiah: true,
+    detectedReplyTool: 'soliumbra_reply',
+  }
+  const chat = [{ role: 'user', content: [{ type: 'text', text: '开场输入' }] }]
+
+  // 1. Gemini Turn 1 -> injects pi-ai v2 replayState with skip_thought_signature_validator
+  const gemReq = core.buildSpresetToolChannelRequest(chat, layout, {
+    provider: 'custom-gemini',
+    model: 'pg-gemini-4-neon',
+  })
+  const synthToolCalls = gemReq.messages.filter((m) => m.role === 'assistant')
+  assert.ok(synthToolCalls.length >= 2)
+  for (const m of synthToolCalls) {
+    assert.equal(m.source.replayState.response.kind, 'pi-ai')
+    assert.equal(m.source.replayState.response.version, 2)
+    assert.equal(m.source.replayState.response.api, 'google-generative-ai')
+    assert.equal(m.source.replayState.blocks[0].thoughtSignature, 'skip_thought_signature_validator')
+  }
+
+  // 2. Inherits exact pi-ai `api` (e.g. google-vertex) from prior assistant replayState
+  const chatWithVertex = [
+    ...chat,
+    {
+      role: 'assistant',
+      source: {
+        kind: 'model',
+        provider: 'my-vertex',
+        model: 'pg-gemini-4-neon',
+        replayState: { response: { kind: 'pi-ai', version: 2, api: 'google-vertex', provider: 'my-vertex', model: 'pg-gemini-4-neon', stopReason: 'stop' }, blocks: [{ type: 'text' }] },
+      },
+      content: [{ type: 'text', text: '<game>第一轮</game>' }],
+    },
+    { role: 'user', content: [{ type: 'text', text: '第二轮' }] },
+  ]
+  const vertexReq = core.buildSpresetToolChannelRequest(chatWithVertex, layout, {
+    provider: 'my-vertex',
+    model: 'pg-gemini-4-neon',
+    originalMessages: chatWithVertex,
+  })
+  assert.equal(vertexReq.messages[2].source.replayState.response.api, 'google-vertex')
+
+  // 3. Native DeepSeek route -> MUST NOT attach pi-ai replayState
+  const dsReq = core.buildSpresetToolChannelRequest(chat, layout, {
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+  })
+  assert.equal(dsReq.messages[2].source.replayState, undefined)
+})

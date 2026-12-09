@@ -23,6 +23,7 @@ import type {
   WritingPreset,
 } from './types'
 import { expandMacros, sanitizeModelOutput, sanitizePromptText, type MacroContext } from './macro-engine'
+import { evaluateEjsTemplate, type EjsEvalContext } from './ejs-template'
 import {
   buildWorldbookHaystack,
   extractClewdRegexRules,
@@ -133,24 +134,33 @@ function buildPersonaBlock(persona: PlayerPersona | null, macros: MacroContext):
   return desc ? `# ${header}\n${desc}` : `# ${header}`
 }
 
-function buildCardBlock(card: CharacterCard | null, macros: MacroContext): string {
+function buildCardBlock(
+  card: CharacterCard | null,
+  macros: MacroContext,
+  ejsCtx: EjsEvalContext,
+): string {
   if (!card) return ''
+  const render = (raw: string) => expandMacros(evaluateEjsTemplate(raw, ejsCtx), macros).trim()
   const parts: string[] = [`# 角色卡：${card.name}`]
   if (card.description.trim()) {
-    parts.push(`## 角色设定\n${expandMacros(card.description, macros).trim()}`)
+    const t = render(card.description)
+    if (t) parts.push(`## 角色设定\n${t}`)
   }
   if (card.personality.trim()) {
-    parts.push(`## 性格特征\n${expandMacros(card.personality, macros).trim()}`)
+    const t = render(card.personality)
+    if (t) parts.push(`## 性格特征\n${t}`)
   }
   if (card.scenario.trim()) {
-    parts.push(`## 场景背景\n${expandMacros(card.scenario, macros).trim()}`)
+    const t = render(card.scenario)
+    if (t) parts.push(`## 场景背景\n${t}`)
   }
   if (card.systemPrompt?.trim()) {
-    parts.push(`## 卡自带系统说明\n${expandMacros(card.systemPrompt, macros).trim()}`)
+    const t = render(card.systemPrompt)
+    if (t) parts.push(`## 卡自带系统说明\n${t}`)
   }
   if (card.firstMessage.trim()) {
-    const sample = expandMacros(card.firstMessage, macros).trim().slice(0, 1200)
-    parts.push(`## 语气与文风参考（勿直接复述）\n${sample}`)
+    const sample = render(card.firstMessage).slice(0, 1200)
+    if (sample) parts.push(`## 语气与文风参考（勿直接复述）\n${sample}`)
   }
   return parts.join('\n\n')
 }
@@ -359,24 +369,42 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     48000,
     scanOptions,
   )
+  const ejsCtx: EjsEvalContext = {
+    variables: input.variables,
+    macroVars: macros.vars,
+    worldbooks: input.worldbooks,
+    charName: macros.char,
+    userName: macros.user,
+  }
+  const renderCardOrLore = (raw: string): string =>
+    expandMacros(evaluateEjsTemplate(raw, ejsCtx), macros).trim()
+
   const wbBeforeText = wbResult.beforeEntries
-    .map((e) => `### ${e.name}\n${expandMacros(e.content, macros).trim()}`)
+    .map((e) => {
+      const body = renderCardOrLore(e.content)
+      return body ? `### ${e.name}\n${body}` : ''
+    })
+    .filter(Boolean)
     .join('\n\n')
   const wbAfterText = wbResult.afterEntries
-    .map((e) => `### ${e.name}\n${expandMacros(e.content, macros).trim()}`)
+    .map((e) => {
+      const body = renderCardOrLore(e.content)
+      return body ? `### ${e.name}\n${body}` : ''
+    })
+    .filter(Boolean)
     .join('\n\n')
   const wbCombinedChars = wbBeforeText.length + wbAfterText.length
 
   // 3. Remaining blocks (single deterministic system-prompt assembly)
-  const cardText = buildCardBlock(input.card, macros)
+  const cardText = buildCardBlock(input.card, macros, ejsCtx)
   const cardDescText = input.card?.description.trim()
-    ? expandMacros(input.card.description, macros).trim()
+    ? renderCardOrLore(input.card.description)
     : ''
   const cardPersonalityText = input.card?.personality.trim()
-    ? expandMacros(input.card.personality, macros).trim()
+    ? renderCardOrLore(input.card.personality)
     : ''
   const cardScenarioText = input.card?.scenario.trim()
-    ? expandMacros(input.card.scenario, macros).trim()
+    ? renderCardOrLore(input.card.scenario)
     : ''
   const personaText = buildPersonaBlock(input.persona, macros)
   const styleText = buildStyleBlock(input.config, macros, input.isZeroToolPreset, spresetAutoActive)
@@ -386,10 +414,10 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
       ? `# 当前会话变量状态（请保持数值与设定一致）\n\`\`\`yaml\n${formatVariablesCompact(input.variables)}\n\`\`\``
       : ''
   const authorNoteText = input.binding.authorNote.trim()
-    ? `# 当前场景作者注释\n${expandMacros(input.binding.authorNote, macros).trim()}`
+    ? `# 当前场景作者注释\n${renderCardOrLore(input.binding.authorNote)}`
     : ''
   const postHistoryText = input.card?.postHistoryInstructions?.trim()
-    ? expandMacros(input.card.postHistoryInstructions, macros).trim()
+    ? renderCardOrLore(input.card.postHistoryInstructions)
     : ''
 
   // 4. Assemble segments using ST-native slotOrder (if present), implicit char//char wrapper, or clean fallback

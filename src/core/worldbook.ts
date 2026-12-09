@@ -408,7 +408,8 @@ export function selectWorldbookEntries(
   const maxEntries = Number.isFinite(options.maxEntries)
     ? Math.max(0, Math.round(options.maxEntries as number))
     : DEFAULT_MAX_ENTRIES
-  const matched: WorldbookEntry[] = []
+  const constantMatched: WorldbookEntry[] = []
+  const keywordMatched: WorldbookEntry[] = []
 
   for (const book of books) {
     if (!book || !book.enabled) continue
@@ -422,30 +423,38 @@ export function selectWorldbookEntries(
       // Skip hidden [initvar] schema-only entries from raw prompt dump
       if (/^\[initvar\]/i.test(entry.name.trim())) continue
 
-      let hit = false
       if (effectiveMode === 'full' || entry.constant) {
-        hit = true
+        constantMatched.push(entry)
       } else if (entry.keys.length > 0 && haystack.length > 0) {
         const primaryHit = entry.keys.some((kw) => kw && haystack.includes(kw.toLowerCase()))
         if (primaryHit) {
           if (entry.selective && entry.secondaryKeys && entry.secondaryKeys.length > 0) {
-            hit = entry.secondaryKeys.some((kw) => kw && haystack.includes(kw.toLowerCase()))
+            if (entry.secondaryKeys.some((kw) => kw && haystack.includes(kw.toLowerCase()))) {
+              keywordMatched.push(entry)
+            }
           } else {
-            hit = true
+            keywordMatched.push(entry)
           }
         }
       }
-
-      if (hit) matched.push(entry)
     }
   }
 
-  // Sort by order ascending (stable)
-  matched.sort((a, b) => a.order - b.order)
+  // Sort each group by order ascending (stable)
+  constantMatched.sort((a, b) => a.order - b.order)
+  keywordMatched.sort((a, b) => a.order - b.order)
 
-  // Cap the per-request entry count before the character budget: an over-eager match
-  // storm is what makes the model refuse on the second turn.
-  const capped = maxEntries > 0 ? matched.slice(0, maxEntries) : matched
+  // Cap per-request entry count while STRICTLY protecting constant (blue-light) entries:
+  // keyword hits on Turn 2+ must NEVER evict Turn 1's constant entries and break prefix continuity!
+  let capped: WorldbookEntry[]
+  if (maxEntries > 0) {
+    const keptConstant = constantMatched.slice(0, maxEntries)
+    const remainingSlots = Math.max(0, maxEntries - keptConstant.length)
+    const keptKeyword = remainingSlots > 0 ? keywordMatched.slice(0, remainingSlots) : []
+    capped = [...keptConstant, ...keptKeyword].sort((a, b) => a.order - b.order)
+  } else {
+    capped = [...constantMatched, ...keywordMatched].sort((a, b) => a.order - b.order)
+  }
 
   const beforeEntries: WorldbookEntry[] = []
   const afterEntries: WorldbookEntry[] = []
