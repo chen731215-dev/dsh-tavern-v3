@@ -206,3 +206,12 @@ export function IconAlert({ size = 16, ...rest }: IconProps) {
     </svg>
   )
 }
+
+export function IconBook({ size = 16, ...rest }: IconProps) {
+  return (
+    <svg {...base(size, rest)}>
+      <path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H12v17H4.5A2.5 2.5 0 0 0 2 22.5v-17z" />
+      <path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H12v17h7.5a2.5 2.5 0 0 1 2.5 2.5v-17z" />
+    </svg>
+  )
+}

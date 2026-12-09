@@ -10,7 +10,7 @@ import type { BootstrapPayload, SessionDetailResponse } from '../core/api-contra
 import { api } from './api'
 import type { ToastItem } from './components/ui'
 
-export type WorkspaceTabId = 'cards' | 'worldbooks' | 'presets' | 'personas' | 'rules'
+export type WorkspaceTabId = 'cards' | 'worldbooks' | 'presets' | 'personas' | 'rules' | 'guide'
 export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'integration'
 
 export interface DshInputActionsLike {

@@ -1,82 +1,58 @@
-# dsh-tavern (v3.0.0 · All-in-One)
+# dsh-tavern (v3.3.5 · All-in-One)
 
-**DeepSeek Harness 三合一酒馆插件** — 将原 `dsh-tavern`、`dsh-muv-engine` 与 `dsh-muv-table` 三个插件彻底重构并合而为一，采用清晰的 4 层 TypeScript + React 模块架构，全面遵循 DSH `0.2.2-rc.5` 原生扩展规范。
+**DeepSeek Harness 三合一酒馆插件** — 将原 `dsh-tavern`、`dsh-muv-engine` 与 `dsh-muv-table` 彻底重构并合而为一，采用清晰的 4 层 TypeScript + React 架构，全面兼容 DeepSeek Harness `>=0.2.2-rc.1` / `0.2.3`（桌面端、网页端与手机端 `dsh-go` 原生面板）。
 
-> **三合一说明**：状态栏/HUD 渲染（原 `dsh-muv-engine`）与 MUV/ERA 变量表格（原 `dsh-muv-table`）已全部内建。安装本包后**不需要**再安装这两个插件；它们的旧版本已在 npm 标记为归档并指向 v3。
+> **三合一说明**：状态栏/HUD 沙盒渲染（原 `dsh-muv-engine`）与 MUV/ERA 变量表格（原 `dsh-muv-table`）已全部内建，安装本包后**不再需要**安装旧伴生插件。
 >
-> **v2 归档**：`chen731215-dev/dsh-tavern-v2` 仓库与 `dsh-tavern@2.x` 线已封档，仅保留历史版本，后续只维护 v3。
+> **v2 归档**：`chen731215-dev/dsh-tavern-v2` 与 `dsh-tavern@2.x` 已封档，后续仅维护 v3。
 >
-> 文档：[使用指南](./TUTORIAL.md) · [更新日志](./CHANGELOG.md) · [工程规范](./AGENTS.md)
+> 文档：[完整使用说明](./TUTORIAL.md) · [dsh-go 原生适配说明](./DSHGO.md) · [更新日志](./CHANGELOG.md) · [工程规范](./AGENTS.md)
+
+## 核心特性（v3.3.5）
+
+- **主流 SillyTavern 预设全兼容**：
+  - **Meowssiah（小猫之神 2.1.7 / 2.1.9-3）**：自动识别 `SPreset` 工具流通道（`context` + `soliumbra_reply`）、自动压低原生思考强度、Gemini / `pi-ai` 合成工具调用注入 `thoughtSignature: "skip_thought_signature_validator"`、野生 `<think>` 剥除与截断流部分 JSON 恢复。
+  - **Kemini Aether（3.72）**：原生支持 `SPreset.ChatSquash` + `parse_clewd` `<regex order=N>` 引擎 + `<|no-trans|>` 分段 + 显式正则 flags 保真 + 可选末尾助手预填开关。
+  - **三人逆行（v10.0）与多角色预设**：保留历史前多角色握手结构、支持 4 反引号 ```` ````html ```` 皮肤解包、YO 富样式 `<details style="...">` 沙盒渲染与 MoM/中文语义标签兜底卡片。
+- **开箱防第 2 轮暴增与提示词隔离**：
+  - 默认开启**酒馆模式提示词隔离**（彻底清空编程身份、`deployment:persona-*`、运行时上下文与 `AGENTS.md`）与**请求期改写**（未绑定酒馆的普通编程会话零干扰）。
+  - 世界书扫描窗口默认**仅扫描用户输入**且**蓝灯常驻条目严格优先**（关键词命中绝不顶掉常驻总纲）；内置零 `eval` 的 ST EJS 模板解析器（原生支持 `*_分阶段人设` 中的 `<%_ getvar(...) getwi(...) _%>` 与条件分支）。
+- **三层清晰作用域 & 手机端 `dsh-go` 原生适配**：
+  - 全局素材库（左侧栏「酒馆」工作台，含内置「使用说明」页签）+ 单会话绑定（顶栏「酒馆」胶囊）+ 实时状态栏/变量表（右侧边栏「酒馆状态」）。
+  - 内建 `dsh-go` NA v1 适配层（状态条 + 4 个可折叠原生面板 + 快捷胶囊 + 长按提取变量/存入记忆），在非 `dsh-go` 宿主上自动休眠。
 
 ## 安装
 
-- **图形界面（推荐）**：DSH → 设置 → 插件 → 添加插件，搜索 `dsh-tavern` 并安装。
-- **命令行**：在 DSH 的插件管理中按包名 `dsh-tavern` 安装（具体子命令以当前 DSH 版本 `dsh plugin --help` 为准）。
+- **桌面端 / 网页端**：
+  - 图形界面：DSH → 设置 → 插件 → 添加插件，搜索 `dsh-tavern` 安装。
+  - 命令行：`dsh plugin --profile desktop add dsh-tavern` 或 `dsh plugin --profile web add dsh-tavern`。
+- **手机端 `dsh-go`**：
+  - 在 App 插件市场切到 **「全部」** 分区搜索 `dsh-tavern` 安装；或在 App 内置终端执行 `dsh plugin --profile web add dsh-tavern@latest`。
 
-安装后**重启 DSH**，左侧边栏会出现「酒馆」入口。
-
-## 快速开始
-
-1. 左侧边栏「酒馆」→ 工作台，导入角色卡（ST `.png` / `.json`）。
-2. （可选）导入世界书、写作预设、玩家人设。
-3. 打开一个聊天，点顶栏「酒馆」胶囊，为本会话绑定素材。
-4. 正常对话；右侧边栏「酒馆状态」实时查看变量、本轮差异与记忆。
-
-未绑定的普通编程会话**零注入、零界面装饰**。完整说明见 [TUTORIAL.md](./TUTORIAL.md)。
-
-## 为什么重构为三合一（v3.0.0）
-
-旧架构拆分在三个仓库中，存在以下结构性痛点：
-- **10 个并发 DOM 观察器与 4 套正则/渲染管线相互争抢**：状态栏叠两层、重渲染死循环、思维链被误美化。
-- **3 套预设/会话决议口径**：角色卡与状态栏频繁“串台”。
-- **概念不清、入口分散**：面板混杂“DSH Agent 预设”与“写作预设”、遗留大量死开关，且分散在设置页、酒馆按钮、MUV 表格按钮和两个独立 HTML 页面中。
-- **宿主 CSS 污染**：旧 `dsh-muv-engine` 注入的 `!important` 全局样式会破坏 DSH 侧边栏图标与面板定位。
-- **单文件巨石难维护**：旧客户端 bundle 达 13,000+ 行 ES5 字符串拼接，难以审查与迭代。
-
-**v3.0.0 彻底解决上述问题：**
-- **一个包、一套引擎、一个观察器、一个沙盒**：零跨包依赖，零 DOM 战争，零宿主 CSS 污染。
-- **三层清晰作用域**：
-  1. **全局资源库**（左侧栏「酒馆」工作台）：角色卡、世界书、写作预设、玩家人设、全局/显示正则。
-  2. **当前会话装配**（对话顶栏「酒馆胶囊」）：单会话独立开关与绑定；未启用的普通编程会话**零提示词注入、零 DOM 干预**。
-  3. **实时状态栏与变量表**（DSH 原生右侧边栏「酒馆状态」）：实时查看与编辑 MUV/ERA 变量树、本轮变化 `before → after` 差异、楼层快照回溯、开场白切换与记忆总结。
-- **兼容旧版数据**：支持从旧版 `~/.dsh/.agent-presets/` 与 `global-regex.json` 一键只读迁移，不破坏任何旧文件。
+安装或升级后请**完全重启 DSH**（手机端在「引擎」页点 **「重启内核」**）。完整教程见 [TUTORIAL.md](./TUTORIAL.md) 或直接在工作台点击 **「使用说明」** 页签。
 
 ## 架构分层
 
 ```
 src/
 ├── core/        纯领域引擎（零 Node FS / 零 DOM，100% 纯函数可单测）
-│   ├── types.ts            统一领域模型
+│   ├── types.ts            统一领域模型与 SPreset/ChatSquash 类型
 │   ├── api-contract.ts     Host 与 Client 共享的强类型 HTTP 契约
 │   ├── card-parser.ts      统一 PNG (tEXt/zTXt/iTXt, ccv3/chara) + JSON 卡解析与导出
-│   ├── worldbook.ts        世界书 v2 规范化与常驻/关键词触发选择
-│   ├── preset-converter.ts SillyTavern Chat Completion 预设 → 写作预设转换
-│   ├── macro-engine.ts     {{persona}}/{{user}}/{{char}}/{[roll/random/pick]} 与提示词转义
-│   ├── regex-engine.ts     唯一 ST 正则引擎（函数式 replace，无 64KB 截断）与渲染方言判定
+│   ├── worldbook.ts        世界书规范化、常驻优先防暴增扫描与 Clewd 指令提取
+│   ├── ejs-template.ts     零 eval 的 ST-Prompt-Template / TavernHelper EJS 求值器
+│   ├── preset-converter.ts ST 预设保真转换与 SPreset/采样/正则元数据提取
+│   ├── macro-engine.ts     ST 顺序宏与 MUV 交互宏求值器
+│   ├── regex-engine.ts     唯一 ST 正则引擎（函数式 replace、保留 flags、支持多反引号）
 │   ├── var-engine.ts       统一变量引擎（initvar + ERA + _.set/_.add + RFC-6902 JSONPatch）
-│   ├── status-fallback.ts  无皮肤卡 5 级状态栏文本兜底与选项提取
-│   └── prompt-builder.ts   唯一系统提示词组装器与 token 统计
+│   ├── semantic-tags.ts    主流中英文 ST 语义标签与预填 </think> 提取器
+│   ├── status-fallback.ts  无皮肤卡 5 级状态栏文本兜底与交互选项提取
+│   ├── request-rewrite.ts  历史清洗、ST 历史前后拆分、SPreset 工具流/ChatSquash 与流折叠
+│   ├── prompt-builder.ts   唯一系统提示词组装器与结构化 StPromptLayout 输出
+│   └── dshgo/              dsh-go 原生 NA v1 纯函数视图层
 ├── storage/     统一磁盘存储与旧版迁移（原子写入，绝不改写 DSH 会话日志）
-│   ├── paths.ts            DSH_HOME 解析 + 自我定位 profile 目录
-│   ├── library-store.ts    全局共享资源库 + 旧版 v2 只读迁移
-│   ├── session-store.ts    单会话隔离存储（绑定 / 持久化变量与快照 / 记忆）
-│   ├── session-log-reader.ts 只读 DSH 多帧 zstd 会话日志读取器
-│   └── preset-bridge.ts    DSH「酒馆模式」Agent 预设声明桥（patch 受管块）
-├── host/        极薄 Cordis 宿主插件
-│   ├── index.ts            Cordis 插件装配入口
-│   ├── session-resolver.ts 唯一权威会话与预设决议（兼容 DSH 0.2.2-rc.5 快照）
-│   ├── prompt-hooks.ts     tavern:core + tavern:nsfw 段与 promptOnly 钩子（安全壳隔离）
-│   ├── summary-service.ts  基于原生 fetch 的记忆总结服务与写边界净化
-│   ├── dsh-connections.ts  读取 DSH 已保存提供商配置（密钥不外泄）
-│   └── routes.ts           单一 /api/tavern/ 前缀路由分发器
-└── client/      DSH 原生 React 18 TSX 前端（仅使用 --dsw-alias-* 语义令牌）
-    ├── index.tsx           极薄入口：按 slot 逐个安全挂载与卸载清理
-    ├── api.ts / store.ts   强类型 API 与 useSyncExternalStore 响应式状态
-    ├── styles/tavern.css   完全隔离在 .tv3-* 命名空间，零 !important
-    ├── components/         轻量原生风格控件与描边图标
-    ├── workspace/          左侧栏全屏工作台（角色卡 / 世界书 / 写作预设 / 人设 / 正则与设置）
-    ├── session/            顶栏胶囊弹窗 + 空白会话启动卡片 + 原生右侧边栏状态页签
-    └── renderer/           单一消息观察器 + 显示管线 + 安全沙盒 HUD（无 allow-same-origin）
+├── host/        Cordis 宿主插件（prompt-hooks / llm-interceptor / summary-service / dshgo / routes）
+└── client/      DSH 原生 React 18 TSX 前端（工作台 + 使用说明 + 会话面板 + 单一观察器 + 沙盒 HUD）
 ```
 
 ## 开发与验证
@@ -85,7 +61,7 @@ src/
 pnpm install
 npm run typecheck   # TypeScript 严格类型检查
 npm run build       # 构建 lib/index.js 与 lib/client.js，并运行安全门禁校验
-npm test            # 运行全部单元测试与集成测试
+npm test            # 运行全部单元测试与集成测试（79 项）
 npm run check       # 一键执行 typecheck + build + test
 ```
 

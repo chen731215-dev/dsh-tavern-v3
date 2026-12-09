@@ -5,6 +5,7 @@
 import { useState } from 'react'
 import { api } from '../api'
 import {
+  IconBook,
   IconCard,
   IconChevron,
   IconExternal,
@@ -18,6 +19,7 @@ import {
 import { Badge, Button, PillTabs, Toggle } from '../components/ui'
 import { tavernStore, useBootstrap, useTavernStore, type WorkspaceTabId } from '../store'
 import { CardsTab } from './CardsTab'
+import { GuideTab } from './GuideTab'
 import { PersonasTab } from './PersonasTab'
 import { PromptsTab } from './PromptsTab'
 import { RulesAndSettingsTab } from './RulesAndSettingsTab'
@@ -145,6 +147,11 @@ export function TavernWorkspace() {
               label: '正则与设置',
               icon: <IconSliders size={14} />,
             },
+            {
+              id: 'guide',
+              label: '使用说明',
+              icon: <IconBook size={14} />,
+            },
           ]}
         />
       </div>
@@ -235,6 +242,7 @@ export function TavernWorkspace() {
             {activeTab === 'presets' && <PromptsTab />}
             {activeTab === 'personas' && <PersonasTab />}
             {activeTab === 'rules' && <RulesAndSettingsTab />}
+            {activeTab === 'guide' && <GuideTab />}
           </>
         )}
       </div>

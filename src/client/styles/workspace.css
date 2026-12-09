@@ -364,8 +364,20 @@ html[data-platform='darwin'] .tv3-workspace {
   gap: 4px;
 }
 
+.tv3-mod-inline-reader {
+  padding: 12px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.16));
+  background: var(--dsw-alias-bg-base, transparent);
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--dsw-alias-label-primary, #1f2328);
+  cursor: text;
+}
+
 .tv3-mod-item {
   position: relative;
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
   gap: 8px;

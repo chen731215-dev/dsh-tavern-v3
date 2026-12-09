@@ -135,7 +135,7 @@ export function PromptsTab() {
       const copy = JSON.parse(JSON.stringify(selectedPreset)) as WritingPreset
       setDraft(copy)
       setDirty(false)
-      setActiveModId(copy.modules[0]?.id ?? null)
+      setActiveModId(null)
       setModSearch('')
       setModFilter('all')
       setViewMode('read')
@@ -400,8 +400,9 @@ export function PromptsTab() {
       return m.name.toLowerCase().includes(q) || m.content.toLowerCase().includes(q)
     })
 
-    const activeMod =
-      draft.modules.find((m) => m.id === activeModId) ?? visibleModules[0] ?? draft.modules[0] ?? null
+    const activeMod = activeModId
+      ? draft.modules.find((m) => m.id === activeModId) ?? null
+      : null
     const activeOrderIdx = activeMod ? draft.modules.findIndex((m) => m.id === activeMod.id) : -1
     const activeVisIdx = activeMod ? visibleModules.findIndex((m) => m.id === activeMod.id) : -1
     const activeTokens = activeMod ? estimateTokens(activeMod.content) : 0
@@ -487,254 +488,205 @@ export function PromptsTab() {
           )
         )}
 
-        {/* Master-Detail Split Workbench */}
-        {draft.modules.length === 0 ? (
-          <EmptyState
-            icon={<IconSparkles size={26} />}
-            title="暂无提示词模块"
-            description="点击下方按钮新建模块，或导入 SillyTavern Chat Completion 预设。"
-            action={
-              <Button variant="primary" size="sm" onClick={handleAddModule}>
-                <IconPlus size={14} />
-                <span>新增模块</span>
-              </Button>
-            }
+        {/* Unified Accordion Card List (matches WorldbooksTab — smooth whole-page scroll on mobile & desktop) */}
+        <div className="tv3-toolbar" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <div className="tv3-search-wrap" style={{ flex: '1 1 200px' }}>
+            <input
+              className="tv3-input"
+              placeholder={`搜索 ${draft.modules.length} 条模块名或正文…`}
+              value={modSearch}
+              onChange={(e) => setModSearch(e.target.value)}
+            />
+          </div>
+          <PillTabs<ModFilter>
+            size="sm"
+            value={modFilter}
+            onChange={setModFilter}
+            items={[
+              { id: 'all', label: '全部', count: draft.modules.length },
+              { id: 'enabled', label: '启用', count: enabledMods.length },
+              { id: 'disabled', label: '停用', count: draft.modules.length - enabledMods.length },
+            ]}
           />
-        ) : (
-          <div className="tv3-mod-workbench">
-            {/* Left Rail: Scannable Module Catalog */}
-            <div className="tv3-mod-rail">
-              <div className="tv3-mod-rail-top">
-                <div className="tv3-row" style={{ gap: 6 }}>
-                  <input
-                    className="tv3-input"
-                    style={{ flex: 1, minWidth: 0, padding: '5px 9px', fontSize: 12.5 }}
-                    placeholder="搜索模块名或正文…"
-                    value={modSearch}
-                    onChange={(e) => setModSearch(e.target.value)}
-                  />
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    iconOnly
-                    title="新增提示词模块"
-                    aria-label="新增提示词模块"
-                    onClick={handleAddModule}
+          <Button variant="primary" size="sm" onClick={handleAddModule}>
+            <IconPlus size={14} />
+            <span>新增模块</span>
+          </Button>
+        </div>
+
+        <div className="tv3-list">
+          {draft.modules.length === 0 ? (
+            <EmptyState
+              icon={<IconSparkles size={26} />}
+              title="暂无提示词模块"
+              description="点击上方「新增模块」新建模块，或导入 SillyTavern Chat Completion 预设。"
+              action={
+                <Button variant="primary" size="sm" onClick={handleAddModule}>
+                  <IconPlus size={14} />
+                  <span>新增模块</span>
+                </Button>
+              }
+            />
+          ) : visibleModules.length === 0 ? (
+            <EmptyState
+              icon={<IconSparkles size={26} />}
+              title="未找到匹配的提示词模块"
+              description="尝试清空搜索关键词或切换筛选状态。"
+            />
+          ) : (
+            visibleModules.map((mod) => {
+              const orderIdx = draft.modules.findIndex((m) => m.id === mod.id)
+              const expanded = activeModId === mod.id
+              const excerpt = mod.content.replace(/\s+/g, ' ').trim()
+              const modTokens = estimateTokens(mod.content)
+              return (
+                <div
+                  key={mod.id}
+                  className="tv3-collapsible"
+                  style={!mod.enabled && !expanded ? { opacity: 0.68 } : undefined}
+                >
+                  <div
+                    className="tv3-list-row tv3-list-row-click"
+                    style={{ border: 'none', borderRadius: 0 }}
+                    onClick={() => setActiveModId(expanded ? null : mod.id)}
                   >
-                    <IconPlus size={14} />
-                  </Button>
-                </div>
-                <PillTabs<ModFilter>
-                  size="sm"
-                  value={modFilter}
-                  onChange={setModFilter}
-                  items={[
-                    { id: 'all', label: '全部', count: draft.modules.length },
-                    { id: 'enabled', label: '启用', count: enabledMods.length },
-                    { id: 'disabled', label: '停用', count: draft.modules.length - enabledMods.length },
-                  ]}
-                />
-              </div>
-
-              <div className="tv3-mod-rail-list tv3-scroll">
-                {visibleModules.length === 0 ? (
-                  <div className="tv3-field-hint" style={{ padding: 14, textAlign: 'center' }}>
-                    未找到匹配的提示词模块
-                  </div>
-                ) : (
-                  visibleModules.map((mod) => {
-                    const orderIdx = draft.modules.findIndex((m) => m.id === mod.id)
-                    const isSelected = activeMod?.id === mod.id
-                    const excerpt = mod.content.replace(/\s+/g, ' ').trim()
-                    return (
-                      <div
-                        key={mod.id}
-                        role="button"
-                        tabIndex={0}
-                        className={[
-                          'tv3-mod-item',
-                          isSelected ? 'tv3-mod-item-active' : '',
-                          !mod.enabled ? 'tv3-mod-item-disabled' : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' ')}
-                        onClick={() => setActiveModId(mod.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            setActiveModId(mod.id)
-                          }
-                        }}
-                      >
-                        <div className="tv3-mod-item-body">
-                          <div className="tv3-mod-item-head">
-                            <span className="tv3-mod-idx">#{String(orderIdx + 1).padStart(2, '0')}</span>
-                            <span className="tv3-mod-name" title={mod.name || '未命名模块'}>
-                              {mod.name || '未命名模块'}
-                            </span>
-                          </div>
-                          {excerpt && <div className="tv3-mod-excerpt">{excerpt}</div>}
-                          <div className="tv3-mod-meta">
-                            <span>{mod.role}</span>
-                            <span>·</span>
-                            <span>{formatChars(mod.content.length)}</span>
-                          </div>
-                        </div>
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          onKeyDown={(e) => e.stopPropagation()}
-                          style={{ paddingTop: 2 }}
-                        >
-                          <Toggle
-                            checked={mod.enabled}
-                            label={`启用模块 ${mod.name}`}
-                            onChange={(enabled) => updateModule(mod.id, { enabled })}
-                          />
-                        </div>
+                    <div className="tv3-list-main">
+                      <div className="tv3-list-title">
+                        <IconChevron size={14} dir={expanded ? 'down' : 'right'} />
+                        <Badge tone="neutral">#{String(orderIdx + 1).padStart(2, '0')}</Badge>
+                        <span>{mod.name || '未命名模块'}</span>
+                        <Badge tone={mod.role === 'system' ? 'neutral' : 'brand'}>{mod.role}</Badge>
+                        <Badge tone="neutral">{formatChars(mod.content.length)}</Badge>
                       </div>
-                    )
-                  })
-                )}
-              </div>
-            </div>
-
-            {/* Right Pane: Spacious Reader / Editor */}
-            <div className="tv3-mod-pane">
-              {!activeMod ? (
-                <EmptyState
-                  icon={<IconSparkles size={26} />}
-                  title="请选择左侧模块"
-                  description="点击左侧任意提示词模块即可在此大视野阅读与编辑完整内容。"
-                />
-              ) : (
-                <>
-                  <div className="tv3-mod-pane-head">
-                    <Toggle
-                      checked={activeMod.enabled}
-                      label={`启用 ${activeMod.name}`}
-                      onChange={(enabled) => updateModule(activeMod.id, { enabled })}
-                    />
-                    <input
-                      className="tv3-input"
-                      style={{ flex: '1 1 200px', fontWeight: 600 }}
-                      placeholder="模块名称"
-                      value={activeMod.name}
-                      onChange={(e) => updateModule(activeMod.id, { name: e.target.value })}
-                    />
-                    <select
-                      className="tv3-select"
-                      aria-label="提示词角色"
-                      title="系统规则 / 用户侧指令 / 助手侧约定，均通过系统提示词安全注入，不改写会话日志"
-                      style={{ width: 112 }}
-                      value={activeMod.role}
-                      onChange={(e) =>
-                        updateModule(activeMod.id, {
-                          role: e.target.value as WritingModule['role'],
-                        })
-                      }
-                    >
-                      <option value="system">system</option>
-                      <option value="user">user</option>
-                      <option value="assistant">assistant</option>
-                    </select>
-                    <div className="tv3-row" style={{ gap: 4 }}>
+                      <div className="tv3-list-sub">
+                        {excerpt ? excerpt.slice(0, 80) : '（空模块）'}
+                      </div>
+                    </div>
+                    <div className="tv3-row" onClick={(e) => e.stopPropagation()}>
+                      <Toggle
+                        checked={mod.enabled}
+                        label={`启用模块 ${mod.name}`}
+                        onChange={(enabled) => updateModule(mod.id, { enabled })}
+                      />
                       <Button
                         variant="ghost"
                         size="sm"
                         iconOnly
-                        disabled={activeOrderIdx <= 0}
-                        title="上移注入顺序"
-                        aria-label="上移模块"
-                        onClick={() => moveModule(activeMod.id, -1)}
-                      >
-                        <IconChevron size={14} dir="up" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
-                        disabled={activeOrderIdx < 0 || activeOrderIdx >= draft.modules.length - 1}
-                        title="下移注入顺序"
-                        aria-label="下移模块"
-                        onClick={() => moveModule(activeMod.id, 1)}
-                      >
-                        <IconChevron size={14} dir="down" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => void handleCopyContent(activeMod.content)}
-                      >
-                        复制
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        title="放大到全屏专注窗口阅读或编辑"
-                        onClick={() => setFullscreenOpen(true)}
-                      >
-                        <IconExternal size={13} />
-                        <span>大屏阅读</span>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
-                        title="删除此模块"
                         aria-label="删除模块"
-                        onClick={() => handleDeleteModule(activeMod)}
+                        onClick={() => handleDeleteModule(mod)}
                       >
                         <IconTrash size={14} />
                       </Button>
                     </div>
                   </div>
 
-                  <div className="tv3-mod-pane-bar">
-                    <PillTabs<ViewMode>
-                      size="sm"
-                      value={viewMode}
-                      onChange={setViewMode}
-                      items={[
-                        { id: 'read', label: '舒适阅读' },
-                        { id: 'edit', label: '编辑正文' },
-                      ]}
-                    />
-                    <div className="tv3-row" style={{ gap: 10, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
-                      <span>
-                        第 {activeOrderIdx + 1} / {draft.modules.length} 项
-                      </span>
-                      <span>·</span>
-                      <span>
-                        {activeMod.content.length} 字（约 {activeTokens} tokens）
-                      </span>
-                      {viewMode === 'read' && (
-                        <span className="tv3-field-hint">双击正文可快速进入编辑</span>
+                  {expanded && (
+                    <div className="tv3-collapsible-body">
+                      <div className="tv3-grid-2">
+                        <Field label="模块名称">
+                          <input
+                            className="tv3-input"
+                            placeholder="模块名称"
+                            value={mod.name}
+                            onChange={(e) => updateModule(mod.id, { name: e.target.value })}
+                          />
+                        </Field>
+                        <Field label="角色与顺序">
+                          <div className="tv3-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                            <select
+                              className="tv3-select"
+                              aria-label="提示词角色"
+                              style={{ flex: '1 1 110px', minWidth: 100 }}
+                              value={mod.role}
+                              onChange={(e) =>
+                                updateModule(mod.id, {
+                                  role: e.target.value as WritingModule['role'],
+                                })
+                              }
+                            >
+                              <option value="system">system</option>
+                              <option value="user">user</option>
+                              <option value="assistant">assistant</option>
+                            </select>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              iconOnly
+                              disabled={orderIdx <= 0}
+                              title="上移注入顺序"
+                              aria-label="上移模块"
+                              onClick={() => moveModule(mod.id, -1)}
+                            >
+                              <IconChevron size={14} dir="up" />
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              iconOnly
+                              disabled={orderIdx < 0 || orderIdx >= draft.modules.length - 1}
+                              title="下移注入顺序"
+                              aria-label="下移模块"
+                              onClick={() => moveModule(mod.id, 1)}
+                            >
+                              <IconChevron size={14} dir="down" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void handleCopyContent(mod.content)}
+                            >
+                              复制
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setFullscreenOpen(true)}
+                            >
+                              <IconExternal size={13} />
+                              <span>大屏</span>
+                            </Button>
+                          </div>
+                        </Field>
+                      </div>
+
+                      <div className="tv3-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                        <PillTabs<ViewMode>
+                          size="sm"
+                          value={viewMode}
+                          onChange={setViewMode}
+                          items={[
+                            { id: 'read', label: '舒适阅读' },
+                            { id: 'edit', label: '编辑正文' },
+                          ]}
+                        />
+                        <span className="tv3-field-hint">
+                          第 {orderIdx + 1} / {draft.modules.length} 项 · {mod.content.length} 字（约 {modTokens} tokens）
+                        </span>
+                      </div>
+
+                      {viewMode === 'read' ? (
+                        <div
+                          className="tv3-mod-inline-reader"
+                          onDoubleClick={() => setViewMode('edit')}
+                        >
+                          <PromptContentReader content={mod.content} />
+                        </div>
+                      ) : (
+                        <textarea
+                          className="tv3-textarea"
+                          rows={10}
+                          placeholder="输入此提示词模块的写作要求、格式规范或文风引导…"
+                          value={mod.content}
+                          onChange={(e) => updateModule(mod.id, { content: e.target.value })}
+                        />
                       )}
                     </div>
-                  </div>
-
-                  {viewMode === 'read' ? (
-                    <div
-                      className="tv3-mod-reader tv3-scroll"
-                      onDoubleClick={() => setViewMode('edit')}
-                    >
-                      <PromptContentReader content={activeMod.content} />
-                    </div>
-                  ) : (
-                    <div className="tv3-mod-editor-wrap">
-                      <textarea
-                        className="tv3-mod-editor tv3-scroll"
-                        placeholder="输入此提示词模块的写作要求、格式规范或文风引导…"
-                        value={activeMod.content}
-                        onChange={(e) => updateModule(activeMod.id, { content: e.target.value })}
-                      />
-                    </div>
                   )}
-                </>
-              )}
-            </div>
-          </div>
-        )}
+                </div>
+              )
+            })
+          )}
+        </div>
 
         {/* Preset Built-in Regex Scripts (ST extensions.regex_scripts) */}
         <CollapsibleCard
@@ -765,7 +717,7 @@ export function PromptsTab() {
               当前写作预设暂未附带内置正则。若原始 ST 预设包含 <code>extensions.regex_scripts</code>，可点击右侧重新导入正则（不会覆盖已编辑模块）。
             </div>
           ) : (
-            <div className="tv3-list" style={{ maxHeight: 280, overflowY: 'auto' }}>
+            <div className="tv3-list">
               {(draft.regexScripts ?? []).map((rule) => (
                 <div key={rule.id} className="tv3-list-row" style={{ padding: '8px 10px' }}>
                   <div className="tv3-list-main">

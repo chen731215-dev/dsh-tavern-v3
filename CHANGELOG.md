@@ -2,6 +2,15 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.3.6 — 内置「使用说明」页签、包内文档更新与写作预设手风琴列表重构（2026-12-10）
+
+- **工作台新增「使用说明」页签**（[GuideTab.tsx](src/client/workspace/GuideTab.tsx)、[TavernWorkspace.tsx](src/client/workspace/TavernWorkspace.tsx)）：
+  - 直接在插件 UI 内提供三分钟上手、当前关键开关实时状态徽标、主流 ST 预设（Meowssiah / Kemini Aether / 三人逆行）适配说明、世界书与 EJS 说明、总结策略对比（预设小总结 vs 酒馆记忆 vs DSH `/compact`）、手机端 `dsh-go` 安装指引与常见问题速查。
+  - 同步将随包发布的 [TUTORIAL.md](TUTORIAL.md) 与 [README.md](README.md) 全面更新至最新特性。
+- **写作预设模块列表重构为世界书同款手风琴卡片**（[PromptsTab.tsx](src/client/workspace/PromptsTab.tsx)、[workspace.css](src/client/styles/workspace.css)）：
+  - 移除窄屏/手机端 `max-height: 250px` 的内嵌小滚动框与文字重叠问题，改为整页自然滑动的独立折叠卡片（预设内置正则列表同步取消内嵌高度限制）。
+  - 默认收起展示 `#序号`、模块名、角色徽标、字数、单行摘要与右侧快捷开关/删除，点击原位展开编辑并保留「舒适阅读 / 编辑正文」、排序、复制与「大屏」专注模式。
+
 ## 3.3.5 — 实机日志定位修复：开箱启用请求期改写、常驻世界书防顶掉、ST EJS 解析与 Gemini `thoughtSignature` 注入（2026-12-09）
 
 针对真机运行日志（`session-aa7f052a` / `session-3a342202`）中定位出的 4 个根因，做彻底底层修复，让新装/升级后的手机端与桌面端开箱即用：
