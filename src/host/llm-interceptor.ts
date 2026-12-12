@@ -24,8 +24,10 @@ import {
   buildPseudoReplyTool,
   buildSpresetToolChannelRequest,
   buildSystemPrompt,
+  classifyStreamOutcome,
   convertPseudoToolStream,
   rewriteRequestHistory,
+  summarizeRewriteRequest,
   type RewriteMessageLike,
   type ScanMessage,
   type StreamChunkLike,
@@ -43,11 +45,13 @@ import {
   resolveEffectiveBinding,
   resolveSessionResources,
 } from './session-resolver'
+import type { RequestTraceStore } from './request-trace'
 
 export interface LlmInterceptorDeps {
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  requestTraceStore?: RequestTraceStore
 }
 
 type ConfigureCallLike = (
@@ -99,7 +103,10 @@ function extractChatMessagesFromRequest(messages: RewriteMessageLike[]): ScanMes
   return out
 }
 
-function createCallConfigurator(suppressReasoning: boolean): ConfigureCallLike {
+function createCallConfigurator(
+  suppressReasoning: boolean,
+  onClampedMaxTokens?: (clamped: number) => void,
+): ConfigureCallLike {
   return (controls, modelInfo) => {
     let next: Record<string, unknown> = controls
 
@@ -116,6 +123,7 @@ function createCallConfigurator(suppressReasoning: boolean): ConfigureCallLike {
       typeof controls.maxTokens === 'number' &&
       controls.maxTokens > modelMaxTokens
     ) {
+      onClampedMaxTokens?.(modelMaxTokens)
       next = { ...next, maxTokens: modelMaxTokens }
     }
 
@@ -135,6 +143,118 @@ function createCallConfigurator(suppressReasoning: boolean): ConfigureCallLike {
     const lowestId = isPlainObject(lowest) && typeof lowest.id === 'string' ? lowest.id : undefined
     if (!lowestId) return next
     return { ...next, reasoningEffort: lowestId }
+  }
+}
+
+interface StreamObserveMeta {
+  sessionId: string
+  provider?: string
+  model?: string
+  maxTokens?: number
+  clampedMaxTokens?: number
+  signal?: unknown
+}
+
+async function* observeStreamForDiagnostics(
+  source: AsyncIterable<StreamChunkLike>,
+  meta: StreamObserveMeta,
+  traceStore: RequestTraceStore | undefined,
+): AsyncIterable<StreamChunkLike> {
+  if (!traceStore || !meta.sessionId) {
+    yield* source
+    return
+  }
+  const startedAt = Date.now()
+  let emittedChars = 0
+  let emittedToolCalls = 0
+  let sawFinishChunk = false
+  let finishReason: unknown = undefined
+  let streamError: unknown = undefined
+  const sawDeltaForBlock = new Set<number>()
+
+  try {
+    for await (const chunk of source) {
+      if (chunk && typeof chunk === 'object') {
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.length > 0) {
+          emittedChars += chunk.text.length
+          if (typeof chunk.index === 'number') sawDeltaForBlock.add(chunk.index)
+        } else if (
+          chunk.type === 'block-end' &&
+          chunk.block?.type === 'text' &&
+          typeof chunk.block.text === 'string' &&
+          chunk.block.text.length > 0
+        ) {
+          if (typeof chunk.index !== 'number' || !sawDeltaForBlock.has(chunk.index)) {
+            emittedChars += chunk.block.text.length
+          }
+        } else if (
+          (chunk.type === 'block-start' && chunk.blockType === 'tool-call') ||
+          (chunk.type === 'block-end' && chunk.block?.type === 'tool-call')
+        ) {
+          emittedToolCalls += 1
+        } else if (chunk.type === 'finish') {
+          sawFinishChunk = true
+          if (chunk.reason !== undefined) finishReason = chunk.reason
+        } else if (chunk.type === 'error') {
+          streamError = (chunk as Record<string, unknown>).error ?? (chunk as Record<string, unknown>).failure ?? chunk
+        }
+      }
+      yield chunk
+    }
+  } catch (err) {
+    streamError = err
+    throw err
+  } finally {
+    try {
+      const diag = classifyStreamOutcome({
+        sessionId: meta.sessionId,
+        source: 'llm-stream',
+        finishReason,
+        error: streamError,
+        emittedChars,
+        emittedToolCalls,
+        sawFinishChunk,
+        durationMs: Date.now() - startedAt,
+        provider: meta.provider,
+        model: meta.model,
+        maxTokens: meta.maxTokens,
+        clampedMaxTokens: meta.clampedMaxTokens,
+      })
+      traceStore.recordDiagnostic(diag)
+    } catch {
+      // Diagnostic capture must never disturb stream teardown
+    }
+  }
+}
+
+function resolveEnabledSessionMeta(
+  ctx: unknown,
+  options: unknown,
+  deps: LlmInterceptorDeps,
+): StreamObserveMeta | null {
+  if (!isPlainObject(options)) return null
+  if (typeof options.purpose === 'string' && options.purpose.length > 0) return null
+  const sessionId = typeof options.sessionId === 'string' ? options.sessionId.trim() : ''
+  if (!sessionId) return null
+  const binding = resolveEffectiveBinding(
+    ctx,
+    deps.paths,
+    deps.sessionStore,
+    deps.libraryStore,
+    sessionId,
+    null,
+  )
+  if (!binding.enabled) return null
+  const maxTokens =
+    typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)
+      ? Math.round(options.maxTokens)
+      : undefined
+  return {
+    sessionId,
+    provider: typeof options.provider === 'string' ? options.provider : undefined,
+    model: typeof options.model === 'string' ? options.model : undefined,
+    maxTokens,
+    signal: options.signal,
   }
 }
 
@@ -190,16 +310,31 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
               appendPluginLog(paths, 'WARN', 'llm/stream plan failed; using logged request', err)
             }
             if (!plan) {
+              const passthroughMeta = resolveEnabledSessionMeta(subCtx, options, deps)
+              if (passthroughMeta) {
+                recordPassthroughTrace(subCtx, options, deps)
+              }
               const passthrough = takeNext()
-              if (passthrough) yield* passthrough
+              if (passthrough) {
+                if (passthroughMeta && deps.requestTraceStore) {
+                  yield* observeStreamForDiagnostics(passthrough, passthroughMeta, deps.requestTraceStore)
+                } else {
+                  yield* passthrough
+                }
+              }
               return
             }
 
             let dispatched: AsyncIterable<StreamChunkLike> | null = null
+            let clampedMaxTokens: number | undefined
             try {
               const signal = isPlainObject(options) ? options.signal : undefined
               const needsConfigure = plan.suppressReasoning || typeof plan.controls.maxTokens === 'number'
-              const configure = needsConfigure ? createCallConfigurator(plan.suppressReasoning) : undefined
+              const configure = needsConfigure
+                ? createCallConfigurator(plan.suppressReasoning, (n) => {
+                    clampedMaxTokens = n
+                  })
+                : undefined
               const call = configure
                 ? await subCtx.llm!.prepareCall!(plan.controls, signal, configure)
                 : await subCtx.llm!.prepareCall!(plan.controls, signal)
@@ -218,6 +353,34 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
                   ...(call.config ?? {}),
                   ...plan.overrides,
                 }
+                if (deps.requestTraceStore) {
+                  try {
+                    const finalMessages = Array.isArray(request.messages)
+                      ? (request.messages as RewriteMessageLike[])
+                      : []
+                    const finalTools = Array.isArray(request.tools) ? request.tools : []
+                    deps.requestTraceStore.record(
+                      summarizeRewriteRequest({
+                        id: `tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                        sessionId: plan.traceMeta.sessionId,
+                        provider: plan.traceMeta.provider,
+                        model: plan.traceMeta.model,
+                        mode: plan.traceMeta.modeLabel,
+                        rewriteActive: true,
+                        suppressedReasoning: plan.suppressReasoning,
+                        clampedMaxTokens,
+                        originalMessageCount: plan.traceMeta.originalMessageCount,
+                        droppedContextCount: plan.traceMeta.droppedContextCount,
+                        strippedBlocks: plan.traceMeta.strippedBlocks,
+                        appliedPromptRuleIds: plan.traceMeta.appliedPromptRuleIds,
+                        tools: finalTools,
+                        messages: finalMessages,
+                      }),
+                    )
+                  } catch {
+                    // Never let diagnostic tracing affect LLM dispatch
+                  }
+                }
                 ownRequests.add(request)
                 const rawStream = call.stream(request) as unknown
                 dispatched =
@@ -226,21 +389,47 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
                     : (rawStream as AsyncIterable<StreamChunkLike>)
               }
             } catch (err) {
-              if (isAbortError(err)) throw err
+              if (isAbortError(err)) {
+                deps.requestTraceStore?.recordDiagnostic(
+                  classifyStreamOutcome({
+                    sessionId: plan.traceMeta.sessionId,
+                    source: 'llm-stream',
+                    error: err,
+                    emittedChars: 0,
+                    sawFinishChunk: false,
+                    provider: plan.traceMeta.provider,
+                    model: plan.traceMeta.model,
+                    maxTokens:
+                      typeof plan.controls.maxTokens === 'number' ? plan.controls.maxTokens : undefined,
+                    clampedMaxTokens,
+                  }),
+                )
+                throw err
+              }
               appendPluginLog(paths, 'WARN', 'llm/stream rewrite dispatch failed; using logged request', err)
+            }
+
+            const observeMeta: StreamObserveMeta = {
+              sessionId: plan.traceMeta.sessionId,
+              provider: plan.traceMeta.provider,
+              model: plan.traceMeta.model,
+              maxTokens: typeof plan.controls.maxTokens === 'number' ? plan.controls.maxTokens : undefined,
+              clampedMaxTokens,
+              signal: isPlainObject(options) ? options.signal : undefined,
             }
 
             if (!dispatched) {
               const passthrough = takeNext()
-              if (passthrough) yield* passthrough
+              if (passthrough) {
+                yield* observeStreamForDiagnostics(passthrough, observeMeta, deps.requestTraceStore)
+              }
               return
             }
 
-            if (plan.pseudoToolName) {
-              yield* convertPseudoToolStream(dispatched, plan.pseudoToolName)
-            } else {
-              yield* dispatched
-            }
+            const outputStream = plan.pseudoToolName
+              ? convertPseudoToolStream(dispatched, plan.pseudoToolName)
+              : dispatched
+            yield* observeStreamForDiagnostics(outputStream, observeMeta, deps.requestTraceStore)
           },
           { prepend: true },
         )
@@ -270,6 +459,54 @@ interface RewritePlan {
   overrides: Record<string, unknown>
   pseudoToolName: string
   suppressReasoning: boolean
+  traceMeta: {
+    sessionId: string
+    provider: string
+    model: string
+    modeLabel: string
+    originalMessageCount: number
+    droppedContextCount: number
+    strippedBlocks: number
+    appliedPromptRuleIds: string[]
+  }
+}
+
+function recordPassthroughTrace(ctx: unknown, options: unknown, deps: LlmInterceptorDeps): void {
+  if (!deps.requestTraceStore || !isPlainObject(options)) return
+  try {
+    if (typeof options.purpose === 'string' && options.purpose.length > 0) return
+    const sessionId = typeof options.sessionId === 'string' ? options.sessionId : ''
+    if (!sessionId) return
+    const binding = resolveEffectiveBinding(
+      ctx,
+      deps.paths,
+      deps.sessionStore,
+      deps.libraryStore,
+      sessionId,
+      null,
+    )
+    if (!binding.enabled) return
+    const messages = Array.isArray(options.messages) ? (options.messages as RewriteMessageLike[]) : []
+    deps.requestTraceStore.record(
+      summarizeRewriteRequest({
+        id: `tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        sessionId,
+        provider: typeof options.provider === 'string' ? options.provider : '',
+        model: typeof options.model === 'string' ? options.model : '',
+        mode: 'passthrough',
+        rewriteActive: false,
+        suppressedReasoning: false,
+        originalMessageCount: messages.length,
+        droppedContextCount: 0,
+        strippedBlocks: 0,
+        appliedPromptRuleIds: [],
+        tools: Array.isArray(options.tools) ? options.tools : [],
+        messages,
+      }),
+    )
+  } catch {
+    // Never let tracing affect passthrough
+  }
 }
 
 function buildPlan(
@@ -508,5 +745,15 @@ function buildPlan(
     overrides,
     pseudoToolName: activePseudoToolName,
     suppressReasoning,
+    traceMeta: {
+      sessionId,
+      provider,
+      model,
+      modeLabel,
+      originalMessageCount: rawMessages.length,
+      droppedContextCount: rewritten.droppedContextCount,
+      strippedBlocks: rewritten.strippedBlocks,
+      appliedPromptRuleIds: rewritten.appliedRuleIds,
+    },
   }
 }

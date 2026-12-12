@@ -2,7 +2,7 @@
  * Full-page Tavern Workspace (`main` panel) + Compact Settings Summary Card (`settings.section`).
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
 import {
   IconBook,
@@ -10,6 +10,7 @@ import {
   IconChevron,
   IconExternal,
   IconGlobe,
+  IconInspect,
   IconRefresh,
   IconSliders,
   IconSparkles,
@@ -20,6 +21,7 @@ import { Badge, Button, PillTabs, Toggle } from '../components/ui'
 import { tavernStore, useBootstrap, useTavernStore, type WorkspaceTabId } from '../store'
 import { CardsTab } from './CardsTab'
 import { GuideTab } from './GuideTab'
+import { InspectorTab } from './InspectorTab'
 import { PersonasTab } from './PersonasTab'
 import { PromptsTab } from './PromptsTab'
 import { RulesAndSettingsTab } from './RulesAndSettingsTab'
@@ -33,6 +35,46 @@ export function TavernWorkspace() {
   const [migratingLegacy, setMigratingLegacy] = useState(false)
   const [ignoringLegacy, setIgnoringLegacy] = useState(false)
   const [cleaningLegacyPresets, setCleaningLegacyPresets] = useState(false)
+
+  useEffect(() => {
+    const TAB_ORDER: WorkspaceTabId[] = [
+      'cards',
+      'worldbooks',
+      'presets',
+      'personas',
+      'rules',
+      'inspector',
+      'guide',
+    ]
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      if (!inEditable && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const searchEl = document.querySelector<HTMLInputElement>('.tv3-workspace .tv3-search-input')
+        if (searchEl) {
+          e.preventDefault()
+          searchEl.focus()
+          searchEl.select()
+        }
+        return
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= '1' && e.key <= '7') {
+        const idx = Number(e.key) - 1
+        const nextTab = TAB_ORDER[idx]
+        if (nextTab) {
+          e.preventDefault()
+          tavernStore.setWorkspaceTab(nextTab)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   const showLegacyBanner = Boolean(bootstrap?.legacyDetected && !bootstrap?.config.legacyImportedAt)
   const legacyDshPresetCount = bootstrap?.legacyDshPresetCount ?? 0
@@ -98,7 +140,7 @@ export function TavernWorkspace() {
             {bootstrap?.version && <Badge>v{bootstrap.version}</Badge>}
           </div>
           <p className="tv3-ws-subtitle">
-            素材库（各资源独立存放，仅单对话装配配置与具体对话绑定）
+            素材库（各资源独立存放，仅单对话装配配置与具体对话绑定）· 快捷键：<code>/</code> 搜索 · <code>Ctrl+S</code> 保存 · <code>Alt+1~7</code> 切页
           </p>
         </div>
         <div className="tv3-ws-actions">
@@ -146,6 +188,11 @@ export function TavernWorkspace() {
               id: 'rules',
               label: '正则与设置',
               icon: <IconSliders size={14} />,
+            },
+            {
+              id: 'inspector',
+              label: '透视实验室',
+              icon: <IconInspect size={14} />,
             },
             {
               id: 'guide',
@@ -242,6 +289,7 @@ export function TavernWorkspace() {
             {activeTab === 'presets' && <PromptsTab />}
             {activeTab === 'personas' && <PersonasTab />}
             {activeTab === 'rules' && <RulesAndSettingsTab />}
+            {activeTab === 'inspector' && <InspectorTab />}
             {activeTab === 'guide' && <GuideTab />}
           </>
         )}

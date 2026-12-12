@@ -1,4 +1,4 @@
-# dsh-tavern (v3.3.5 · All-in-One)
+# dsh-tavern (v3.4.0 · All-in-One)
 
 **DeepSeek Harness 三合一酒馆插件** — 将原 `dsh-tavern`、`dsh-muv-engine` 与 `dsh-muv-table` 彻底重构并合而为一，采用清晰的 4 层 TypeScript + React 架构，全面兼容 DeepSeek Harness `>=0.2.2-rc.1` / `0.2.3`（桌面端、网页端与手机端 `dsh-go` 原生面板）。
 
@@ -8,7 +8,13 @@
 >
 > 文档：[完整使用说明](./TUTORIAL.md) · [dsh-go 原生适配说明](./DSHGO.md) · [更新日志](./CHANGELOG.md) · [工程规范](./AGENTS.md)
 
-## 核心特性（v3.3.5）
+## 核心特性（v3.4.0）
+
+- **请求透视 & 调试实验室（纯内存、零落盘）**：工作台内置「透视实验室」页签，支持实时抓取每轮发往 LLM 的改写后消息结构与 Token 估算、逐条追踪世界书命中/淘汰原因与 EJS 求值变化、以及正则/语义标签/HUD 交互式试验场。
+- **跨设备素材库打包 & 会话存档迁移**：一键导出/导入全库便携包（自动脱敏 API Key，支持 `dryRun` 差异预览与跳过/覆盖/重命名合并策略），并支持单会话存档（绑定 + 变量 + 记忆）在电脑端与手机 `dsh-go` 之间无痛迁移。
+- **变量检查点无损回滚 & 记忆总结增强**：右侧边栏支持按历史快照一键回滚变量（手机 `dsh-go` 原生面板支持一键撤销上次变量变更）；记忆总结支持自定义提示词模板与旧记忆合并压缩。
+- **本地 ComfyUI 剧情插图 & 四格/九格漫画工坊**：支持接入本机 ComfyUI API（默认内置 `Qwen-Image 2.1 Turbo` 原生中文工作流，也支持自定义 API 工作流 JSON），提供角色外貌锚点、按文章段落选段生图、多批次抽卡/逐段生图，以及 2×2 四格 / 3×3 九格漫画分镜自动排版拼页（同源代理展示 + 本地画廊持久化，零改写 DSH 日志）。
+- **输出截断与异常诊断**：自动识别 `max_tokens` 截断、安全过滤、超时、限流、上下文超长与空回，输入框上方提供一键重新生成与继续生成。
 
 - **主流 SillyTavern 预设全兼容**：
   - **Meowssiah（小猫之神 2.1.7 / 2.1.9-3）**：自动识别 `SPreset` 工具流通道（`context` + `soliumbra_reply`）、自动压低原生思考强度、Gemini / `pi-ai` 合成工具调用注入 `thoughtSignature: "skip_thought_signature_validator"`、野生 `<think>` 剥除与截断流部分 JSON 恢复。
@@ -47,7 +53,8 @@ src/
 │   ├── var-engine.ts       统一变量引擎（initvar + ERA + _.set/_.add + RFC-6902 JSONPatch）
 │   ├── semantic-tags.ts    主流中英文 ST 语义标签与预填 </think> 提取器
 │   ├── status-fallback.ts  无皮肤卡 5 级状态栏文本兜底与交互选项提取
-│   ├── request-rewrite.ts  历史清洗、ST 历史前后拆分、SPreset 工具流/ChatSquash 与流折叠
+│   ├── rewrite/            模块化的历史清洗、ST 拆分、ChatSquash、SPreset 工具流与流折叠引擎
+│   ├── inspector.ts        纯函数请求透视、世界书命中追踪与正则逐条调试引擎
 │   ├── prompt-builder.ts   唯一系统提示词组装器与结构化 StPromptLayout 输出
 │   └── dshgo/              dsh-go 原生 NA v1 纯函数视图层
 ├── storage/     统一磁盘存储与旧版迁移（原子写入，绝不改写 DSH 会话日志）
@@ -61,7 +68,7 @@ src/
 pnpm install
 npm run typecheck   # TypeScript 严格类型检查
 npm run build       # 构建 lib/index.js 与 lib/client.js，并运行安全门禁校验
-npm test            # 运行全部单元测试与集成测试（79 项）
+npm test            # 运行全部单元测试与集成测试（90 项）
 npm run check       # 一键执行 typecheck + build + test
 ```
 

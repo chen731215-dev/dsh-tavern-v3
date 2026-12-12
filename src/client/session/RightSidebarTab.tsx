@@ -1,209 +1,40 @@
 /**
  * Right Sidebar Inspector Tab (`sidebar.right.pane.tab`, key: 'dsh-tavern/inspector').
  *
- * Unifies `dsh-muv-table` + `dsh-muv-engine` runtime variables, turn diffs,
- * snapshot time-travel, greetings, session memory summaries, and prompt diagnostics.
+ * Unifies runtime variables, turn diffs, snapshot time-travel & checkpoint rollback,
+ * greetings, session memory summaries/compaction, and portable session archive diagnostics.
+ * Sub-components live in `VariableTreeEditor.tsx` and `SidebarMemoryPanel.tsx`.
  */
 
-import { useEffect, useMemo, useState } from 'react'
-import type { VariableDiff } from '../../core/types'
-import { stripGreetingEnvelopes } from '../../core/macro-engine'
-import { deepClone, setAtPath, parsePathSegments } from '../../core/var-engine'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { AuthorNotePosition, AuthorNoteRole, VariableDiff } from '../../core/types'
+import { deepClone, parsePathSegments, setAtPath } from '../../core/var-engine'
 import { api } from '../api'
 import {
-  IconChevron,
+  IconDownload,
   IconExternal,
-  IconPlay,
-  IconPlus,
+  IconInspect,
   IconRefresh,
   IconSparkles,
   IconTable,
   IconTavern,
-  IconTrash,
+  IconUpload,
 } from '../components/Icons'
-import { Badge, Button, DirtyBar, EmptyState, Field, PillTabs, Toggle } from '../components/ui'
+import { Badge, Button, DirtyBar, EmptyState, Field, PillTabs } from '../components/ui'
 import { pushVarsToSessionHuds } from '../renderer/sandbox-hud'
 import { tavernStore, useBootstrap, useSessionDetail } from '../store'
+import { SidebarAuthorNotePanel } from './SidebarAuthorNotePanel'
+import { SidebarGalleryPanel } from './SidebarGalleryPanel'
+import { SidebarMemoryPanel } from './SidebarMemoryPanel'
+import { SidebarPresetModulesPanel } from './SidebarPresetModulesPanel'
+import { formatShortVal, VariableTreeNode } from './VariableTreeEditor'
 
 export interface RightSidebarTabProps {
   sessionId?: string
   useTabInfo?: () => unknown
 }
 
-type InspectorTabId = 'vars' | 'memory' | 'diag'
-
-function formatShortVal(val: unknown): string {
-  if (val === undefined) return '∅'
-  if (val === null) return 'null'
-  if (typeof val === 'string') return val.length > 48 ? `${val.slice(0, 48)}…` : val
-  if (typeof val === 'number' || typeof val === 'boolean') return String(val)
-  try {
-    const s = JSON.stringify(val)
-    return s.length > 56 ? `${s.slice(0, 56)}…` : s
-  } catch {
-    return String(val)
-  }
-}
-
-function VariableTreeNode({
-  obj,
-  prefix,
-  query,
-  readOnly,
-  onChangeLeaf,
-}: {
-  obj: Record<string, unknown>
-  prefix: string
-  query: string
-  readOnly: boolean
-  onChangeLeaf: (path: string, nextVal: unknown) => void
-}) {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const entries = Object.entries(obj).filter(([k]) => !k.startsWith('$'))
-
-  if (entries.length === 0) {
-    return <div className="tv3-field-hint">（空对象）</div>
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      {entries.map(([key, val]) => {
-        const path = prefix ? `${prefix}.${key}` : key
-        const isPlain = val !== null && typeof val === 'object' && !Array.isArray(val)
-
-        if (isPlain) {
-          const childObj = val as Record<string, unknown>
-          if (query) {
-            const matchSelf = path.toLowerCase().includes(query)
-            const matchChild = JSON.stringify(childObj).toLowerCase().includes(query)
-            if (!matchSelf && !matchChild) return null
-          }
-          const isClosed = Boolean(collapsed[path])
-          return (
-            <div key={path} className="tv3-var-group">
-              <button
-                type="button"
-                className="tv3-var-group-hd"
-                onClick={() => setCollapsed((prev) => ({ ...prev, [path]: !prev[path] }))}
-              >
-                <span className="tv3-row" style={{ gap: 5 }}>
-                  <IconChevron size={13} dir={isClosed ? 'right' : 'down'} />
-                  <span>{key}</span>
-                </span>
-                <Badge>{Object.keys(childObj).length}</Badge>
-              </button>
-              {!isClosed && (
-                <div className="tv3-var-group-bd">
-                  <VariableTreeNode
-                    obj={childObj}
-                    prefix={path}
-                    query={query}
-                    readOnly={readOnly}
-                    onChangeLeaf={onChangeLeaf}
-                  />
-                </div>
-              )}
-            </div>
-          )
-        }
-
-        if (query) {
-          const hay = `${path} ${formatShortVal(val)}`.toLowerCase()
-          if (!hay.includes(query)) return null
-        }
-
-        return (
-          <div key={path} className="tv3-var-leaf">
-            <span className="tv3-var-key" title={path}>
-              {key}
-            </span>
-            {typeof val === 'boolean' ? (
-              <Toggle
-                checked={val}
-                disabled={readOnly}
-                label={path}
-                onChange={(next) => onChangeLeaf(path, next)}
-              />
-            ) : typeof val === 'number' ? (
-              <input
-                type="number"
-                disabled={readOnly}
-                className="tv3-input tv3-var-input tv3-var-num"
-                value={Number.isFinite(val) ? val : 0}
-                onChange={(e) => {
-                  const n = Number(e.target.value)
-                  if (Number.isFinite(n)) onChangeLeaf(path, n)
-                }}
-              />
-            ) : Array.isArray(val) ? (
-              <JsonArrayInput
-                value={val}
-                disabled={readOnly}
-                onCommit={(next) => onChangeLeaf(path, next)}
-              />
-            ) : (
-              <input
-                disabled={readOnly}
-                className="tv3-input tv3-var-input tv3-var-str"
-                value={String(val ?? '')}
-                onChange={(e) => onChangeLeaf(path, e.target.value)}
-              />
-            )}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-function JsonArrayInput({
-  value,
-  disabled,
-  onCommit,
-}: {
-  value: unknown[]
-  disabled: boolean
-  onCommit: (next: unknown) => void
-}) {
-  const serialized = JSON.stringify(value)
-  const [text, setText] = useState(serialized)
-  const [invalid, setInvalid] = useState(false)
-
-  useEffect(() => {
-    setText(serialized)
-    setInvalid(false)
-  }, [serialized])
-
-  return (
-    <input
-      disabled={disabled}
-      className="tv3-input tv3-var-input tv3-mono"
-      title={invalid ? '请输入有效的 JSON 数组格式' : '编辑 JSON 数组，失焦生效'}
-      style={invalid ? { borderColor: 'var(--dsw-alias-state-error-primary)' } : undefined}
-      value={text}
-      onChange={(e) => {
-        setText(e.target.value)
-        try {
-          JSON.parse(e.target.value)
-          setInvalid(false)
-        } catch {
-          setInvalid(true)
-        }
-      }}
-      onBlur={() => {
-        try {
-          const parsed = JSON.parse(text)
-          setInvalid(false)
-          if (JSON.stringify(parsed) !== serialized) {
-            onCommit(parsed)
-          }
-        } catch {
-          setInvalid(true)
-        }
-      }}
-    />
-  )
-}
+type InspectorTabId = 'vars' | 'note' | 'memory' | 'gallery' | 'diag'
 
 export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
   const { bootstrap } = useBootstrap()
@@ -219,10 +50,16 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
   const [varDirty, setVarDirty] = useState(false)
   const [varSaving, setVarSaving] = useState(false)
 
-  // Memory & greeting state
+  // Memory, rollback, archive & greeting state
   const [newMem, setNewMem] = useState('')
   const [summarizing, setSummarizing] = useState(false)
+  const [compacting, setCompacting] = useState(false)
+  const [rollingBack, setRollingBack] = useState(false)
+  const [archiving, setArchiving] = useState(false)
+  const [savingNote, setSavingNote] = useState(false)
+  const [savingModules, setSavingModules] = useState(false)
   const [greetingIdx, setGreetingIdx] = useState(0)
+  const archiveFileRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     if (detail?.variables?.state) {
@@ -355,10 +192,7 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
 
   const handleGenerateBlock = async () => {
     try {
-      const res = await api.editSessionVariables(sessionId, {
-        mode: 'generate',
-        state: varDraft,
-      })
+      const res = await api.editSessionVariables(sessionId, { mode: 'generate', state: varDraft })
       const block = res.generatedBlock || ''
       if (!block) {
         tavernStore.toast('当前没有可生成的变量内容', 'info')
@@ -386,6 +220,77 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
       tavernStore.toast('已重置为角色卡初值', 'ok')
     } catch (err) {
       tavernStore.toast(err instanceof Error ? err.message : '重置失败', 'err')
+    }
+  }
+
+  const handleRollbackSnapshot = async (targetId: string, floor: number) => {
+    if (!window.confirm(`确定将当前会话变量回滚至「第 ${floor} 轮」检查点？（保留历史快照，可随时再次撤销）`)) {
+      return
+    }
+    setRollingBack(true)
+    try {
+      const res = await api.editSessionVariables(sessionId, { mode: 'rollback', snapshotId: targetId })
+      await refresh()
+      pushVarsToSessionHuds(sessionId, res.variables.state)
+      setSnapshotId('live')
+      tavernStore.toast(`已回滚变量至第 ${floor} 轮检查点`, 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '变量回滚失败', 'err')
+    } finally {
+      setRollingBack(false)
+    }
+  }
+
+  const handleCompactMemory = async () => {
+    if (!window.confirm('将较早的历史记忆合并压缩为 1 条总览（保留最新 2 条不动）？')) return
+    setCompacting(true)
+    try {
+      const res = await api.compactMemory(sessionId, { keepLatest: 2 })
+      await refresh()
+      tavernStore.toast(`已将 ${res.compactedCount} 条旧记忆合并为 1 条总览`, 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '合并旧记忆失败', 'err')
+    } finally {
+      setCompacting(false)
+    }
+  }
+
+  const handleExportArchive = async () => {
+    setArchiving(true)
+    try {
+      const archive = await api.exportSessionArchive(sessionId)
+      const blob = new Blob([JSON.stringify(archive, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `tavern-session-${sessionId.slice(0, 12)}.json`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      tavernStore.toast('已导出本会话存档（绑定 + 变量 + 记忆）', 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '导出会话存档失败', 'err')
+    } finally {
+      setArchiving(false)
+    }
+  }
+
+  const handleImportArchive = async (file: File) => {
+    setArchiving(true)
+    try {
+      const parsed: unknown = JSON.parse(await file.text())
+      const res = await api.importSessionArchive(sessionId, { archive: parsed })
+      tavernStore.setSessionDetail(res.detail)
+      pushVarsToSessionHuds(sessionId, res.detail.variables.state)
+      tavernStore.toast(
+        res.warnings.length > 0
+          ? `存档已恢复（提示：${res.warnings.join('；')}）`
+          : '会话存档已完整恢复',
+        res.warnings.length > 0 ? 'info' : 'ok',
+      )
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '导入会话存档失败', 'err')
+    } finally {
+      setArchiving(false)
     }
   }
 
@@ -426,6 +331,50 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
     }
   }
 
+  const handleSaveAuthorNote = async (patch: {
+    authorNote: string
+    authorNoteEnabled: boolean
+    authorNotePosition: AuthorNotePosition
+    authorNoteDepth: number
+    authorNoteRole: AuthorNoteRole
+  }) => {
+    setSavingNote(true)
+    try {
+      const updated = await api.updateSessionBinding(sessionId, patch)
+      tavernStore.setSessionDetail(updated)
+      tavernStore.toast('作者注释与注入设置已保存', 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '保存作者注释失败', 'err')
+    } finally {
+      setSavingNote(false)
+    }
+  }
+
+  const handleSavePresetModules = async (nextDisabledIds: string[]) => {
+    setSavingModules(true)
+    try {
+      const updated = await api.updateSessionBinding(sessionId, {
+        disabledWritingModuleIds: Array.from(new Set(nextDisabledIds)),
+      })
+      tavernStore.setSessionDetail(updated)
+      tavernStore.toast('本会话预设条目已更新', 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '更新预设条目失败', 'err')
+    } finally {
+      setSavingModules(false)
+    }
+  }
+
+  const handleSelectGreetingIndex = async (nextIndex: number) => {
+    setGreetingIdx(nextIndex)
+    try {
+      const updated = await api.updateSessionBinding(sessionId, { greetingIndex: nextIndex })
+      tavernStore.setSessionDetail(updated)
+    } catch {
+      // keep local selection even if persistence fails transiently
+    }
+  }
+
   const greetings = detail.greetings || []
   const safeGIdx = greetings.length > 0 ? ((greetingIdx % greetings.length) + greetings.length) % greetings.length : 0
 
@@ -461,15 +410,24 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
           value={tab}
           onChange={setTab}
           items={[
-            { id: 'vars', label: '变量表', icon: <IconTable size={13} /> },
-            { id: 'memory', label: '记忆与开场', count: detail.memory.items.length },
+            { id: 'vars', label: '变量', icon: <IconTable size={13} /> },
+            {
+              id: 'note',
+              label: '调校',
+              icon: <IconSparkles size={13} />,
+              count:
+                (detail.binding.authorNoteEnabled !== false && detail.binding.authorNote.trim()
+                  ? 1
+                  : 0) + (detail.binding.disabledWritingModuleIds?.length ? 1 : 0) || undefined,
+            },
+            { id: 'memory', label: '记忆', count: detail.memory.items.length },
+            { id: 'gallery', label: '插画' },
             { id: 'diag', label: '诊断' },
           ]}
         />
       </div>
 
       <div className="tv3-sidebar-body">
-        {/* Sub-tab 1: Variables Table */}
         {tab === 'vars' && (
           <>
             <div className="tv3-row">
@@ -536,6 +494,27 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
               />
             )}
 
+            {viewingSnapshot !== null && (
+              <div className="tv3-banner tv3-banner-brand tv3-row-between" style={{ marginTop: 4 }}>
+                <span style={{ fontSize: 12 }}>
+                  正在预览第 {viewingSnapshot.floor} 轮快照（{viewingSnapshot.source}）
+                </span>
+                <div className="tv3-row" style={{ gap: 6 }}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    loading={rollingBack}
+                    onClick={() => void handleRollbackSnapshot(viewingSnapshot.id, viewingSnapshot.floor)}
+                  >
+                    回滚至此检查点
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => setSnapshotId('live')}>
+                    返回实时
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {viewingSnapshot === null && (
               <>
                 <div className="tv3-row" style={{ paddingTop: 4 }}>
@@ -562,113 +541,55 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
           </>
         )}
 
-        {/* Sub-tab 2: Memory & Greetings */}
-        {tab === 'memory' && (
+        {tab === 'note' && (
           <>
-            {greetings.length > 0 && (
-              <div className="tv3-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div className="tv3-row-between">
-                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    开场白切换（{safeGIdx + 1} / {greetings.length}）
-                  </span>
-                  <div className="tv3-row">
-                    {greetings.length > 1 && (
-                      <>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
-                          aria-label="上一段开场白"
-                          title="上一段开场白"
-                          onClick={() => setGreetingIdx((i) => (i - 1 + greetings.length) % greetings.length)}
-                        >
-                          <IconChevron size={13} dir="left" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
-                          aria-label="下一段开场白"
-                          title="下一段开场白"
-                          onClick={() => setGreetingIdx((i) => (i + 1) % greetings.length)}
-                        >
-                          <IconChevron size={13} dir="right" />
-                        </Button>
-                      </>
-                    )}
-                    <Button variant="primary" size="sm" onClick={() => void handleInsertGreeting()}>
-                      <IconPlay size={12} />
-                      <span>填入</span>
-                    </Button>
-                  </div>
-                </div>
-                <div className="tv3-field-hint" style={{ maxHeight: 72, overflow: 'hidden' }}>
-                  {stripGreetingEnvelopes(greetings[safeGIdx] ?? '').slice(0, 180)}
-                </div>
-              </div>
-            )}
-
-            <div className="tv3-row-between">
-              <span className="tv3-section-label" style={{ margin: 0 }}>
-                会话记忆（{detail.memory.items.length}）
-              </span>
-              <Button variant="secondary" size="sm" loading={summarizing} onClick={() => void handleSummarize()}>
-                <IconSparkles size={13} />
-                <span>AI 总结当前剧情</span>
-              </Button>
-            </div>
-
-            <div className="tv3-row">
-              <input
-                className="tv3-input"
-                style={{ flex: 1 }}
-                placeholder="手动补充一条剧情记忆…"
-                value={newMem}
-                onChange={(e) => setNewMem(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    void handleAddMemory()
-                  }
-                }}
-              />
-              <Button variant="primary" size="sm" onClick={() => void handleAddMemory()}>
-                <IconPlus size={13} />
-                <span>添加</span>
-              </Button>
-            </div>
-
-            {detail.memory.items.length === 0 ? (
-              <div className="tv3-field-hint">暂无剧情记忆。</div>
-            ) : (
-              <div className="tv3-list">
-                {detail.memory.items.map((item) => (
-                  <div key={item.id} className="tv3-card" style={{ padding: '10px 12px' }}>
-                    <div className="tv3-row-between" style={{ marginBottom: 4 }}>
-                      <Badge tone={item.source === 'summary' ? 'brand' : 'neutral'}>
-                        {item.source === 'summary' ? 'AI 总结' : '手动记录'}
-                      </Badge>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        iconOnly
-                        aria-label="删除记忆"
-                        onClick={() => void handleDeleteMemory(item.id)}
-                      >
-                        <IconTrash size={13} />
-                      </Button>
-                    </div>
-                    <div style={{ fontSize: 12.5, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
-                      {item.content}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <SidebarAuthorNotePanel
+              binding={detail.binding}
+              experimentalRequestRewrite={bootstrap?.config.experimentalRequestRewrite === true}
+              saving={savingNote}
+              onSave={handleSaveAuthorNote}
+            />
+            <SidebarPresetModulesPanel
+              preset={
+                detail.binding.writingPresetId
+                  ? (bootstrap?.presets ?? []).find((p) => p.id === detail.binding.writingPresetId) ??
+                    detail.writingPreset
+                  : null
+              }
+              disabledModuleIds={detail.binding.disabledWritingModuleIds ?? []}
+              saving={savingModules}
+              onChangeDisabledIds={handleSavePresetModules}
+            />
           </>
         )}
 
-        {/* Sub-tab 3: Session Diagnostics */}
+        {tab === 'memory' && (
+          <SidebarMemoryPanel
+            greetings={greetings}
+            safeGreetingIndex={safeGIdx}
+            onChangeGreetingIndex={(idx) => void handleSelectGreetingIndex(idx)}
+            onInsertGreeting={() => void handleInsertGreeting()}
+            memoryItems={detail.memory.items}
+            newMem={newMem}
+            onChangeNewMem={setNewMem}
+            onAddMemory={() => void handleAddMemory()}
+            onDeleteMemory={(id) => void handleDeleteMemory(id)}
+            summarizing={summarizing}
+            compacting={compacting}
+            onSummarize={() => void handleSummarize()}
+            onCompactMemory={() => void handleCompactMemory()}
+          />
+        )}
+
+        {tab === 'gallery' && (
+          <SidebarGalleryPanel
+            sessionId={sessionId}
+            cardName={detail.card?.name}
+            cardAppearance={detail.card?.appearancePrompt}
+            comfy={bootstrap?.config.comfyui}
+          />
+        )}
+
         {tab === 'diag' && (
           <>
             <div className="tv3-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -722,6 +643,12 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
                   <span>变量 + 记忆</span>
                   <span className="tv3-meter-val">{stats.variables + stats.memory} 字</span>
                 </div>
+                {stats.authorNote > 0 && (
+                  <div className="tv3-meter-row">
+                    <span>作者注释</span>
+                    <span className="tv3-meter-val">{stats.authorNote} 字</span>
+                  </div>
+                )}
                 <div className="tv3-meter-row">
                   <span>总计</span>
                   <span className="tv3-meter-val">{stats.totalChars} 字</span>
@@ -729,11 +656,41 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
               </div>
             </div>
 
-            <Field label="快速导航">
-              <Button variant="secondary" size="sm" onClick={() => tavernStore.openWorkspaceTab('cards')}>
-                <IconExternal size={13} />
-                <span>打开酒馆工作台</span>
-              </Button>
+            <Field label="快速导航与跨端会话存档">
+              <div className="tv3-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                <Button variant="secondary" size="sm" onClick={() => tavernStore.openWorkspaceTab('inspector')}>
+                  <IconInspect size={13} />
+                  <span>请求透视台</span>
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => tavernStore.openWorkspaceTab('cards')}>
+                  <IconExternal size={13} />
+                  <span>打开工作台</span>
+                </Button>
+                <Button variant="ghost" size="sm" loading={archiving} onClick={() => void handleExportArchive()}>
+                  <IconDownload size={13} />
+                  <span>导出存档</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={archiving}
+                  onClick={() => archiveFileRef.current?.click()}
+                >
+                  <IconUpload size={13} />
+                  <span>导入存档</span>
+                </Button>
+                <input
+                  ref={archiveFileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    e.target.value = ''
+                    if (file) void handleImportArchive(file)
+                  }}
+                />
+              </div>
             </Field>
           </>
         )}

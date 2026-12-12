@@ -23,6 +23,8 @@ export interface VarsViewInput {
   lastDiffs: VarDiffInput[]
   revision: number
   canReset: boolean
+  /** True when at least one previous checkpoint snapshot exists for one-tap undo */
+  canUndo?: boolean
 }
 
 function diffCell(value: unknown): string {
@@ -89,6 +91,18 @@ export function buildVarsView(input: VarsViewInput, caps?: DshGoCaps): DshGoView
         diffCell(diff.before),
         diffCell(diff.after),
       ]),
+    })
+  }
+
+  if (input.canUndo) {
+    children.push({
+      type: 'actions',
+      items: [
+        {
+          id: 'rollback-prev',
+          label: L(caps, '撤销上次变量变更', 'Undo last change'),
+        },
+      ],
     })
   }
 

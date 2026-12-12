@@ -12,7 +12,12 @@ src/core/dshgo/          纯函数视图层（领域模型 → v1 JSON 组件树
    types.ts              视图/caps/scope/event/效果类型 + L() 双语 helper
    budget.ts             clampText / measureView / fitViewBudget / flattenVariables / paginate
    strip.ts              状态条文字（≤24 字）
-   session-view.ts       会话总览面板
+   session-tabs.ts       会话枢纽 5 页签切换条（总览/写作预设/世界书/记忆/作者注释）
+   session-view.ts       会话总览子视图
+   presets-view.ts       写作预设快速切换子视图（分页 list + 解除）
+   worldbooks-view.ts    世界书开关与触发模式子视图（分页 list + options）
+   memory-view.ts        剧情记忆查看/AI总结/合并旧记忆/删最新一条子视图
+   author-note-view.ts   作者注释启停、位置与深度调节子视图
    cards-view.ts         选卡面板（分页 list）
    vars-view.ts          变量摘要面板（平铺 keyValue，无树形组件）
    greetings-view.ts     开场白面板（options ≤8 + 预览 + 插入）
@@ -34,9 +39,9 @@ src/host/index.ts        createTavernHost 第 4 步挂载（失败只写 plugin.
 | 位置 | id | 内容 | 点按 |
 |---|---|---|---|
 | 状态条 `composer.strip` | `tavern-strip` | 卡名 + 变量数（≤24 字） | 打开会话面板 |
-| 面板 `panels` | `tavern-session` | 绑定总览（卡/预设/人设/世界书/变量/记忆/开场白/正则）+ 开关 | toggle / open-cards / open-vars / open-greetings |
+| 面板 `panels` | `tavern-session` | 会话枢纽 5 页签（总览 / 写作预设切换 / 世界书开关 / 记忆总结与压缩 / 作者注释与深度） | toggle / session-tab / bind-preset / toggle-worldbook / summarize-memory / compact-memory / toggle-author-note / an-position / an-depth |
 | 面板 | `tavern-cards` | 卡库分页列表（20/页，最多 50 行），当前卡标「使用中」 | bind（写 binding，不强制启用）/ page-prev / page-next |
-| 面板 | `tavern-vars` | 变量平铺摘要（≤24 项）+ 最近变化表（≤8 行）+ 重置确认 | reset-vars（confirmed 才执行） |
+| 面板 | `tavern-vars` | 变量平铺摘要（≤24 项）+ 最近变化表（≤8 行）+ 撤销上次变更 + 重置确认 | rollback-prev / reset-vars（confirmed 才执行） |
 | 面板 | `tavern-greetings` | 开场白选项（≤8）+ 宏展开预览 + 插入按钮 | greeting-select / insert-greeting |
 | 胶囊 `composer.actions` | `tavern-greeting-insert` | 插入当前开场白（宏已展开；>2000 字转复制） | insert / copy+toast |
 | 胶囊 | `tavern-toggle` | 开关酒馆（零注入开关） | toast+refresh |
@@ -79,8 +84,7 @@ dsh-go 原生视图是**受限 JSON 组件树**（v1 16 组件；面板 32 KiB /
    输入框上方出现状态条与两枚胶囊；长按助手消息出现「提取变量 / 存入记忆」。
    异常时看插件详情页「加载状态 / 元数据诊断 / 原生界面」与「引擎日志」。
 
-> 数据提示：手机本机引擎的卡库/会话与电脑是**两套独立数据**。要在手机上用电脑里的
-> 角色卡，需先在手机引擎里导入（网页工作台导入 PNG/JSON），或后续做数据同步。
+> 数据提示：手机本机引擎的卡库/会话与电脑是**两套独立数据**。自 v3.4.0 起，可在电脑端网页工作台「正则与设置 → DSH 集成与迁移」一键导出**跨端素材包**（自动脱敏 API Key），或在右侧边栏「诊断」导出**单会话存档**，拷到手机后直接导入合并即可。
 > SSH/中转主机连电脑时**没有原生插槽**（桥接只随本机运行时安装），只有网页版可用。
 
 ## 4b. 让聊天页「插件」弹层秒开（推荐）

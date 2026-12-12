@@ -22,6 +22,8 @@ import {
 } from '../components/Icons'
 import { Badge, Button, DirtyBar, EmptyState, Field, PillTabs, Toggle } from '../components/ui'
 import { tavernStore, useBootstrap, useTavernStore, type RulesSubTabId } from '../store'
+import { BundleSyncCard } from './BundleSyncCard'
+import { ComfyUiSettingsPanel } from './ComfyUiSettingsPanel'
 
 export function RulesAndSettingsTab() {
   const { bootstrap } = useBootstrap()
@@ -90,6 +92,11 @@ export function RulesAndSettingsTab() {
     setCfgDirty(true)
   }
 
+  const patchComfy = (patch: Partial<TavernConfig['comfyui']>) => {
+    setCfgDraft((prev) => (prev ? { ...prev, comfyui: { ...prev.comfyui, ...patch } } : prev))
+    setCfgDirty(true)
+  }
+
   const handleSaveCfg = async () => {
     if (!cfgDraft) return
     setCfgSaving(true)
@@ -99,6 +106,7 @@ export function RulesAndSettingsTab() {
         enableStatusFallback: cfgDraft.enableStatusFallback,
         enableDisplayRegex: cfgDraft.enableDisplayRegex,
         summaryLlm: cfgDraft.summaryLlm,
+        comfyui: cfgDraft.comfyui,
       })
       await tavernStore.refreshAll()
       setCfgDirty(false)
@@ -269,6 +277,7 @@ export function RulesAndSettingsTab() {
             { id: 'regex', label: '正则与宏', count: regexRules.length },
             { id: 'render', label: '渲染与安全' },
             { id: 'summary', label: '记忆总结模型' },
+            { id: 'comfyui', label: '本地生图' },
             { id: 'integration', label: 'DSH 集成与迁移' },
           ]}
         />
@@ -590,10 +599,33 @@ export function RulesAndSettingsTab() {
               />
             </Field>
           )}
+
+          <Field
+            label="自定义总结系统提示词（可选）"
+            hint="留空则使用内置 RP 前情提要模板；可自定义摘要风格、字数或重点关注的剧情要素。"
+          >
+            <textarea
+              className="tv3-textarea"
+              rows={4}
+              placeholder="留空使用默认提示词…"
+              value={cfgDraft.summaryLlm.customPrompt ?? ''}
+              onChange={(e) => patchSummary({ customPrompt: e.target.value })}
+            />
+          </Field>
         </div>
       )}
 
-      {/* 4. DSH Integration & Migration */}
+      {/* 4. Local ComfyUI Illustration */}
+      {subTab === 'comfyui' && cfgDraft && (
+        <ComfyUiSettingsPanel
+          comfy={cfgDraft.comfyui}
+          onPatch={patchComfy}
+          dirty={cfgDirty}
+          onSaveNow={handleSaveCfg}
+        />
+      )}
+
+      {/* 5. DSH Integration & Migration */}
       {subTab === 'integration' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="tv3-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -688,12 +720,14 @@ export function RulesAndSettingsTab() {
             )}
           </div>
 
+          <BundleSyncCard />
+
           <div className="tv3-card">
             <div className="tv3-row-between">
               <div>
-                <h4 className="tv3-card-title">全量数据备份</h4>
+                <h4 className="tv3-card-title">兼容旧版全量备份</h4>
                 <p className="tv3-card-sub">
-                  将全部角色卡、世界书、写作预设、玩家人设、正则规则与全局配置打包为单个 JSON 文件下载。
+                  快速下载原始 JSON 备份快照（与上方跨端素材包格式完全互通）。
                 </p>
               </div>
               <Button variant="secondary" size="sm" onClick={() => void handleDownloadBackup()}>

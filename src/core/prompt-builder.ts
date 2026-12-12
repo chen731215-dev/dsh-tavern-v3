@@ -413,9 +413,25 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     input.config.injectVariablesToPrompt && input.variables && Object.keys(input.variables).length > 0
       ? `# 当前会话变量状态（请保持数值与设定一致）\n\`\`\`yaml\n${formatVariablesCompact(input.variables)}\n\`\`\``
       : ''
-  const authorNoteText = input.binding.authorNote.trim()
-    ? `# 当前场景作者注释\n${renderCardOrLore(input.binding.authorNote)}`
-    : ''
+  const authorNoteEnabled = input.binding.authorNoteEnabled !== false
+  const authorNotePosition =
+    input.binding.authorNotePosition === 'in-chat' ||
+    input.binding.authorNotePosition === 'before-prompt'
+      ? input.binding.authorNotePosition
+      : 'post-history'
+  const authorNoteDepthRaw = Number(input.binding.authorNoteDepth)
+  const authorNoteDepth = Number.isFinite(authorNoteDepthRaw)
+    ? Math.min(Math.max(Math.round(authorNoteDepthRaw), 0), 20)
+    : 2
+  const authorNoteRole: PromptRoleSegment['role'] =
+    input.binding.authorNoteRole === 'user' || input.binding.authorNoteRole === 'assistant'
+      ? input.binding.authorNoteRole
+      : 'system'
+  const renderedAuthorNote =
+    authorNoteEnabled && input.binding.authorNote.trim()
+      ? renderCardOrLore(input.binding.authorNote)
+      : ''
+  const authorNoteText = renderedAuthorNote ? `# 当前场景作者注释\n${renderedAuthorNote}` : ''
   const postHistoryText = input.card?.postHistoryInstructions?.trim()
     ? renderCardOrLore(input.card.postHistoryInstructions)
     : ''
@@ -432,6 +448,13 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     content: sanitizePromptText(m.layoutBody),
     injectionDepth: m.injectionDepth,
   }))
+  if (authorNoteText && authorNotePosition === 'in-chat') {
+    inChatInjections.push({
+      role: authorNoteRole,
+      content: sanitizePromptText(authorNoteText),
+      injectionDepth: authorNoteDepth,
+    })
+  }
   const pushPre = (text: string, role: PromptRoleSegment['role'] = 'system', layoutText?: string) => {
     if (!text) return
     segments.push(text)
@@ -444,14 +467,26 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     postSegments.push({ role, content: layoutText || content })
   }
   /** Insert plugin-owned post-history guidance BEFORE any trailing `assistant` prefill module. */
-  const pushPostBeforeAssistantPrefill = (content: string) => {
+  const pushPostBeforeAssistantPrefill = (
+    content: string,
+    role: PromptRoleSegment['role'] = 'system',
+  ) => {
     if (!content) return
     segments.push(content)
     let insertAt = postSegments.length
     while (insertAt > 0 && postSegments[insertAt - 1]!.role === 'assistant') {
       insertAt--
     }
-    postSegments.splice(insertAt, 0, { role: 'system', content })
+    postSegments.splice(insertAt, 0, { role, content })
+  }
+  const placeAuthorNoteTail = () => {
+    if (!authorNoteText) return
+    if (authorNotePosition === 'in-chat') {
+      // In non-rewrite DSH mode, still surface in-chat author's note at tail of system prompt.
+      segments.push(authorNoteText)
+    } else if (authorNotePosition === 'post-history') {
+      pushPostBeforeAssistantPrefill(authorNoteText, authorNoteRole)
+    }
   }
   const slotOrder = input.writingPreset?.slotOrder
   const hasExplicitSlots =
@@ -544,7 +579,7 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     }
     if (tailModuleText) segments.push(tailModuleText)
     if (styleText) pushPostBeforeAssistantPrefill(styleText)
-    if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+    placeAuthorNoteTail()
     if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
   } else {
     const charPair = findImplicitCharWrapperPair(evaluatedModules)
@@ -571,7 +606,7 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
       if (variablesText) pushPre(variablesText)
       if (tailModuleText) segments.push(tailModuleText)
       if (styleText) pushPostBeforeAssistantPrefill(styleText)
-      if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+      placeAuthorNoteTail()
       if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
     } else {
       // Standard fallback assembly (pure writing-preset content without UI headings)
@@ -586,9 +621,15 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
       if (memoryText) pushPre(memoryText)
       if (variablesText) pushPre(variablesText)
       if (tailModuleText) segments.push(tailModuleText)
-      if (authorNoteText) pushPostBeforeAssistantPrefill(authorNoteText)
+      placeAuthorNoteTail()
       if (postHistoryText) pushPostBeforeAssistantPrefill(postHistoryText)
     }
+  }
+
+  if (authorNoteText && authorNotePosition === 'before-prompt') {
+    segments.unshift(authorNoteText)
+    preSegments.unshift(authorNoteText)
+    preRoleSegments.unshift({ role: authorNoteRole, content: authorNoteText })
   }
 
   if (personaText && input.persona?.position === 'depth') {

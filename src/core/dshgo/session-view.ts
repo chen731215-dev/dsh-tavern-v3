@@ -6,6 +6,7 @@
  */
 
 import { clampText } from './budget'
+import { buildSessionTabBar } from './session-tabs'
 import { L, type DshGoCaps, type DshGoView } from './types'
 
 export interface SessionViewInput {
@@ -86,6 +87,7 @@ export function buildSessionView(input: SessionViewInput, caps?: DshGoCaps): Dsh
           { label: L(caps, '开场白', 'Greetings'), action: 'open-greetings', icon: 'write' },
         ],
       },
+      buildSessionTabBar('overview', caps),
       // 使用指南安放在会话面板底部：一行 muted 提示（v1 无折叠组件；
       // accordion 在 1.6.1 实测报「1 项有误」，不用）。完整指南见包内 TUTORIAL.md。
       // 网页版切换是 App 动作而非页面，协议禁止插件效果切换界面模式，故只能指引入口。

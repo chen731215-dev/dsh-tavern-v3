@@ -35,6 +35,7 @@ import {
   isStreamingOrIncomplete,
   matchesSelector,
 } from './dom-utils'
+import { mountIllustrationTrailer } from './illustration-trailer'
 import {
   renderFallbackStatusCard,
   renderInteractiveOptions,
@@ -124,6 +125,7 @@ export function decorateMessageElement(
   const enableSandbox = config ? config.enableCardHtmlSandbox : true
   const enableFallback = config ? config.enableStatusFallback : true
   const enableRegex = config ? config.enableDisplayRegex : true
+  const enableComfyBtn = Boolean(config?.comfyui?.enabled && config.comfyui.showMessageButton !== false)
 
   const hasDepthRules =
     enableRegex &&
@@ -144,6 +146,7 @@ export function decorateMessageElement(
       )
     : 'off'
 
+  const msgHash = fnv1a(rawText)
   const sig = [
     detail.sessionId,
     detail.card?.id ?? 'none',
@@ -151,10 +154,11 @@ export function decorateMessageElement(
     enableSandbox ? '1' : '0',
     enableFallback ? '1' : '0',
     enableRegex ? '1' : '0',
+    enableComfyBtn ? '1' : '0',
     depthKey,
     rulesSig,
     String(rawText.length),
-    fnv1a(rawText),
+    msgHash,
   ].join(':')
 
   if (el.dataset.tv3Sig === sig) return
@@ -405,6 +409,16 @@ export function decorateMessageElement(
 
   if (textPass.foldedCount > 0) {
     renderFoldTogglePill(bottomSlot, el, textPass.foldedCount, textPass.setShowRaw)
+  }
+
+  // 8. Optional local ComfyUI 1-click illustration trailer (strictly opt-in & Tavern-only)
+  if (enableComfyBtn) {
+    const disposeIllus = mountIllustrationTrailer(bottomSlot, {
+      sessionId: detail.sessionId,
+      messageText: rawText,
+      messageSig: `${detail.sessionId}:${msgHash}`,
+    })
+    disposers.push(disposeIllus)
   }
 
   const hasTop = topSlot.childElementCount > 0

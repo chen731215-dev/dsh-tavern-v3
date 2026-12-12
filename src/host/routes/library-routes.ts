@@ -19,6 +19,10 @@ import {
   type PlayerPersona,
   type RegexRule,
   type Worldbook,
+  type WorldbookEntry,
+  type WorldbookEntryPatchResponse,
+  type WorldbookMetaPatch,
+  type WorldbookMetaResponse,
   type WritingPreset,
 } from '../../core/index'
 import { resolveEffectiveBinding, resolveSessionResources } from '../session-resolver'
@@ -27,6 +31,7 @@ import {
   MAX_AVATAR_BYTES,
   MAX_BODY_CARD_IMPORT,
   MAX_BODY_DEFAULT,
+  decodeSegment,
   parseImportJson,
   readJsonBody,
   sendJson,
@@ -128,7 +133,7 @@ async function handleEntityCrud<T>(
   }
   if (segments.length === 2) {
     const id = validateIdParam(segments[1]!)
-    if (method === 'PUT') {
+    if (method === 'PUT' || method === 'POST') {
       const body = await readJsonBody<Partial<T>>(req, MAX_BODY_DEFAULT)
       const updated = opts.update(id, body)
       if (!updated) throw new HttpError(404, `${opts.label}不存在：${id}`)
@@ -186,7 +191,7 @@ export async function handleLibraryRoute(
 
   if (resource === 'worldbooks') {
     if (segments.length === 2 && segments[1] === 'import' && method === 'POST') {
-      const body = await readJsonBody<Record<string, unknown>>(req, MAX_BODY_DEFAULT)
+      const body = await readJsonBody<Record<string, unknown>>(req, MAX_BODY_CARD_IMPORT)
       const parsed = parseImportJson(body)
       const fallbackName = String(body.name || body.fileName || '导入世界书').replace(/\.json$/i, '')
       const books = importWorldbookJson(parsed, { fallbackName, source: 'global' })
@@ -204,6 +209,48 @@ export async function handleLibraryRoute(
       else sendOk(res, exported)
       return true
     }
+    if (segments.length === 3 && segments[2] === 'meta' && (method === 'POST' || method === 'PUT')) {
+      const id = validateIdParam(segments[1]!)
+      const body = await readJsonBody<WorldbookMetaPatch>(req, MAX_BODY_DEFAULT)
+      const patch: Partial<Worldbook> = {}
+      if (typeof body.name === 'string') patch.name = body.name
+      if (typeof body.description === 'string') patch.description = body.description
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
+      if (body.triggerMode === 'full' || body.triggerMode === 'keyword') {
+        patch.triggerMode = body.triggerMode
+      }
+      const updated = libraryStore.updateWorldbook(id, patch)
+      if (!updated) throw new HttpError(404, `世界书不存在：${id}`)
+      const resp: WorldbookMetaResponse = {
+        id: updated.id,
+        name: updated.name,
+        description: updated.description,
+        enabled: updated.enabled,
+        triggerMode: updated.triggerMode,
+        updatedAt: updated.updatedAt,
+      }
+      sendOk(res, resp)
+      return true
+    }
+    if (
+      segments.length === 4 &&
+      segments[2] === 'entries' &&
+      (method === 'POST' || method === 'PUT')
+    ) {
+      const id = validateIdParam(segments[1]!)
+      const entryId = decodeSegment(segments[3]!).trim()
+      if (!entryId) throw new HttpError(400, '缺少词条 ID')
+      const body = await readJsonBody<Partial<WorldbookEntry>>(req, MAX_BODY_DEFAULT)
+      const result = libraryStore.updateWorldbookEntry(id, entryId, body)
+      if (!result) throw new HttpError(404, `世界书或词条不存在：${id}/${entryId}`)
+      const resp: WorldbookEntryPatchResponse = {
+        worldbookId: result.book.id,
+        entry: result.entry,
+        updatedAt: result.book.updatedAt,
+      }
+      sendOk(res, resp)
+      return true
+    }
     return handleEntityCrud<Worldbook>(method, segments, req, res, {
       label: '世界书',
       list: () => libraryStore.listWorldbooks(),
@@ -215,7 +262,7 @@ export async function handleLibraryRoute(
 
   if (resource === 'presets') {
     if (segments.length === 2 && segments[1] === 'import' && method === 'POST') {
-      const body = await readJsonBody<Record<string, unknown>>(req, MAX_BODY_DEFAULT)
+      const body = await readJsonBody<Record<string, unknown>>(req, MAX_BODY_CARD_IMPORT)
       const parsed = parseImportJson(body)
       const fallbackName = String(body.name || body.fileName || '导入写作预设').replace(/\.json$/i, '')
       const converted = convertStPreset(parsed, fallbackName)

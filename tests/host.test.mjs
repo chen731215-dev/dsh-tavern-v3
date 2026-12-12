@@ -6,6 +6,7 @@ import path from 'node:path'
 import http from 'node:http'
 import zlib from 'node:zlib'
 import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import { createTavernHost, apply } from '../lib/index.js'
 
 function makeTmpHome() {
@@ -1679,6 +1680,804 @@ test('v3.3.5 Host fresh install defaults: request rewrite & worldbookScanUserOnl
     assert.ok(seenRequest, 'Fresh install MUST auto-activate SPreset tool-channel without manual config save')
     assert.deepEqual(seenRequest.tools.map((t) => t.name), ['soliumbra_reply', 'context'])
     assert.equal(seenRequest.messages[2].source.replayState.blocks[0].thoughtSignature, 'skip_thought_signature_validator')
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.4.0 Host Inspector: live request trace ring-buffer, GET/DELETE /sessions/:sid/inspector & POST /inspector/lab', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return {
+            config,
+            stream() {
+              return (async function* () {
+                yield { type: 'finish', reason: { kind: 'stop' } }
+              })()
+            },
+          }
+        },
+      },
+    }
+    const { ctx } = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(ctx, { dshHome: home })
+    const wb = host.libraryStore.createWorldbook({
+      name: '透视世界书',
+      entries: [
+        { id: 'w1', name: '龙族传闻', keys: ['巨龙'], content: '北方雪山栖息着古龙', enabled: true, constant: false, order: 1, position: 'after' },
+      ],
+    })
+    host.sessionStore.saveBinding('s-insp', {
+      enabled: true,
+      cardId: null,
+      writingPresetId: null,
+      personaId: null,
+      worldbookIds: [wb.id],
+      worldbookSelectionExplicit: true,
+      greetingIndex: 0,
+      authorNote: '',
+      worldbookMode: 'keyword',
+    })
+    host.sessionStore.replaceState('s-insp', { lv: 5 }, 'manual', 1)
+
+    const req = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      sessionId: 's-insp',
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+        { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'cwd=/tmp' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '打听巨龙的消息' }] },
+      ],
+    }
+    for await (const _ of llmListener(req, async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })) {}
+
+    const inspRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/s-insp/inspector')
+    assert.equal(inspRes.statusCode, 200)
+    assert.equal(inspRes.json.data.traces.length, 1)
+    assert.equal(inspRes.json.data.traces[0].droppedContextCount, 1)
+    assert.equal(inspRes.json.data.traces[0].rewriteActive, true)
+
+    // Interactive lab: EJS + Worldbook + Semantic tags
+    const labRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/inspector/lab', {
+      sessionId: 's-insp',
+      sampleText: '<think_nya>喵思考</think_nya><game>正文内容</game><options><option>前进</option><option>后退</option></options>',
+      mode: 'display',
+      placement: 2,
+      testEjs: '<%_ if (getvar("lv") >= 5) { _%>满级<%_ } _%>',
+      testWorldbookInput: '我想知道巨龙在哪',
+    })
+    assert.equal(labRes.statusCode, 200)
+    assert.equal(labRes.json.data.ejsOutput, '满级')
+    assert.equal(labRes.json.data.semanticSummary.thinkingCount, 1)
+    assert.equal(labRes.json.data.semanticSummary.optionCount, 2)
+    assert.equal(labRes.json.data.worldbookTrace.includedCount, 1)
+
+    // Clear in-memory traces
+    const delRes = await invokeApi(host.requestHandler, 'DELETE', '/api/tavern/sessions/s-insp/inspector')
+    assert.equal(delRes.statusCode, 200)
+    const afterClear = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/s-insp/inspector')
+    assert.equal(afterClear.json.data.traces.length, 0)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.4.0 Portable Library Bundle & Session Archive: dryRun, conflict strategies, API key redaction & cross-device restore', async () => {
+  const homeA = makeTmpHome()
+  const homeB = makeTmpHome()
+  try {
+    const hostA = createTavernHost(makeMockCtx().ctx, { dshHome: homeA })
+    const hostB = createTavernHost(makeMockCtx().ctx, { dshHome: homeB })
+
+    // Populate Device A (including a secret summary API key)
+    hostA.libraryStore.updateConfig({
+      summaryLlm: { mode: 'custom', baseUrl: 'https://example.test/v1', apiKey: 'sk-super-secret', model: 'm1', autoSummary: true, autoSummaryInterval: 10, providerId: '', customPrompt: '自定义摘要模板' },
+    })
+    const wbA = hostA.libraryStore.createWorldbook({
+      name: '共享世界书',
+      entries: [{ id: 'e1', name: '规则', keys: ['k'], content: '内容', enabled: true, constant: true, order: 1 }],
+    })
+    const cardA = hostA.libraryStore.createCard({
+      name: '艾莉丝',
+      description: '旅人',
+      embeddedWorldbookId: wbA.id,
+      initvarData: { gold: 100 },
+    })
+    hostA.sessionStore.saveBinding('sess-a', {
+      enabled: true,
+      cardId: cardA.id,
+      writingPresetId: null,
+      personaId: null,
+      worldbookIds: [wbA.id],
+      worldbookSelectionExplicit: true,
+      authorNote: '注意氛围',
+      greetingIndex: 0,
+      worldbookMode: 'keyword',
+    })
+    hostA.sessionStore.replaceState('sess-a', { gold: 250, hp: 90 }, 'manual', 3)
+    hostA.sessionStore.addMemoryItem('sess-a', '在酒馆结识了艾莉丝', 'manual')
+
+    // 1. Export bundle from Device A and verify secret redaction
+    const expRes = await invokeApi(hostA.requestHandler, 'GET', '/api/tavern/bundle/export')
+    assert.equal(expRes.statusCode, 200)
+    const bundle = expRes.json.data
+    assert.equal(bundle.format, 'dsh-tavern-library-bundle')
+    assert.equal(bundle.config.summaryLlm.apiKey, '', 'Exported bundle MUST redact summaryLlm.apiKey')
+    assert.equal(bundle.config.summaryLlm.customPrompt, '自定义摘要模板')
+
+    // 2. Device B already has a local API key and a same-named card -> dryRun + rename strategy
+    hostB.libraryStore.updateConfig({
+      summaryLlm: { mode: 'custom', baseUrl: 'https://local.test/v1', apiKey: 'sk-device-b-key', model: 'local', autoSummary: false, autoSummaryInterval: 20, providerId: '' },
+    })
+    hostB.libraryStore.createCard({ name: '艾莉丝', description: '本地旧卡' })
+
+    const dryRes = await invokeApi(hostB.requestHandler, 'POST', '/api/tavern/bundle/import', {
+      bundle,
+      strategy: 'rename',
+      includeConfig: true,
+      dryRun: true,
+    })
+    assert.equal(dryRes.statusCode, 200)
+    assert.equal(dryRes.json.data.dryRun, true)
+    assert.equal(dryRes.json.data.counts.cards.renamed, 1)
+    assert.equal(hostB.libraryStore.listCards().length, 1, 'dryRun must NOT mutate disk')
+
+    const impRes = await invokeApi(hostB.requestHandler, 'POST', '/api/tavern/bundle/import', {
+      bundle,
+      strategy: 'rename',
+      includeConfig: true,
+      dryRun: false,
+    })
+    assert.equal(impRes.statusCode, 200)
+    assert.equal(hostB.libraryStore.listCards().length, 2)
+    assert.equal(hostB.libraryStore.getConfig().summaryLlm.apiKey, 'sk-device-b-key', 'Bundle import must NEVER clobber local API key')
+    assert.equal(hostB.libraryStore.getConfig().summaryLlm.customPrompt, '自定义摘要模板')
+
+    // 3. Export Session Archive from Device A and restore into Device B (matches card/worldbook by name!)
+    const archExp = await invokeApi(hostA.requestHandler, 'GET', '/api/tavern/sessions/sess-a/archive')
+    assert.equal(archExp.statusCode, 200)
+    assert.equal(archExp.json.data.referencedNames.card, '艾莉丝')
+
+    const archImp = await invokeApi(hostB.requestHandler, 'POST', '/api/tavern/sessions/sess-b/archive', {
+      archive: archExp.json.data,
+    })
+    assert.equal(archImp.statusCode, 200)
+    assert.equal(archImp.json.data.bindingRestored, true)
+    assert.equal(archImp.json.data.variablesRestored, true)
+    assert.equal(archImp.json.data.memoryRestored, true)
+    assert.equal(archImp.json.data.detail.variables.state.gold, 250)
+    assert.equal(archImp.json.data.detail.memory.items.length, 1)
+    assert.ok(archImp.json.data.detail.card, 'Should resolve card by name fallback on Device B')
+
+    hostA.dispose()
+    hostB.dispose()
+  } finally {
+    fs.rmSync(homeA, { recursive: true, force: true })
+    fs.rmSync(homeB, { recursive: true, force: true })
+  }
+})
+
+test('v3.4.0 Variable Checkpoint Rollback & Memory Compaction with custom summary prompt', async () => {
+  const home = makeTmpHome()
+  let server = null
+  try {
+    const receivedPrompts = []
+    server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        receivedPrompts.push(body.messages[0]?.content ?? '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: '合并后的精炼剧情总览。' } }],
+          }),
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+
+    const host = createTavernHost(makeMockCtx().ctx, { dshHome: home })
+    host.libraryStore.updateConfig({
+      summaryLlm: {
+        mode: 'custom',
+        providerId: '',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: 'test-key',
+        model: 'test-model',
+        autoSummary: false,
+        autoSummaryInterval: 10,
+        customPrompt: '请用武侠章回体总结剧情。',
+      },
+    })
+
+    // 1. Non-destructive variable rollback
+    host.sessionStore.replaceState('s-rb', { hp: 100, gold: 10 }, 'manual', 1)
+    const snap1 = host.sessionStore.getVariables('s-rb').snapshots[0]
+    host.sessionStore.replaceState('s-rb', { hp: 5, gold: 0 }, 'message', 2)
+    assert.equal(host.sessionStore.getVariables('s-rb').state.hp, 5)
+
+    const rbRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/sessions/s-rb/variables', {
+      mode: 'rollback',
+      snapshotId: snap1.id,
+    })
+    assert.equal(rbRes.statusCode, 200)
+    assert.equal(rbRes.json.data.variables.state.hp, 100)
+    assert.equal(rbRes.json.data.variables.state.gold, 10)
+    assert.equal(rbRes.json.data.variables.snapshots.at(-1).source, 'rollback')
+
+    // 2. Custom summary prompt is forwarded to LLM + memory compaction condenses oldest entries
+    host.sessionStore.addMemoryItem('s-rb', '第一幕：初入江湖', 'manual')
+    host.sessionStore.addMemoryItem('s-rb', '第二幕：客栈遇险', 'manual')
+    host.sessionStore.addMemoryItem('s-rb', '第三幕：拜师学艺', 'manual')
+    host.sessionStore.addMemoryItem('s-rb', '第四幕：下山历练', 'manual')
+
+    const compactRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/sessions/s-rb/memory/compact', {
+      keepLatest: 2,
+    })
+    assert.equal(compactRes.statusCode, 200)
+    assert.equal(compactRes.json.data.compactedCount, 2)
+    assert.equal(compactRes.json.data.memory.items.length, 3, '2 old items compacted to 1 + 2 kept = 3')
+    assert.equal(compactRes.json.data.memory.items[0].content, '合并后的精炼剧情总览。')
+    assert.equal(compactRes.json.data.memory.items[1].content, '第三幕：拜师学艺')
+
+    // 3. Author Note position/depth/role/enabled persist via PUT binding and round-trip via session archive
+    const anRes = await invokeApi(host.requestHandler, 'PUT', '/api/tavern/sessions/s-rb/binding', {
+      enabled: true,
+      authorNote: '保持悬疑基调',
+      authorNoteEnabled: true,
+      authorNotePosition: 'in-chat',
+      authorNoteDepth: 3,
+      authorNoteRole: 'user',
+    })
+    assert.equal(anRes.statusCode, 200)
+    assert.equal(anRes.json.data.binding.authorNotePosition, 'in-chat')
+    assert.equal(anRes.json.data.binding.authorNoteDepth, 3)
+    assert.equal(anRes.json.data.binding.authorNoteRole, 'user')
+    assert.equal(anRes.json.data.binding.authorNoteEnabled, true)
+
+    const expArch = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/s-rb/archive')
+    assert.equal(expArch.statusCode, 200)
+    const impArch = await invokeApi(host.requestHandler, 'POST', '/api/tavern/sessions/s-rb-copy/archive', {
+      archive: expArch.json.data,
+    })
+    assert.equal(impArch.statusCode, 200)
+    assert.equal(impArch.json.data.detail.binding.authorNote, '保持悬疑基调')
+    assert.equal(impArch.json.data.detail.binding.authorNotePosition, 'in-chat')
+    assert.equal(impArch.json.data.detail.binding.authorNoteDepth, 3)
+    assert.equal(impArch.json.data.detail.binding.authorNoteRole, 'user')
+
+    // 4. Worldbook update accepts both PUT and POST (and pre-parsed req.body without hanging)
+    const wb = host.libraryStore.createWorldbook({ name: '测试开关世界书', enabled: true })
+    const postToggle = await invokeApi(host.requestHandler, 'POST', `/api/tavern/worldbooks/${wb.id}`, {
+      enabled: false,
+    })
+    assert.equal(postToggle.statusCode, 200)
+    assert.equal(postToggle.json.data.enabled, false)
+    assert.equal(host.libraryStore.getWorldbook(wb.id).enabled, false)
+
+    const putToggle = await invokeApi(host.requestHandler, 'PUT', `/api/tavern/worldbooks/${wb.id}`, {
+      enabled: true,
+    })
+    assert.equal(putToggle.statusCode, 200)
+    assert.equal(putToggle.json.data.enabled, true)
+
+    // 5. Surgical worldbook meta & entry toggle routes (lightweight payloads, entries preserved)
+    const wbWithEntries = host.libraryStore.createWorldbook({
+      name: '即时开关测试书',
+      enabled: true,
+      triggerMode: 'keyword',
+      entries: [
+        {
+          id: 'e-1',
+          name: '核心设定',
+          keys: ['核心'],
+          content: '第一条设定正文',
+          enabled: true,
+          constant: false,
+          order: 10,
+          position: 'after',
+        },
+        {
+          id: 'e-2',
+          name: '补充设定',
+          keys: ['补充'],
+          content: '第二条设定正文',
+          enabled: true,
+          constant: true,
+          order: 20,
+          position: 'before',
+        },
+      ],
+    })
+
+    const metaRes = await invokeApi(
+      host.requestHandler,
+      'POST',
+      `/api/tavern/worldbooks/${wbWithEntries.id}/meta`,
+      { enabled: false, triggerMode: 'full' },
+    )
+    assert.equal(metaRes.statusCode, 200)
+    assert.equal(metaRes.json.data.enabled, false)
+    assert.equal(metaRes.json.data.triggerMode, 'full')
+    assert.equal(metaRes.json.data.entries, undefined) // compact response omits entries
+    assert.equal(host.libraryStore.getWorldbook(wbWithEntries.id).entries.length, 2)
+    assert.equal(host.libraryStore.getWorldbook(wbWithEntries.id).enabled, false)
+
+    const entryRes = await invokeApi(
+      host.requestHandler,
+      'POST',
+      `/api/tavern/worldbooks/${wbWithEntries.id}/entries/e-1`,
+      { enabled: false, constant: true },
+    )
+    assert.equal(entryRes.statusCode, 200)
+    assert.equal(entryRes.json.data.entry.id, 'e-1')
+    assert.equal(entryRes.json.data.entry.enabled, false)
+    assert.equal(entryRes.json.data.entry.constant, true)
+    const reloadedBook = host.libraryStore.getWorldbook(wbWithEntries.id)
+    assert.equal(reloadedBook.entries.find((e) => e.id === 'e-1').enabled, false)
+    assert.equal(reloadedBook.entries.find((e) => e.id === 'e-1').constant, true)
+    assert.equal(reloadedBook.entries.find((e) => e.id === 'e-2').enabled, true)
+
+    // 6. Async-iterable Node Readable stream (multi-chunk > 128 KB) & Web ReadableStream req.body guard
+    const largeContent = '设'.repeat(50000)
+    const largePayload = JSON.stringify({
+      name: '大体积世界书',
+      enabled: true,
+      triggerMode: 'keyword',
+      entries: [
+        {
+          id: 'e-big',
+          name: '大词条',
+          keys: ['大'],
+          content: largeContent,
+          enabled: true,
+          constant: false,
+          order: 1,
+          position: 'after',
+        },
+      ],
+    })
+    const chunkSize = 16384
+    const bufPayload = Buffer.from(largePayload, 'utf8')
+    const parts = []
+    for (let i = 0; i < bufPayload.length; i += chunkSize) {
+      parts.push(bufPayload.subarray(i, i + chunkSize))
+    }
+    const streamReq = Readable.from(parts)
+    streamReq.method = 'POST'
+    streamReq.url = `/api/tavern/worldbooks/${wbWithEntries.id}`
+    streamReq.headers = { 'content-type': 'application/json' }
+    const streamResChunks = []
+    const streamHeaders = {}
+    let streamStatus = 0
+    await host.requestHandler(streamReq, {
+      writeHead(code, hdrs) {
+        streamStatus = code
+        Object.assign(streamHeaders, hdrs)
+      },
+      end(chunk) {
+        if (chunk) streamResChunks.push(Buffer.from(chunk))
+      },
+    })
+    assert.equal(streamStatus, 200)
+    assert.ok(Number(streamHeaders['Content-Length']) > 0)
+    assert.equal(host.libraryStore.getWorldbook(wbWithEntries.id).entries[0].content.length, 50000)
+
+    // Web Fetch Request-like object whose `body` is a ReadableStream (must not be treated as JSON object!)
+    const webPayloadBytes = Buffer.from(JSON.stringify({ enabled: true }), 'utf8')
+    let pulled = false
+    const webReq = {
+      method: 'POST',
+      url: `/api/tavern/worldbooks/${wbWithEntries.id}/meta`,
+      headers: { 'content-type': 'application/json' },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (!pulled) {
+                pulled = true
+                return { done: false, value: new Uint8Array(webPayloadBytes) }
+              }
+              return { done: true, value: undefined }
+            },
+            releaseLock() {},
+          }
+        },
+      },
+    }
+    let webStatus = 0
+    const webChunks = []
+    await host.requestHandler(webReq, {
+      writeHead(code) {
+        webStatus = code
+      },
+      end(chunk) {
+        if (chunk) webChunks.push(Buffer.from(chunk))
+      },
+    })
+    assert.equal(webStatus, 200)
+    assert.equal(JSON.parse(Buffer.concat(webChunks).toString('utf8')).data.enabled, true)
+
+    // 7. Preset import supports UTF-8 BOM jsonText, legacy top-level prompt keys, and wrapped prompt map
+    const bomPreset = `\uFEFF${JSON.stringify({
+      name: 'BOM旧格式预设',
+      main_prompt: '保持克制细腻的叙事风格。',
+      post_history_instructions: '每轮推进一个具体动作。',
+    })}`
+    const bomRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/presets/import', {
+      jsonText: bomPreset,
+      name: 'bom-test',
+    })
+    assert.equal(bomRes.statusCode, 201)
+    assert.equal(bomRes.json.data.name, 'BOM旧格式预设')
+    assert.equal(bomRes.json.data.modules.length, 2)
+
+    const mapWrappedRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/presets/import', {
+      data: {
+        preset: {
+          name: 'Map包裹预设',
+          prompts: {
+            a: { identifier: 'p1', name: '文风', role: 'system', enabled: true, content: '电影镜头感描写。' },
+          },
+          prompt_order: [{ character_id: 100001, order: [{ identifier: 'missing_id', enabled: true }] }],
+        },
+      },
+    })
+    assert.equal(mapWrappedRes.statusCode, 201)
+    assert.equal(mapWrappedRes.json.data.modules.length, 1)
+    assert.equal(mapWrappedRes.json.data.modules[0].name, '文风')
+
+    host.dispose()
+  } finally {
+    if (server) server.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.4.0 Local ComfyUI integration: status probe, Qwen-Image 2.1 Turbo generate, same-origin image proxy & gallery CRUD', async () => {
+  const home = makeTmpHome()
+  let comfyServer
+  try {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+    let capturedPromptGraph = null
+    let lastPromptId = 'pid-test-1'
+
+    comfyServer = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1')
+      if (u.pathname === '/system_stats') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            system: { comfyui_version: '0.48.0', pytorch_version: '2.6.0+mock' },
+            devices: [{ name: 'Mock GPU Device', type: 'cuda', vram_total: 16 * 1024 ** 3, vram_free: 12 * 1024 ** 3 }],
+          }),
+        )
+        return
+      }
+      if (u.pathname === '/queue') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ queue_running: [], queue_pending: [] }))
+        return
+      }
+      if (u.pathname === '/prompt' && req.method === 'POST') {
+        let body = ''
+        req.on('data', (c) => (body += c))
+        req.on('end', () => {
+          const parsed = JSON.parse(body)
+          capturedPromptGraph = parsed.prompt
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ prompt_id: lastPromptId }))
+        })
+        return
+      }
+      if (u.pathname === `/history/${lastPromptId}`) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            [lastPromptId]: {
+              status: { status_str: 'success', completed: true },
+              outputs: {
+                '13': { images: [{ filename: 'dsh_tavern_00001_.png', subfolder: '', type: 'output' }] },
+              },
+            },
+          }),
+        )
+        return
+      }
+      if (u.pathname === '/view') {
+        res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(fakePng.length) })
+        res.end(fakePng)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise((resolve) => comfyServer.listen(0, '127.0.0.1', resolve))
+    const comfyPort = comfyServer.address().port
+    const comfyUrl = `http://127.0.0.1:${comfyPort}`
+
+    const { ctx } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+
+    const card = host.libraryStore.createCard({
+      name: '艾拉',
+      appearancePrompt: '银发高马尾，琥珀色眼眸，深蓝斗篷',
+      description: '酒馆冒险者',
+    })
+    host.sessionStore.saveBinding('sess-comfy', { enabled: true, cardId: card.id })
+    host.libraryStore.updateConfig({
+      comfyui: {
+        ...host.libraryStore.getConfig().comfyui,
+        enabled: true,
+        baseUrl: comfyUrl,
+        width: 832,
+        height: 1216,
+      },
+    })
+
+    // 1. Status probe
+    const stRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/comfyui/status')
+    assert.equal(stRes.statusCode, 200)
+    assert.equal(stRes.json.data.connected, true)
+    assert.equal(stRes.json.data.comfyuiVersion, '0.48.0')
+    assert.equal(stRes.json.data.devices[0].name, 'Mock GPU Device')
+
+    // 2. Generate illustration from message with <image> cue + card appearance
+    const genRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/generate', {
+      sessionId: 'sess-comfy',
+      messageText: '<think>思考内容忽略</think>艾拉推开木门。<image>雨夜酒馆门口，提着油灯回望</image>',
+      messageSig: 'sig-1234',
+      seed: 424242,
+    })
+    assert.equal(genRes.statusCode, 201)
+    assert.equal(genRes.json.data.image.width, 832)
+    assert.equal(genRes.json.data.image.height, 1216)
+    assert.equal(genRes.json.data.image.seed, 424242)
+    assert.equal(genRes.json.data.image.messageSig, 'sig-1234')
+    assert.ok(capturedPromptGraph['5'].inputs.prompt.includes('银发高马尾'))
+    assert.ok(capturedPromptGraph['5'].inputs.prompt.includes('雨夜酒馆门口'))
+    assert.ok(!capturedPromptGraph['5'].inputs.prompt.includes('思考内容忽略'))
+    assert.equal(capturedPromptGraph['6'].inputs.width, 832)
+    assert.equal(capturedPromptGraph['6'].inputs.height, 1216)
+    assert.equal(capturedPromptGraph['7'].inputs.noise_seed, 424242)
+
+    // 3. Same-origin image proxy serves exact PNG bytes
+    const imgUrl = genRes.json.data.image.url
+    const rawChunks = []
+    let imgStatus = 0
+    const imgHeaders = {}
+    const imgReq = new EventEmitter()
+    imgReq.method = 'GET'
+    imgReq.url = imgUrl
+    imgReq.headers = {}
+    await host.requestHandler(imgReq, {
+      writeHead(code, hdrs) {
+        imgStatus = code
+        Object.assign(imgHeaders, hdrs)
+      },
+      end(chunk) {
+        if (chunk) rawChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      },
+    })
+    assert.equal(imgStatus, 200)
+    assert.equal(imgHeaders['Content-Type'], 'image/png')
+    assert.equal(imgHeaders['X-Content-Type-Options'], 'nosniff')
+    assert.deepEqual(Buffer.concat(rawChunks), fakePng)
+
+    // Path traversal blocked
+    const badImg = await invokeApi(host.requestHandler, 'GET', '/api/tavern/comfyui/images/sess-comfy/..%2Fsecret.png')
+    assert.equal(badImg.statusCode, 404)
+
+    // 4. Gallery list & delete
+    const listRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-comfy/gallery')
+    assert.equal(listRes.statusCode, 200)
+    assert.equal(listRes.json.data.images.length, 1)
+
+    const delRes = await invokeApi(
+      host.requestHandler,
+      'DELETE',
+      `/api/tavern/sessions/sess-comfy/gallery/${genRes.json.data.image.id}`,
+    )
+    assert.equal(delRes.statusCode, 200)
+    assert.equal(delRes.json.data.deleted, true)
+    assert.equal(delRes.json.data.images.length, 0)
+
+    // 5. Storyboard splitter (4-panel & 9-panel) + composite manga sheet save
+    const sb4 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/storyboard', {
+      sessionId: 'sess-comfy',
+      panelCount: 4,
+      text: '<think>跳过</think>第一段：暴雨夜的酒馆门被推开。\n第二段：银发少女抖落斗篷上的雨水。\n第三段：她在吧台前坐下，推过一枚古老金币。\n第四段：烛火映出她琥珀色眼中一闪而过的冷光。',
+    })
+    assert.equal(sb4.statusCode, 200)
+    assert.equal(sb4.json.data.panels.length, 4)
+    assert.ok(sb4.json.data.panels[0].prompt.includes('暴雨夜'))
+    assert.ok(!sb4.json.data.panels[0].prompt.includes('跳过'))
+
+    const sb9 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/storyboard', {
+      sessionId: 'sess-comfy',
+      panelCount: 9,
+      text: '第一幕雨夜启程。第二幕穿过森林。第三幕遇见旅人。第四幕抵达古城。第五幕推开石门。第六幕火把燃起。第七幕发现密信。第八幕黑影逼近。第九幕拔剑对峙。',
+    })
+    assert.equal(sb9.statusCode, 200)
+    assert.equal(sb9.json.data.panels.length, 9)
+
+    const validPngBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(32, 1),
+    ])
+    const compRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/save-composite', {
+      sessionId: 'sess-comfy',
+      fileBase64: `data:image/png;base64,${validPngBytes.toString('base64')}`,
+      prompt: '四格漫画拼版页',
+      width: 1614,
+      height: 1614,
+      messageSig: 'sig-comic-4',
+    })
+    assert.equal(compRes.statusCode, 201)
+    assert.equal(compRes.json.data.image.width, 1614)
+    assert.equal(compRes.json.data.image.messageSig, 'sig-comic-4')
+
+    const badComp = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/save-composite', {
+      sessionId: 'sess-comfy',
+      fileBase64: Buffer.from('not-a-real-image-at-all-1234567890').toString('base64'),
+      prompt: 'bad',
+      width: 512,
+      height: 512,
+    })
+    assert.equal(badComp.statusCode, 400)
+
+    const lpRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-comfy/latest-paragraphs')
+    assert.equal(lpRes.statusCode, 200)
+    assert.ok(Array.isArray(lpRes.json.data.paragraphs))
+
+    host.dispose()
+  } finally {
+    if (comfyServer) comfyServer.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('v3.4.0 Stream truncation & anomaly diagnostics: captures llm/stream finish/errors, turn/end fallback, stream-status API & zero-intervention', async () => {
+  const home = makeTmpHome()
+  try {
+    let llmListener = null
+    const fakeSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return { config, stream: () => (async function* () {})() }
+        },
+      },
+    }
+
+    const mock = makeMockCtx({ llmSub: fakeSub })
+    const host = createTavernHost(mock.ctx, { dshHome: home })
+    host.libraryStore.updateConfig({ experimentalRequestRewrite: false })
+
+    // Enable Tavern on sess-diag; leave sess-coding disabled (zero-intervention)
+    host.sessionStore.saveBinding('sess-diag', { enabled: true })
+
+    // 1. Passthrough llm/stream ending with max-tokens -> captured & exposed via /stream-status and /sessions/:sid
+    assert.ok(llmListener, 'llm/stream listener must be mounted')
+    const out1 = []
+    for await (const c of llmListener(
+      {
+        sessionId: 'sess-diag',
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        maxTokens: 2048,
+        messages: [{ role: 'user', content: [{ type: 'text', text: '继续写下一章' }] }],
+      },
+      () =>
+        (async function* () {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: '雨夜的酒馆门被缓缓推开，烛火摇曳不止……' }
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        })(),
+    )) {
+      out1.push(c)
+    }
+    assert.equal(out1.length, 3)
+
+    const st1 = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(st1.statusCode, 200)
+    assert.equal(st1.json.data.diagnostic.kind, 'max-tokens')
+    assert.equal(st1.json.data.diagnostic.isAbnormal, true)
+    assert.equal(st1.json.data.diagnostic.canContinue, true)
+    assert.equal(st1.json.data.diagnostic.canRegenerate, true)
+    assert.ok(st1.json.data.diagnostic.emittedChars >= 15)
+
+    const detail1 = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag')
+    assert.equal(detail1.statusCode, 200)
+    assert.equal(detail1.json.data.lastStreamDiagnostic.kind, 'max-tokens')
+
+    // 2. Dismiss via DELETE /stream-status
+    const del1 = await invokeApi(host.requestHandler, 'DELETE', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(del1.statusCode, 200)
+    const stCleared = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(stCleared.json.data.diagnostic, null)
+
+    // 3. Thrown timeout error in llm/stream -> captured AND rethrown untouched
+    let caught = null
+    try {
+      for await (const _c of llmListener(
+        { sessionId: 'sess-diag', provider: 'openai', model: 'gpt-4o', messages: [] },
+        () =>
+          (async function* () {
+            throw Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' })
+          })(),
+      )) {
+        // noop
+      }
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught, 'original stream error must be rethrown to DSH')
+    const stTimeout = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(stTimeout.json.data.diagnostic.kind, 'timeout')
+    assert.equal(stTimeout.json.data.diagnostic.isAbnormal, true)
+
+    // 4. User abort turn/end clears active abnormal diagnostic
+    for (const fn of mock.sessionEventListeners) {
+      fn({ id: 'sess-diag' }, { type: 'turn/end', data: { reason: { kind: 'aborted', reason: 'user' } } })
+    }
+    const stAborted = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(stAborted.json.data.diagnostic, null)
+
+    // 5. turn/end fallback captures content-filter / upstream error even without llm/stream
+    for (const fn of mock.sessionEventListeners) {
+      fn(
+        { id: 'sess-diag' },
+        {
+          type: 'turn/end',
+          data: { reason: { kind: 'error', error: { code: 'PROHIBITED_CONTENT', message: 'blocked by safety filter' } } },
+        },
+      )
+    }
+    const stFilter = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/stream-status')
+    assert.equal(stFilter.json.data.diagnostic.kind, 'content-filter')
+    assert.equal(stFilter.json.data.diagnostic.canRegenerate, true)
+
+    // 6. Inspector includes diagnostics history
+    const insp = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-diag/inspector')
+    assert.equal(insp.statusCode, 200)
+    assert.ok(Array.isArray(insp.json.data.diagnostics))
+    assert.ok(insp.json.data.diagnostics.length >= 3)
+
+    // 7. Zero-intervention: disabled session records nothing
+    for await (const _c of llmListener(
+      { sessionId: 'sess-coding', provider: 'deepseek', model: 'deepseek-chat', messages: [] },
+      () =>
+        (async function* () {
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        })(),
+    )) {
+      // noop
+    }
+    const stCoding = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-coding/stream-status')
+    assert.equal(stCoding.json.data.diagnostic, null)
 
     host.dispose()
   } finally {

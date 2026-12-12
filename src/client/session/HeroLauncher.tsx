@@ -11,6 +11,7 @@ import { api } from '../api'
 import { IconChevron, IconPlay, IconX } from '../components/Icons'
 import { Badge, Button, monogramGradient } from '../components/ui'
 import { tavernStore, useBootstrap, useSessionDetail, type DshInputActionsLike } from '../store'
+import { StreamStatusBanner } from './StreamStatusBanner'
 
 interface ConversationSnapLike {
   activeTargets?: ReadonlySet<string>
@@ -114,61 +115,77 @@ export function HeroLauncher({
     }
   }, [sessionId, detail?.card?.id, detail?.binding.greetingIndex, detail?.defaultGreetingIndex])
 
-  if (!sessionId || dismissed) {
+  if (!sessionId) {
     return null
+  }
+
+  const streamBanner = (
+    <StreamStatusBanner
+      sessionId={sessionId}
+      enabled={Boolean(detail?.binding.enabled)}
+      initialDiagnostic={detail?.lastStreamDiagnostic ?? null}
+      useSession={useSession}
+    />
+  )
+
+  if (dismissed) {
+    return streamBanner
   }
 
   // Blank-session opt-in starter bar when Tavern is not yet enabled on this session
   if (!detail?.binding.enabled || !detail.card) {
     const hasCards = (bootstrap?.cards?.length ?? 0) > 0
     return (
-      <BlankStateGate useConversation={useConversation} useSession={useSession}>
-        {(isBlank) => {
-          if (!isBlank) return null
-          return (
-            <div className="tv3-hero-compact">
-              <span>
-                {hasCards
-                  ? `酒馆就绪（共 ${bootstrap?.cards.length} 张角色卡）— 想在当前会话开启角色扮演？`
-                  : '酒馆工作台就绪 — 导入角色卡即可开启角色扮演'}
-              </span>
-              <div className="tv3-row">
-                {hasCards ? (
+      <>
+        {streamBanner}
+        <BlankStateGate useConversation={useConversation} useSession={useSession}>
+          {(isBlank) => {
+            if (!isBlank) return null
+            return (
+              <div className="tv3-hero-compact">
+                <span>
+                  {hasCards
+                    ? `酒馆就绪（共 ${bootstrap?.cards.length} 张角色卡）— 想在当前会话开启角色扮演？`
+                    : '酒馆工作台就绪 — 导入角色卡即可开启角色扮演'}
+                </span>
+                <div className="tv3-row">
+                  {hasCards ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => tavernStore.openBindingModal(sessionId)}
+                    >
+                      选择角色并启用酒馆
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => tavernStore.openWorkspaceTab('cards')}
+                    >
+                      打开酒馆工作台
+                    </Button>
+                  )}
                   <Button
-                    variant="secondary"
+                    variant="ghost"
                     size="sm"
-                    onClick={() => tavernStore.openBindingModal(sessionId)}
+                    iconOnly
+                    aria-label="本次隐藏"
+                    onClick={() => setDismissed(true)}
                   >
-                    选择角色并启用酒馆
+                    <IconX size={13} />
                   </Button>
-                ) : (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => tavernStore.openWorkspaceTab('cards')}
-                  >
-                    打开酒馆工作台
-                  </Button>
-                )}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  aria-label="本次隐藏"
-                  onClick={() => setDismissed(true)}
-                >
-                  <IconX size={13} />
-                </Button>
+                </div>
               </div>
-            </div>
-          )
-        }}
-      </BlankStateGate>
+            )
+          }}
+        </BlankStateGate>
+      </>
     )
   }
 
   const greetings = detail.greetings
-  if (!greetings || greetings.length === 0) return null
+  if (!greetings || greetings.length === 0) return streamBanner
 
   const safeIdx = ((greetingIdx % greetings.length) + greetings.length) % greetings.length
   const currentRaw = greetings[safeIdx] ?? ''
@@ -195,11 +212,13 @@ export function HeroLauncher({
   const card = detail.card
 
   return (
-    <BlankStateGate useConversation={useConversation} useSession={useSession}>
-      {(isBlank) => {
-        if (!isBlank) return null
-        return (
-          <div className="tv3-hero">
+    <>
+      {streamBanner}
+      <BlankStateGate useConversation={useConversation} useSession={useSession}>
+        {(isBlank) => {
+          if (!isBlank) return null
+          return (
+            <div className="tv3-hero">
             <div className="tv3-hero-avatar">
               {card.avatar ? (
                 <img src={card.avatar} alt={card.name} />
@@ -216,9 +235,36 @@ export function HeroLauncher({
             <div className="tv3-hero-main">
               <div className="tv3-hero-top">
                 <span className="tv3-hero-name">{card.name}</span>
-                <Badge tone="brand">
-                  开场白 {safeIdx + 1} / {greetings.length}
-                </Badge>
+                {greetings.length > 1 ? (
+                  <select
+                    className="tv3-select"
+                    style={{ width: 'auto', maxWidth: 210, padding: '2px 8px', fontSize: 11.5 }}
+                    aria-label="切换开场白"
+                    value={safeIdx}
+                    onChange={(e) => {
+                      const next = Number(e.target.value) || 0
+                      setGreetingIdx(next)
+                      void api
+                        .updateSessionBinding(sessionId, { greetingIndex: next })
+                        .then((updated) => tavernStore.setSessionDetail(updated))
+                        .catch(() => {})
+                    }}
+                  >
+                    {greetings.map((raw, idx) => {
+                      const brief = stripGreetingEnvelopes(raw).replace(/\s+/g, ' ').trim().slice(0, 18)
+                      return (
+                        <option key={idx} value={idx}>
+                          {idx === 0 ? '开场 #1 主开场' : `开场 #${idx + 1} 备选`}
+                          {brief ? ` · ${brief}` : ''}
+                        </option>
+                      )
+                    })}
+                  </select>
+                ) : (
+                  <Badge tone="brand">
+                    开场白 {safeIdx + 1} / {greetings.length}
+                  </Badge>
+                )}
               </div>
               <div className="tv3-hero-snippet">{snippet || '（空白开场白）'}</div>
             </div>
@@ -273,8 +319,9 @@ export function HeroLauncher({
               </Button>
             </div>
           </div>
-        )
-      }}
-    </BlankStateGate>
+          )
+        }}
+      </BlankStateGate>
+    </>
   )
 }

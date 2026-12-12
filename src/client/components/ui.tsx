@@ -298,6 +298,18 @@ export function DirtyBar({
   onSave: () => void
   onReset: () => void
 }) {
+  useEffect(() => {
+    if (!dirty || saving) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        onSave()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [dirty, saving, onSave])
+
   if (!dirty) return null
   return (
     <div className="tv3-dirty-bar">
@@ -306,8 +318,8 @@ export function DirtyBar({
         <Button variant="ghost" size="sm" onClick={onReset} disabled={saving}>
           撤销
         </Button>
-        <Button variant="primary" size="sm" onClick={onSave} loading={saving}>
-          保存更改
+        <Button variant="primary" size="sm" onClick={onSave} loading={saving} title="快捷键 Ctrl+S">
+          保存更改 (Ctrl+S)
         </Button>
       </div>
     </div>
@@ -379,21 +391,35 @@ export function DropZone({
   label,
   compact = false,
   disabled = false,
+  multiple = false,
   onFile,
+  onFiles,
 }: {
   accept: string
   label: string
   compact?: boolean
   disabled?: boolean
+  multiple?: boolean
   onFile: (payload: DroppedFilePayload) => void | Promise<void>
+  onFiles?: (payloads: DroppedFilePayload[]) => void | Promise<void>
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [over, setOver] = useState(false)
 
-  const handleFiles = async (files: FileList | null) => {
-    const file = files?.[0]
-    if (!file || disabled) return
+  const handleFiles = async (files: FileList | File[] | null) => {
+    const listFiles = files ? Array.from(files) : []
+    if (listFiles.length === 0 || disabled) return
     try {
+      if (multiple && onFiles && listFiles.length > 1) {
+        const list: DroppedFilePayload[] = []
+        for (const f of listFiles) {
+          list.push(await readFilePayload(f))
+        }
+        await onFiles(list)
+        return
+      }
+      const file = listFiles[0]
+      if (!file) return
       const payload = await readFilePayload(file)
       await onFile(payload)
     } catch {
@@ -405,7 +431,8 @@ export function DropZone({
     e.preventDefault()
     e.stopPropagation()
     setOver(false)
-    void handleFiles(e.dataTransfer.files)
+    const dropped = Array.from(e.dataTransfer.files ?? [])
+    void handleFiles(dropped)
   }
 
   return (
@@ -433,10 +460,12 @@ export function DropZone({
         ref={inputRef}
         type="file"
         accept={accept}
+        multiple={multiple}
         className="tv3-dropzone-input"
         onChange={(e) => {
-          void handleFiles(e.target.files)
+          const picked = Array.from(e.target.files ?? [])
           e.target.value = ''
+          void handleFiles(picked)
         }}
       />
     </div>

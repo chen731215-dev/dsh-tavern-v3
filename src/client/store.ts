@@ -6,18 +6,32 @@
  */
 
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
-import type { BootstrapPayload, SessionDetailResponse } from '../core/api-contract'
+import type { BootstrapPayload, GalleryImageRecord, SessionDetailResponse } from '../core/api-contract'
 import { api } from './api'
 import type { ToastItem } from './components/ui'
 
-export type WorkspaceTabId = 'cards' | 'worldbooks' | 'presets' | 'personas' | 'rules' | 'guide'
-export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'integration'
+export type WorkspaceTabId =
+  | 'cards'
+  | 'worldbooks'
+  | 'presets'
+  | 'personas'
+  | 'rules'
+  | 'inspector'
+  | 'guide'
+export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'comfyui' | 'integration'
 
 export interface DshInputActionsLike {
   setDraft?: (text: string) => void
   captureInsertion?: () => unknown
   insertText?: (text: string, span: unknown) => boolean
   submit?: () => void
+}
+
+export interface IllustrateStudioRequest {
+  sessionId: string
+  messageText?: string
+  messageSig?: string
+  initialMode?: 'single' | 'batch' | 'grid4' | 'grid9'
 }
 
 export interface TavernStoreState {
@@ -27,8 +41,10 @@ export interface TavernStoreState {
   sessions: Map<string, SessionDetailResponse>
   sessionLoading: Set<string>
   sessionErrors: Map<string, string>
+  galleries: Map<string, GalleryImageRecord[]>
   activeSessionId: string | null
   bindingModalSessionId: string | null
+  illustrateStudio: IllustrateStudioRequest | null
   workspaceTab: WorkspaceTabId
   rulesSubTab: RulesSubTabId
   toasts: ToastItem[]
@@ -48,8 +64,10 @@ class TavernStore {
     sessions: new Map(),
     sessionLoading: new Set(),
     sessionErrors: new Map(),
+    galleries: new Map(),
     activeSessionId: null,
     bindingModalSessionId: null,
+    illustrateStudio: null,
     workspaceTab: 'cards',
     rulesSubTab: 'regex',
     toasts: [],
@@ -58,6 +76,7 @@ class TavernStore {
   private listeners = new Set<() => void>()
   private bootstrapPromise: Promise<BootstrapPayload | null> | null = null
   private sessionPromises = new Map<string, Promise<SessionDetailResponse | null>>()
+  private galleryPromises = new Map<string, Promise<GalleryImageRecord[]>>()
   private inputActionsBySession = new Map<string, DshInputActionsLike>()
   private hostBridge: HostBridge = {}
   private toastSeq = 0
@@ -116,6 +135,20 @@ class TavernStore {
   closeBindingModal(): void {
     if (this.state.bindingModalSessionId !== null) {
       this.emit({ bindingModalSessionId: null })
+    }
+  }
+
+  openIllustrateStudio(req: IllustrateStudioRequest): void {
+    if (!req.sessionId) return
+    this.emit({ illustrateStudio: req })
+    if (!this.state.sessions.has(req.sessionId)) {
+      void this.loadSession(req.sessionId)
+    }
+  }
+
+  closeIllustrateStudio(): void {
+    if (this.state.illustrateStudio !== null) {
+      this.emit({ illustrateStudio: null })
     }
   }
 
@@ -179,6 +212,60 @@ class TavernStore {
       }
     }
     return 'filled'
+  }
+
+  /**
+   * Trigger regeneration cleanly:
+   *  1. Prefer DSH's native Regenerate / Retry button on the latest assistant turn or error card.
+   *  2. Fall back to re-sending the last user message via DSH's official Lexical `inputActions`.
+   */
+  triggerRegenerate(
+    sessionId?: string | null,
+    lastUserMessage?: string | null,
+  ): 'native' | 'sent' | 'filled' | 'failed' {
+    if (typeof document !== 'undefined') {
+      const excluded =
+        '.tv3-workspace, .tv3-sidebar, .tv3-modal, .tv3-hero, .tv3-hero-compact, .tv3-stream-banner, .tv3-toast-host'
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+      const matchRe = /(?:重新生成|重试|\bregenerate\b|\bretry\b)/i
+      const exactTextRe = /^(?:重新生成|重试|regenerate|retry)$/i
+      let nativeBtn: HTMLButtonElement | null = null
+      for (let i = buttons.length - 1; i >= 0; i--) {
+        const btn = buttons[i]!
+        if (btn.closest(excluded)) continue
+        if (btn.offsetParent === null) continue
+        const meta = [
+          btn.getAttribute('aria-label') || '',
+          btn.getAttribute('title') || '',
+          btn.getAttribute('data-action') || '',
+          btn.getAttribute('data-testid') || '',
+        ].join(' ')
+        const label = (btn.textContent || '').trim()
+        if (matchRe.test(meta) || exactTextRe.test(label)) {
+          nativeBtn = btn
+          break
+        }
+      }
+      if (nativeBtn) {
+        try {
+          nativeBtn.click()
+          return 'native'
+        } catch {
+          // Fall through to composer re-send
+        }
+      }
+    }
+
+    const prompt = (lastUserMessage || '').trim() || '请重新生成上一轮回复。'
+    return this.deliverTextAndSend(prompt, sessionId)
+  }
+
+  /** Seamlessly continue a truncated assistant response. */
+  triggerContinue(sessionId?: string | null): 'sent' | 'filled' | 'failed' {
+    return this.deliverTextAndSend(
+      '请紧接上文被截断的位置自然继续，不要重复前文内容。',
+      sessionId,
+    )
   }
 
   /**
@@ -292,10 +379,98 @@ class TavernStore {
     }
   }
 
+  upsertPreset(preset: BootstrapPayload['presets'][number]): void {
+    const cur = this.state.bootstrap
+    if (!cur) return
+    const idx = cur.presets.findIndex((p) => p.id === preset.id)
+    const nextPresets =
+      idx >= 0
+        ? cur.presets.map((p, i) => (i === idx ? preset : p))
+        : [...cur.presets, preset]
+    this.emit({ bootstrap: { ...cur, presets: nextPresets } })
+  }
+
+  upsertWorldbook(book: BootstrapPayload['worldbooks'][number]): void {
+    const cur = this.state.bootstrap
+    if (!cur) return
+    const idx = cur.worldbooks.findIndex((w) => w.id === book.id)
+    const nextBooks =
+      idx >= 0
+        ? cur.worldbooks.map((w, i) => (i === idx ? book : w))
+        : [...cur.worldbooks, book]
+    this.emit({ bootstrap: { ...cur, worldbooks: nextBooks } })
+  }
+
+  patchWorldbookMeta(
+    bookId: string,
+    patch: Partial<Pick<BootstrapPayload['worldbooks'][number], 'name' | 'description' | 'enabled' | 'triggerMode' | 'updatedAt'>>,
+  ): void {
+    const cur = this.state.bootstrap
+    if (!cur) return
+    const idx = cur.worldbooks.findIndex((w) => w.id === bookId)
+    if (idx < 0) return
+    const nextBooks = cur.worldbooks.map((w, i) => (i === idx ? { ...w, ...patch } : w))
+    this.emit({ bootstrap: { ...cur, worldbooks: nextBooks } })
+  }
+
+  patchWorldbookEntry(
+    bookId: string,
+    entryId: string,
+    patch: Partial<BootstrapPayload['worldbooks'][number]['entries'][number]>,
+    updatedAt?: number,
+  ): void {
+    const cur = this.state.bootstrap
+    if (!cur) return
+    const idx = cur.worldbooks.findIndex((w) => w.id === bookId)
+    if (idx < 0) return
+    const target = cur.worldbooks[idx]!
+    const nextEntries = target.entries.map((e) => (e.id === entryId ? { ...e, ...patch } : e))
+    const nextBook = {
+      ...target,
+      entries: nextEntries,
+      ...(typeof updatedAt === 'number' ? { updatedAt } : {}),
+    }
+    const nextBooks = cur.worldbooks.map((w, i) => (i === idx ? nextBook : w))
+    this.emit({ bootstrap: { ...cur, worldbooks: nextBooks } })
+  }
+
   setSessionDetail(detail: SessionDetailResponse): void {
     const nextMap = new Map(this.state.sessions)
     nextMap.set(detail.sessionId, detail)
     this.emit({ sessions: nextMap })
+  }
+
+  setGalleryImages(sessionId: string, images: GalleryImageRecord[]): void {
+    const next = new Map(this.state.galleries)
+    next.set(sessionId, images)
+    this.emit({ galleries: next })
+  }
+
+  prependGalleryImage(sessionId: string, image: GalleryImageRecord): void {
+    const cur = this.state.galleries.get(sessionId) ?? []
+    const nextList = [image, ...cur.filter((i) => i.id !== image.id)]
+    this.setGalleryImages(sessionId, nextList)
+  }
+
+  async loadGallery(sessionId: string, force = false): Promise<GalleryImageRecord[]> {
+    if (!sessionId) return []
+    if (!force && this.state.galleries.has(sessionId)) {
+      return this.state.galleries.get(sessionId) ?? []
+    }
+    const pending = this.galleryPromises.get(sessionId)
+    if (pending) return pending
+    const p = api
+      .getSessionGallery(sessionId)
+      .then((res) => {
+        this.setGalleryImages(sessionId, res.images)
+        return res.images
+      })
+      .catch(() => this.state.galleries.get(sessionId) ?? [])
+      .finally(() => {
+        this.galleryPromises.delete(sessionId)
+      })
+    this.galleryPromises.set(sessionId, p)
+    return p
   }
 
   async loadSession(sessionId: string, force = false): Promise<SessionDetailResponse | null> {

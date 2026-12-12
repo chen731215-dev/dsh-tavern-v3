@@ -2,6 +2,44 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.4.0 — 请求透视实验室、跨端素材包/会话存档同步、变量检查点回滚、记忆升级与核心模块拆分（2026-12-12）
+
+- **内置「请求透视 & 调试实验室」页签**（[inspector.ts](src/core/inspector.ts)、[request-trace.ts](src/host/request-trace.ts)、[inspector-routes.ts](src/host/routes/inspector-routes.ts)、[InspectorTab.tsx](src/client/workspace/InspectorTab.tsx)）：
+  - **实时请求抓包（纯内存环缓冲，零落盘）**：自动捕获每个酒馆会话最近 12 轮发往 LLM 的最终改写结果（`spreset-channel` / `spreset-squash` / `st-split` / `history-clean` / `passthrough`），展示原始→改写后消息数、已隔离 DSH 上下文与隐藏 CoT 数量、`maxTokens` 钳位状态、工具列表与逐条消息估算 Token。
+  - **世界书 & EJS 命中追踪**：按条展示「蓝灯常驻 / 绿灯命中 / 全量注入 / 超条数淘汰 / 超字数淘汰 / 未命中 / 已禁用 / 跳过 `[initvar]`」完整原因、命中关键词与 `<%_ ... _%>` EJS 求值结果。
+  - **交互式正则 / 语义标签 / EJS 试验场**：输入样本文本即可逐条追踪全局/预设/卡正则命中与跳过原因（禁用、placement、mode、depth、语法错误），实时预览语义标签提取、HUD 产物与模拟世界书触发。
+- **跨设备素材库打包 & 会话存档迁移**（[bundle-sync.ts](src/storage/bundle-sync.ts)、[BundleSyncCard.tsx](src/client/workspace/BundleSyncCard.tsx)、[RightSidebarTab.tsx](src/client/session/RightSidebarTab.tsx)）：
+  - 新增 `GET /api/tavern/bundle/export` 与 `POST /api/tavern/bundle/import`：一键导出全库便携包（自动脱敏剥离 `summaryLlm.apiKey`，绝不泄漏或覆盖本机密钥）；导入支持 `dryRun` 差异预览、`skip / overwrite / rename` 冲突策略以及重命名时内嵌世界书 ID 自动重映射。
+  - 新增 `GET/POST /api/tavern/sessions/:sid/archive`：单会话存档导出/恢复（绑定 + 变量状态 + 剧情记忆），跨设备（电脑 ↔ 手机 `dsh-go`）恢复时自动按 ID 优先、名称兜底解析角色卡/预设/人设/世界书。
+- **变量检查点无损回滚 + 记忆总结升级 + `dsh-go` 手机端一键撤销**（[session-store.ts](src/storage/session-store.ts)、[summary-service.ts](src/host/summary-service.ts)、[vars-view.ts](src/core/dshgo/vars-view.ts)、[dshgo.ts](src/host/dshgo.ts)）：
+  - 右侧边栏预览任意历史变量快照时支持**「回滚至此检查点」**（无损追加 `rollback` 快照，支持二次撤销）；手机 `dsh-go` 原生变量面板同步新增 **「撤销上次变量变更」**（`rollback-prev`）快捷按钮。
+  - 记忆总结支持配置**自定义摘要系统提示词**（`summaryLlm.customPrompt`），并新增 `POST /api/tavern/sessions/:sid/memory/compact` 一键将较早的旧记忆合并压缩为高密度总览（保留最新 N 条不动）。
+- **会话侧栏「作者注释（Author's Note）+ 深度注入」快捷面板**（[SidebarAuthorNotePanel.tsx](src/client/session/SidebarAuthorNotePanel.tsx)、[RightSidebarTab.tsx](src/client/session/RightSidebarTab.tsx)、[prompt-builder.ts](src/core/prompt-builder.ts)）：
+  - 聊天右侧边栏新增独立「注释」页签，支持随时暂停/启用（保留正文不丢失）、一键追加常用节奏/文风片段、`Ctrl+Enter` 即时保存、实时 Token 估算，以及按会话配置注入位置（文末 / 对话内深度 `@D0~20` / 前置）与消息角色（`system` / `user` / `assistant`）；同步支持会话存档导入导出。
+- **`dsh-go` 手机端原生会话枢纽 5 页签补全**（[session-tabs.ts](src/core/dshgo/session-tabs.ts)、[presets-view.ts](src/core/dshgo/presets-view.ts)、[worldbooks-view.ts](src/core/dshgo/worldbooks-view.ts)、[memory-view.ts](src/core/dshgo/memory-view.ts)、[author-note-view.ts](src/core/dshgo/author-note-view.ts)、[dshgo.ts](src/host/dshgo.ts)）：
+  - 在严格遵循 NA v1 四面板上限与 32 KiB 预算约束下，将 `tavern-session` 升级为 5 页签原生枢纽：**总览 / 写作预设（一键切换与解除）/ 世界书（逐本开关与触发模式）/ 记忆（浏览、AI 总结、一键合并旧记忆、删最新一条）/ 作者注释（一键启停、位置与深度调节、角色切换）**，全链路恪守零干预红线（停用会话切换预设/世界书不会强制启用）。
+- **世界书可视化体检、角色卡批量导入导出、会话内预设条目微调与开箱体验升级**（[worldbook-analyzer.ts](src/core/worldbook-analyzer.ts)、[WorldbookHeatmapPanel.tsx](src/client/workspace/WorldbookHeatmapPanel.tsx)、[CardsTab.tsx](src/client/workspace/CardsTab.tsx)、[PersonasTab.tsx](src/client/workspace/PersonasTab.tsx)、[SidebarPresetModulesPanel.tsx](src/client/session/SidebarPresetModulesPanel.tsx)、[HeroLauncher.tsx](src/client/session/HeroLauncher.tsx)）：
+  - **世界书触发热力图与冲突体检**：实时检测重复关键词冲突、未填关键词的死词条、单字误触发词与常驻蓝灯配额压力，内置交互式热力格与实时对话触发模拟，点击热力格直达对应词条。
+  - **角色卡批量导入/导出 & 开场白/人设快速模板**：支持一次拖入多张 PNG/JSON 角色卡批量导入、多选导出为便携 JSON 包（自动打包关联内嵌世界书）；备用开场白支持上下排序、一键「设为主开场」与 4 套常用场景模板；玩家人设新增 4 套一键起步模板。
+  - **会话内预设条目精细控制 & 多开场白一键直跳**：右侧边栏「调校」页签直接提供当前会话写作预设逐条勾选/搜索/恢复默认（不修改全局库、无需复制预设）；空白会话启动条与右侧边栏均升级为多开场白下拉直选并自动持久化 `greetingIndex`。
+  - **开箱体验细节**：全部编辑器统一支持 `Ctrl+S` 快捷键保存、工作台支持 `/` 快速搜索与 `Alt+1~7` 切换页签、网络与 HTTP 报错自动转译为友好中文排障提示，并补齐窄屏/手机端容器查询适配。
+- **输出截断 / 异常诊断增强 + 一键重新生成 / 续写**（[stream-diagnostics.ts](src/core/stream-diagnostics.ts)、[llm-interceptor.ts](src/host/llm-interceptor.ts)、[session-lifecycle.ts](src/host/hooks/session-lifecycle.ts)、[StreamStatusBanner.tsx](src/client/session/StreamStatusBanner.tsx)）：
+  - 全链路无侵入观测 `llm/stream`（含改写与直通）及 `session/event` `turn/end`，自动识别并中文解释 `max_tokens` 截断、上游安全过滤拦截、响应超时、限流/额度不足、上下文超长、鉴权失败、连接中断、流式未正常结束与空回复（自动脱敏 API Key，主动停止不误报，停用酒馆会话零干预）。
+  - 输入框上方即时弹出状态诊断条，提供一键**「重新生成」**（优先调用 DSH 原生重新生成按钮，缺省时无缝重发上一轮用户消息）与截断专属**「继续生成」**按钮，并在「透视实验室」保留最近流式诊断历史。
+- **本地 ComfyUI 剧情插图 & 选段 / 多批次 / 四格·九格漫画工坊**（[comfyui-workflow.ts](src/core/comfyui-workflow.ts)、[comfyui-client.ts](src/host/comfyui-client.ts)、[comfyui-routes.ts](src/host/routes/comfyui-routes.ts)、[ComfyUiSettingsPanel.tsx](src/client/workspace/ComfyUiSettingsPanel.tsx)、[IllustrationStudioModal.tsx](src/client/session/IllustrationStudioModal.tsx)、[comic-composer.ts](src/client/renderer/comic-composer.ts)、[SidebarGalleryPanel.tsx](src/client/session/SidebarGalleryPanel.tsx)）：
+  - 工作台「正则与设置 → 本地生图」支持一键测连本地 ComfyUI、分辨率预设、全局画风/负面词、内置 `Qwen-Image 2.1 Turbo` 中文工作流（同时支持粘贴任意自定义 API 工作流 JSON），并内置同源图片代理 `/api/tavern/comfyui/images/:sid/:file` 与每会话持久化画廊（零改写 DSH 原始会话日志）。
+  - 角色卡新增可选「角色外貌锚点」字段；开启酒馆与本地生图后，每条剧情回复下方及右侧边栏「插画」页提供一键出图、**按文章段落勾选生图**、**多批次抽卡 / 逐段生图（2/4/6/9 张，支持随时停止）**，以及**四格（2×2）/ 九格（3×3）漫画工坊**（支持自动/AI 拆分镜、高清逐格精绘后自动排版成带边框、格号与可选中文字幕的漫画整页 PNG，以及极速单图直出）。
+- **桌面端 HTTP 流兼容与世界书/预设交互加固**（[http-utils.ts](src/host/routes/http-utils.ts)、[library-routes.ts](src/host/routes/library-routes.ts)、[WorldbooksTab.tsx](src/client/workspace/WorldbooksTab.tsx)、[preset-converter.ts](src/core/preset-converter.ts)）：
+  - `readJsonBody()` 优先走 `for await` 异步迭代器读取并显式返回 `Content-Length`，解决 DSH Desktop (`dsh-app://`) 下更新请求超时卡住的问题；所有更新接口同时兼容 `POST`/`PUT`。
+  - 新增 `/worldbooks/:id/meta` 与 `/worldbooks/:id/entries/:entryId` 轻量接口，列表与详情页开关、触发模式、词条启停/常驻均为点击即刻生效（不再弹出「有未保存的更改」保存条）。
+  - 写作预设与世界书导入上限提升至 16 MB、自动剥离 UTF-8 BOM、前端直传解析对象避免双重转义，并兼容外层包裹、对象映射及旧版顶层提示词字段。
+- **核心架构拆解还债**（遵循 [AGENTS.md](AGENTS.md) 四层单向依赖与单文件精炼规范，零循环依赖、100% 向后兼容导出）：
+  - `src/core/request-rewrite.ts`（1326 行）→ 拆分为 [src/core/rewrite/](src/core/rewrite/) 下 5 个纯函数子模块（`types` / `history-layout` / `chat-squash` / `spreset-channel` / `stream-folder`）。
+  - `src/host/prompt-hooks.ts`（1189 行）→ 拆分为 [src/host/hooks/](src/host/hooks/) 下 4 个子模块（`session-utils` / `prompt-sections` / `request-pipeline` / `session-lifecycle`）。
+  - `src/storage/library-store.ts`（1009 行）→ 拆分为 [library-normalizers.ts](src/storage/library-normalizers.ts)、[legacy-migration.ts](src/storage/legacy-migration.ts) 与精简后的 [library-store.ts](src/storage/library-store.ts)。
+  - `src/client/workspace/PromptsTab.tsx`（1275 行）→ 拆分为 [src/client/workspace/prompts/](src/client/workspace/prompts/) 下 `PromptContentReader` / `PresetDetailWorkbench` / `GlobalWritingConfigCards` 与精简主壳。
+  - `src/client/session/SessionHeaderChip.tsx`（933 行）与 `RightSidebarTab.tsx`（880 行）→ 拆出 [SessionResourcePickers.tsx](src/client/session/SessionResourcePickers.tsx)、[SessionContextDiagnostics.tsx](src/client/session/SessionContextDiagnostics.tsx)、[VariableTreeEditor.tsx](src/client/session/VariableTreeEditor.tsx) 与 [SidebarMemoryPanel.tsx](src/client/session/SidebarMemoryPanel.tsx)。
+
 ## 3.3.6 — 内置「使用说明」页签、包内文档更新与写作预设手风琴列表重构（2026-12-10）
 
 - **工作台新增「使用说明」页签**（[GuideTab.tsx](src/client/workspace/GuideTab.tsx)、[TavernWorkspace.tsx](src/client/workspace/TavernWorkspace.tsx)）：

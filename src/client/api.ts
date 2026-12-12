@@ -9,31 +9,69 @@ import type {
   CardImportRequest,
   CardImportResponse,
   CharacterCard,
+  ComfyUiGenerateRequest,
+  ComfyUiGenerateResponse,
+  ComfyUiSaveCompositeRequest,
+  ComfyUiStatusResponse,
+  ComfyUiStoryboardRequest,
+  ComfyUiStoryboardResponse,
+  CompactMemoryRequest,
+  CompactMemoryResponse,
   DshProviderInfo,
   DshPresetSyncResponse,
   DshSessionSummary,
   GreetingInsertRequest,
   GreetingInsertResponse,
+  InspectorLabRequest,
+  InspectorLabResponse,
   LegacyMigrateResponse,
+  LibraryBundleImportReport,
+  LibraryBundleImportRequest,
+  LibraryBundlePayload,
   MacroEvalRequest,
   MacroEvalResponse,
   PlayerPersona,
   RegexRule,
   RenderPreviewRequest,
   RenderPreviewResponse,
+  SessionArchiveImportRequest,
+  SessionArchiveImportResponse,
+  SessionArchivePayload,
   SessionBinding,
   SessionDetailResponse,
+  SessionGalleryResponse,
+  SessionInspectorResponse,
+  SessionLatestParagraphsResponse,
   SessionMemory,
+  SessionStreamStatusResponse,
   SummarizeMemoryResponse,
   TavernConfig,
   VariableEditRequest,
   VariableEditResponse,
   Worldbook,
+  WorldbookEntry,
+  WorldbookEntryPatchResponse,
+  WorldbookMetaPatch,
+  WorldbookMetaResponse,
   WritingPreset,
 } from '../core/api-contract'
 import type { MemoryItem } from '../core/types'
 
 const API_BASE = '/api/tavern'
+
+function formatHttpError(status: number, serverMsg?: string): string {
+  if (serverMsg && serverMsg.trim()) return serverMsg.trim()
+  if (status === 408) return '保存请求超时，请重试'
+  if (status === 413) return '上传文件体积超出上限，建议压缩图片或分批导入'
+  if (status === 404) return '未找到对应资源（可能已被删除），请刷新后重试'
+  if (status === 502 || status === 504) return '上游模型服务响应异常或超时，请检查 API 地址、密钥与网络'
+  if (status >= 500) return `酒馆本地服务内部错误 (${status})，请查看 plugin.log`
+  return `请求失败 (HTTP ${status})`
+}
+
+const DEFAULT_TIMEOUT_MS = 18_000
+const LONG_TIMEOUT_MS = 65_000
+const IMAGE_GEN_TIMEOUT_MS = 300_000
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
@@ -42,26 +80,63 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.body !== undefined) {
     headers['Content-Type'] = 'application/json'
   }
-  const res = await fetch(`${API_BASE}${path}`, {
-    credentials: 'same-origin',
-    ...init,
-    headers: {
-      ...headers,
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  })
+  const isImageGen = /\/comfyui\/generate\b/i.test(path)
+  const isLongOp = /\/(?:summarize|compact|import|migrate-legacy|comfyui\/(?:storyboard|save-composite))\b/i.test(path)
+  const timeoutMs = isImageGen
+    ? IMAGE_GEN_TIMEOUT_MS
+    : isLongOp
+      ? LONG_TIMEOUT_MS
+      : DEFAULT_TIMEOUT_MS
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer =
+    controller && !init?.signal
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : undefined
 
-  const text = await res.text()
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      credentials: 'same-origin',
+      ...init,
+      ...(controller && !init?.signal ? { signal: controller.signal } : {}),
+      headers: {
+        ...headers,
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    })
+  } catch (err) {
+    if (timer !== undefined) window.clearTimeout(timer)
+    const raw = err instanceof Error ? err.message : String(err)
+    if (/abort/i.test(raw) || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new Error('请求超时，请重试（若持续超时请重启 DSH 或查看 plugin.log）')
+    }
+    throw new Error('无法连接到 DSH 本地酒馆服务，请确认 DSH 正在运行或刷新页面')
+  }
+
+  let text: string
+  try {
+    text = await res.text()
+  } catch (err) {
+    if (timer !== undefined) window.clearTimeout(timer)
+    const raw = err instanceof Error ? err.message : String(err)
+    if (/abort/i.test(raw)) {
+      throw new Error('读取服务响应超时，请重试')
+    }
+    throw new Error('读取酒馆服务响应失败，请重试')
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer)
+  }
+
   let parsed: ApiResponse<T> | null = null
   try {
     parsed = text ? (JSON.parse(text) as ApiResponse<T>) : null
   } catch {
-    throw new Error(`接口返回非 JSON 响应 (${res.status})`)
+    throw new Error(formatHttpError(res.status, `接口返回非 JSON 响应 (${res.status})`))
   }
 
   if (!res.ok || !parsed || !parsed.ok) {
-    const msg = parsed && !parsed.ok && parsed.error ? parsed.error : `请求失败 (${res.status})`
-    throw new Error(msg)
+    const serverMsg = parsed && !parsed.ok && parsed.error ? parsed.error : undefined
+    throw new Error(formatHttpError(res.status, serverMsg))
   }
   return parsed.data
 }
@@ -93,7 +168,7 @@ export const api = {
   },
   updateSessionBinding(sid: string, patch: Partial<SessionBinding>): Promise<SessionDetailResponse> {
     return request<SessionDetailResponse>(`/sessions/${enc(sid)}/binding`, {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -107,7 +182,7 @@ export const api = {
   },
   updateCard(id: string, patch: Partial<CharacterCard>): Promise<CharacterCard> {
     return request<CharacterCard>(`/cards/${enc(id)}`, {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -135,7 +210,23 @@ export const api = {
   },
   updateWorldbook(id: string, patch: Partial<Worldbook>): Promise<Worldbook> {
     return request<Worldbook>(`/worldbooks/${enc(id)}`, {
-      method: 'PUT',
+      method: 'POST',
+      body: JSON.stringify(patch),
+    })
+  },
+  updateWorldbookMeta(id: string, patch: WorldbookMetaPatch): Promise<WorldbookMetaResponse> {
+    return request<WorldbookMetaResponse>(`/worldbooks/${enc(id)}/meta`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    })
+  },
+  updateWorldbookEntry(
+    bookId: string,
+    entryId: string,
+    patch: Partial<WorldbookEntry>,
+  ): Promise<WorldbookEntryPatchResponse> {
+    return request<WorldbookEntryPatchResponse>(`/worldbooks/${enc(bookId)}/entries/${enc(entryId)}`, {
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -145,7 +236,16 @@ export const api = {
     })
   },
   importWorldbook(json: unknown, name?: string): Promise<Worldbook[]> {
-    const body = typeof json === 'string' ? { jsonText: json, name } : { data: json, name }
+    let body: { data?: unknown; jsonText?: string; name?: string }
+    if (typeof json === 'string') {
+      try {
+        body = { data: JSON.parse(json.replace(/^\uFEFF/, '')), name }
+      } catch {
+        body = { jsonText: json, name }
+      }
+    } else {
+      body = { data: json, name }
+    }
     return request<Worldbook[]>('/worldbooks/import', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -164,7 +264,7 @@ export const api = {
   },
   updatePreset(id: string, patch: Partial<WritingPreset>): Promise<WritingPreset> {
     return request<WritingPreset>(`/presets/${enc(id)}`, {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -174,7 +274,16 @@ export const api = {
     })
   },
   importPreset(json: unknown, name?: string): Promise<WritingPreset> {
-    const body = typeof json === 'string' ? { jsonText: json, name } : { data: json, name }
+    let body: { data?: unknown; jsonText?: string; name?: string }
+    if (typeof json === 'string') {
+      try {
+        body = { data: JSON.parse(json.replace(/^\uFEFF/, '')), name }
+      } catch {
+        body = { jsonText: json, name }
+      }
+    } else {
+      body = { data: json, name }
+    }
     return request<WritingPreset>('/presets/import', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -190,7 +299,7 @@ export const api = {
   },
   updatePersona(id: string, patch: Partial<PlayerPersona>): Promise<PlayerPersona> {
     return request<PlayerPersona>(`/personas/${enc(id)}`, {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -209,7 +318,7 @@ export const api = {
   },
   updateRegex(id: string, patch: Partial<RegexRule>): Promise<RegexRule> {
     return request<RegexRule>(`/regex/${enc(id)}`, {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -235,7 +344,7 @@ export const api = {
   // Global Config, DSH Preset Sync, Migration & Backup
   updateConfig(patch: Partial<TavernConfig>): Promise<TavernConfig> {
     return request<TavernConfig>('/config', {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(patch),
     })
   },
@@ -262,6 +371,27 @@ export const api = {
   },
   getBackup(): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>('/backup')
+  },
+  exportLibraryBundle(): Promise<LibraryBundlePayload> {
+    return request<LibraryBundlePayload>('/bundle/export')
+  },
+  importLibraryBundle(req: LibraryBundleImportRequest): Promise<LibraryBundleImportReport> {
+    return request<LibraryBundleImportReport>('/bundle/import', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  exportSessionArchive(sid: string): Promise<SessionArchivePayload> {
+    return request<SessionArchivePayload>(`/sessions/${enc(sid)}/archive`)
+  },
+  importSessionArchive(
+    sid: string,
+    req: SessionArchiveImportRequest,
+  ): Promise<SessionArchiveImportResponse> {
+    return request<SessionArchiveImportResponse>(`/sessions/${enc(sid)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
   },
 
   // Session Variables, Memory & Greetings
@@ -290,6 +420,78 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     })
+  },
+  compactMemory(sid: string, req: CompactMemoryRequest = {}): Promise<CompactMemoryResponse> {
+    return request<CompactMemoryResponse>(`/sessions/${enc(sid)}/memory/compact`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  getSessionInspector(sid: string): Promise<SessionInspectorResponse> {
+    return request<SessionInspectorResponse>(`/sessions/${enc(sid)}/inspector`)
+  },
+  getSessionStreamStatus(sid: string): Promise<SessionStreamStatusResponse> {
+    return request<SessionStreamStatusResponse>(`/sessions/${enc(sid)}/stream-status`)
+  },
+  dismissSessionStreamStatus(
+    sid: string,
+    diagId?: string,
+  ): Promise<{ dismissed: boolean; sessionId: string }> {
+    const qs = diagId ? `?id=${encodeURIComponent(diagId)}` : ''
+    return request<{ dismissed: boolean; sessionId: string }>(
+      `/sessions/${enc(sid)}/stream-status${qs}`,
+      { method: 'DELETE' },
+    )
+  },
+  clearSessionInspector(sid: string): Promise<{ cleared: boolean; sessionId: string }> {
+    return request<{ cleared: boolean; sessionId: string }>(`/sessions/${enc(sid)}/inspector`, {
+      method: 'DELETE',
+    })
+  },
+  runInspectorLab(req: InspectorLabRequest): Promise<InspectorLabResponse> {
+    return request<InspectorLabResponse>('/inspector/lab', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+
+  // Local ComfyUI Illustration & Session Gallery
+  getComfyUiStatus(baseUrl?: string): Promise<ComfyUiStatusResponse> {
+    const qs = baseUrl ? `?baseUrl=${encodeURIComponent(baseUrl)}` : ''
+    return request<ComfyUiStatusResponse>(`/comfyui/status${qs}`)
+  },
+  generateComfyUiImage(req: ComfyUiGenerateRequest): Promise<ComfyUiGenerateResponse> {
+    return request<ComfyUiGenerateResponse>('/comfyui/generate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  buildComfyUiStoryboard(req: ComfyUiStoryboardRequest): Promise<ComfyUiStoryboardResponse> {
+    return request<ComfyUiStoryboardResponse>('/comfyui/storyboard', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  saveComfyUiComposite(req: ComfyUiSaveCompositeRequest): Promise<{ image: ComfyUiGenerateResponse['image'] }> {
+    return request<{ image: ComfyUiGenerateResponse['image'] }>('/comfyui/save-composite', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  getSessionLatestParagraphs(sid: string): Promise<SessionLatestParagraphsResponse> {
+    return request<SessionLatestParagraphsResponse>(`/sessions/${enc(sid)}/latest-paragraphs`)
+  },
+  getSessionGallery(sid: string): Promise<SessionGalleryResponse> {
+    return request<SessionGalleryResponse>(`/sessions/${enc(sid)}/gallery`)
+  },
+  deleteSessionGalleryImage(
+    sid: string,
+    imageId: string,
+  ): Promise<{ deleted: boolean; sessionId: string; images: SessionGalleryResponse['images'] }> {
+    return request<{ deleted: boolean; sessionId: string; images: SessionGalleryResponse['images'] }>(
+      `/sessions/${enc(sid)}/gallery/${enc(imageId)}`,
+      { method: 'DELETE' },
+    )
   },
   prepareGreeting(sid: string, req: GreetingInsertRequest): Promise<GreetingInsertResponse> {
     return request<GreetingInsertResponse>(`/sessions/${enc(sid)}/greeting`, {

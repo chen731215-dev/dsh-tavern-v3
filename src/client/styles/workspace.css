@@ -611,3 +611,272 @@ html[data-platform='darwin'] .tv3-workspace {
     min-height: 420px;
   }
 }
+
+/* ── Worldbook Trigger Heatmap & Batch Card Toolbar (v3.4.0) ───────────── */
+
+.tv3-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+}
+
+.tv3-hm-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.tv3-hm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+  gap: 8px;
+}
+
+.tv3-hm-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+  color: var(--dsw-alias-label-primary, #1f2328);
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+  font-family: inherit;
+}
+
+.tv3-hm-cell:hover {
+  transform: translateY(-1px);
+  border-color: var(--dsw-alias-border-selected, #4d6bfe);
+}
+
+.tv3-hm-cell-name {
+  font-size: 12px;
+  font-weight: 600;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv3-hm-cell-meta {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv3-hm-constant {
+  background: rgba(77, 107, 254, 0.13);
+  border-color: rgba(77, 107, 254, 0.36);
+}
+
+.tv3-hm-hit {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.42);
+}
+
+.tv3-hm-evicted {
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.tv3-hm-idle {
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+}
+
+.tv3-hm-disabled {
+  opacity: 0.52;
+}
+
+.tv3-hm-risk,
+.tv3-hm-cell-issue {
+  box-shadow: inset 0 0 0 1.5px rgba(239, 68, 68, 0.58);
+}
+
+.tv3-hm-dot.tv3-hm-risk {
+  background: rgba(239, 68, 68, 0.8);
+  box-shadow: none;
+}
+
+.tv3-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-selected, rgba(77, 107, 254, 0.4));
+  background: var(--dsw-alias-interactive-bg-active, rgba(77, 107, 254, 0.08));
+}
+
+.tv3-char-tile-picked {
+  border-color: var(--dsw-alias-border-selected, #4d6bfe);
+  box-shadow: 0 0 0 2px var(--dsw-alias-interactive-bg-active, rgba(77, 107, 254, 0.2));
+}
+
+@container tv3-ws (max-width: 640px) {
+  .tv3-ws-header {
+    padding: 12px 14px 10px;
+  }
+
+  .tv3-ws-tabs-row {
+    padding: 8px 14px;
+  }
+
+  .tv3-ws-body {
+    padding: 14px 14px 32px;
+  }
+
+  .tv3-hm-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ── ComfyUI Workspace Preview & Sidebar Gallery ──────────────────────────── */
+.tv3-comfy-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.tv3-comfy-img {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.2));
+}
+
+.tv3-comfy-sidebar-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tv3-comfy-thumb {
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.2));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+  display: flex;
+  flex-direction: column;
+}
+
+.tv3-comfy-thumb-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  cursor: zoom-in;
+}
+
+.tv3-comfy-thumb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px;
+  gap: 4px;
+}
+
+.tv3-comfy-thumb-meta {
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #6b7280);
+}
+
+/* ── Illustration Studio Modal (Paragraph Picker, Batch & 4/9 Comic Grid) ── */
+.tv3-comfy-para-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.tv3-comfy-para-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.03));
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.tv3-comfy-para-picked {
+  border-color: var(--dsw-alias-state-business-primary, #4d6bfe);
+  background: rgba(77, 107, 254, 0.08);
+}
+
+.tv3-comfy-para-num {
+  flex: none;
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--dsw-alias-state-business-primary, #4d6bfe);
+}
+
+.tv3-comfy-para-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--dsw-alias-label-primary, #1f2328);
+}
+
+.tv3-comfy-panel-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tv3-comfy-panel-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tv3-comfy-panel-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.18));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.03));
+}
+
+.tv3-comfy-result-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.tv3-comfy-result-item {
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.2));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+}
+
+.tv3-comfy-result-img {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: cover;
+}

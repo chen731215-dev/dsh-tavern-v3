@@ -21,15 +21,20 @@ import {
 import { createTavernRequestHandler, registerRoutes } from './routes'
 import { registerDshGo } from './dshgo'
 import { registerLlmInterceptors } from './llm-interceptor'
+import { RequestTraceStore } from './request-trace'
 
 export { registerDshGo } from './dshgo'
 // Pure dsh-go view builders, exported for unit tests (no runtime side effects).
 export {
+  buildAuthorNoteTabView,
   buildCardsView,
   buildGreetingsView,
+  buildMemoryTabView,
+  buildPresetsTabView,
   buildSessionView,
   buildStripText,
   buildVarsView,
+  buildWorldbooksTabView,
   clampText,
   fitViewBudget,
   flattenVariables,
@@ -78,7 +83,8 @@ export function createTavernHost(
   const paths = resolvePaths(ctx, config.dshHome)
   const libraryStore = new LibraryStore(paths)
   const sessionStore = new SessionStore(paths)
-  const deps = { ctx, paths, libraryStore, sessionStore }
+  const requestTraceStore = new RequestTraceStore()
+  const deps = { ctx, paths, libraryStore, sessionStore, requestTraceStore }
   const requestHandler = createTavernRequestHandler(deps)
 
   const disposers: Array<() => void> = []
@@ -137,7 +143,12 @@ export function createTavernHost(
 
   // 2b. Experimental request-layer rewrite (ST SPreset / promptOnly emulation, opt-in)
   try {
-    const disposeLlm = registerLlmInterceptors(ctx, { paths, libraryStore, sessionStore })
+    const disposeLlm = registerLlmInterceptors(ctx, {
+      paths,
+      libraryStore,
+      sessionStore,
+      requestTraceStore,
+    })
     if (typeof ctx.effect === 'function') {
       try {
         const offLlm = ctx.effect(() => disposeLlm, 'tavern.llm-interceptors')
@@ -156,7 +167,12 @@ export function createTavernHost(
   // 3. Session lifecycle hooks (`session/event` auto-summary) mounted directly on `ctx`,
   //    independent of optional `systemPrompt` injection
   try {
-    const disposeLifecycle = registerSessionLifecycleHooks(ctx, { paths, libraryStore, sessionStore })
+    const disposeLifecycle = registerSessionLifecycleHooks(ctx, {
+      paths,
+      libraryStore,
+      sessionStore,
+      requestTraceStore,
+    })
     if (typeof ctx.effect === 'function') {
       try {
         const offLifecycle = ctx.effect(() => disposeLifecycle, 'tavern.lifecycle-hooks')

@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
+  GalleryImageRecord,
   MemoryItem,
   SessionBinding,
   SessionMemory,
@@ -23,9 +24,11 @@ import {
   mergeVariableState,
   sanitizeModelOutput,
 } from '../core/index'
-import { readJsonSafe, sanitizeId, writeJsonAtomic, type TavernPaths } from './paths'
+import { ensureDir, readJsonSafe, sanitizeId, writeJsonAtomic, type TavernPaths } from './paths'
 
 const MAX_SNAPSHOTS = 100
+const MAX_GALLERY_IMAGES = 120
+const SAFE_IMAGE_FILE_RE = /^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)$/i
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
@@ -48,6 +51,20 @@ function normalizeIdList(raw: unknown): string[] {
   return out
 }
 
+function normalizeAuthorNotePosition(raw: unknown): SessionBinding['authorNotePosition'] {
+  return raw === 'in-chat' || raw === 'before-prompt' ? raw : 'post-history'
+}
+
+function normalizeAuthorNoteDepth(raw: unknown): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return 2
+  return Math.min(Math.max(Math.round(num), 0), 20)
+}
+
+function normalizeAuthorNoteRole(raw: unknown): SessionBinding['authorNoteRole'] {
+  return raw === 'user' || raw === 'assistant' ? raw : 'system'
+}
+
 function defaultBinding(sessionId: string, defaults?: Partial<SessionBinding>): SessionBinding {
   return {
     sessionId,
@@ -68,6 +85,10 @@ function defaultBinding(sessionId: string, defaults?: Partial<SessionBinding>): 
         ? Math.max(0, Math.floor(defaults.greetingIndex))
         : 0,
     authorNote: typeof defaults?.authorNote === 'string' ? defaults.authorNote : '',
+    authorNoteEnabled: defaults?.authorNoteEnabled !== false,
+    authorNotePosition: normalizeAuthorNotePosition(defaults?.authorNotePosition),
+    authorNoteDepth: normalizeAuthorNoteDepth(defaults?.authorNoteDepth),
+    authorNoteRole: normalizeAuthorNoteRole(defaults?.authorNoteRole),
     updatedAt: defaults?.updatedAt ?? 0,
   }
 }
@@ -93,6 +114,10 @@ function normalizeBinding(sessionId: string, raw: unknown): SessionBinding {
     worldbookMode,
     greetingIndex: Number.isFinite(greetingNum) && greetingNum >= 0 ? Math.floor(greetingNum) : 0,
     authorNote: typeof raw.authorNote === 'string' ? raw.authorNote : '',
+    authorNoteEnabled: raw.authorNoteEnabled !== false,
+    authorNotePosition: normalizeAuthorNotePosition(raw.authorNotePosition),
+    authorNoteDepth: normalizeAuthorNoteDepth(raw.authorNoteDepth),
+    authorNoteRole: normalizeAuthorNoteRole(raw.authorNoteRole),
     updatedAt:
       typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
   }
@@ -419,6 +444,27 @@ export class SessionStore {
     return this.persistVariables(sid, current)
   }
 
+  /**
+   * Non-destructive checkpoint rollback: restores variable state to the specified historical
+   * snapshot and appends a new `rollback` snapshot so even a rollback can be undone.
+   */
+  rollbackToSnapshot(sid: string, snapshotId: string): SessionVariables {
+    const cleanId = String(snapshotId || '').trim()
+    if (!cleanId) {
+      throw new Error('缺少目标快照 ID')
+    }
+    const current = this.getVariables(sid)
+    const target = current.snapshots.find((s) => s.id === cleanId)
+    if (!target) {
+      throw new Error(`未找到变量快照：${cleanId}`)
+    }
+    const nextState = isPlainObject(target.state) ? deepClone(target.state) : {}
+    const diffs = computeReplaceDiffs(current.state, nextState)
+    current.state = nextState
+    this.appendSnapshot(current, target.floor, 'rollback', diffs)
+    return this.persistVariables(sid, current)
+  }
+
   // ── Session Memory ─────────────────────────────────────────────────────────
 
   getMemory(sid: string): SessionMemory {
@@ -532,5 +578,123 @@ export class SessionStore {
     writeJsonAtomic(this.memoryFile(sid), memory)
     this.notifyChange(sid)
     return { deleted: true, memory }
+  }
+
+  // ── Session Illustration Gallery (ComfyUI) ─────────────────────────────────
+
+  private galleryRootDir(sid: string): string {
+    if (sid === '__test__') {
+      return path.join(this.paths.rootDir, 'comfyui-test')
+    }
+    return this.sessionDir(sid)
+  }
+
+  private galleryMetaFile(sid: string): string {
+    return path.join(this.galleryRootDir(sid), 'gallery.json')
+  }
+
+  private galleryImagesDir(sid: string): string {
+    return path.join(this.galleryRootDir(sid), 'images')
+  }
+
+  listGallery(sid: string): GalleryImageRecord[] {
+    const raw = readJsonSafe<unknown>(this.galleryMetaFile(sid), [])
+    if (!Array.isArray(raw)) return []
+    return raw
+      .filter((item): item is GalleryImageRecord => Boolean(item && typeof item === 'object'))
+      .filter((item) => typeof item.id === 'string' && typeof item.fileName === 'string')
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+  }
+
+  saveGalleryImage(
+    sid: string,
+    meta: {
+      prompt: string
+      negativePrompt: string
+      seed: number
+      width: number
+      height: number
+      messageSig?: string
+      messageSnippet?: string
+    },
+    imageBytes: Buffer,
+    ext: 'png' | 'jpg' | 'webp' = 'png',
+  ): GalleryImageRecord {
+    const safeSid = sid === '__test__' ? '__test__' : sanitizeId(sid)
+    const id = makeId('img')
+    const fileName = `${id}.${ext}`
+    const imagesDir = this.galleryImagesDir(safeSid)
+    ensureDir(imagesDir)
+    const targetPath = path.join(imagesDir, fileName)
+    fs.writeFileSync(targetPath, imageBytes)
+
+    const record: GalleryImageRecord = {
+      id,
+      sessionId: safeSid,
+      fileName,
+      url: `/api/tavern/comfyui/images/${encodeURIComponent(safeSid)}/${encodeURIComponent(fileName)}`,
+      prompt: meta.prompt,
+      negativePrompt: meta.negativePrompt,
+      seed: meta.seed,
+      width: meta.width,
+      height: meta.height,
+      ...(meta.messageSig ? { messageSig: meta.messageSig } : {}),
+      ...(meta.messageSnippet ? { messageSnippet: meta.messageSnippet } : {}),
+      createdAt: Date.now(),
+    }
+
+    const existing = this.listGallery(safeSid)
+    const next = [record, ...existing]
+    if (next.length > MAX_GALLERY_IMAGES) {
+      const evicted = next.splice(MAX_GALLERY_IMAGES)
+      for (const old of evicted) {
+        try {
+          const oldPath = this.resolveGalleryImagePath(safeSid, old.fileName)
+          if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath)
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+    writeJsonAtomic(this.galleryMetaFile(safeSid), next)
+    if (safeSid !== '__test__') {
+      this.notifyChange(safeSid)
+    }
+    return record
+  }
+
+  resolveGalleryImagePath(sid: string, fileName: string): string | null {
+    const safeSid = sid === '__test__' ? '__test__' : sanitizeId(sid)
+    const cleanFile = String(fileName || '').trim()
+    if (!SAFE_IMAGE_FILE_RE.test(cleanFile) || cleanFile.includes('..')) {
+      return null
+    }
+    const baseDir = path.resolve(this.galleryImagesDir(safeSid))
+    const resolved = path.resolve(baseDir, cleanFile)
+    const normBase = process.platform === 'win32' ? baseDir.toLowerCase() : baseDir
+    const normRes = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (!normRes.startsWith(normBase + path.sep)) {
+      return null
+    }
+    return resolved
+  }
+
+  deleteGalleryImage(sid: string, imageId: string): { deleted: boolean; images: GalleryImageRecord[] } {
+    const safeSid = sid === '__test__' ? '__test__' : sanitizeId(sid)
+    const existing = this.listGallery(safeSid)
+    const target = existing.find((item) => item.id === imageId)
+    if (!target) return { deleted: false, images: existing }
+    const next = existing.filter((item) => item.id !== imageId)
+    writeJsonAtomic(this.galleryMetaFile(safeSid), next)
+    try {
+      const p = this.resolveGalleryImagePath(safeSid, target.fileName)
+      if (p && fs.existsSync(p)) fs.unlinkSync(p)
+    } catch {
+      // ignore unlink failure
+    }
+    if (safeSid !== '__test__') {
+      this.notifyChange(safeSid)
+    }
+    return { deleted: true, images: next }
   }
 }

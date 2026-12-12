@@ -87,6 +87,8 @@ export interface CharacterCard {
   postHistoryInstructions?: string
   /** Optional compact data URL avatar (PNG/JPEG/WebP) */
   avatar?: string
+  /** Optional character visual appearance prompt anchor for ComfyUI illustration consistency */
+  appearancePrompt?: string
   /** Preserved verbatim from card extensions.regex_scripts */
   regexScripts: RegexRule[]
   /** Metadata & optional source from extensions.tavern_helper.scripts */
@@ -211,7 +213,7 @@ export interface VariableSnapshot {
   id: string
   floor: number
   timestamp: number
-  source: 'initvar' | 'message' | 'manual' | 'card-write'
+  source: 'initvar' | 'message' | 'manual' | 'card-write' | 'rollback'
   diffs: VariableDiff[]
   state: Record<string, unknown>
 }
@@ -245,6 +247,9 @@ export interface SessionMemory {
   updatedAt: number
 }
 
+export type AuthorNotePosition = 'post-history' | 'in-chat' | 'before-prompt'
+export type AuthorNoteRole = 'system' | 'user' | 'assistant'
+
 export interface SessionBinding {
   sessionId: string
   /** Explicit toggle: when false, ZERO prompt injection and ZERO DOM decoration */
@@ -266,6 +271,14 @@ export interface SessionBinding {
   greetingIndex: number
   /** Per-session author's note / extra scene instruction */
   authorNote: string
+  /** Whether the session author's note is actively injected (default true when omitted) */
+  authorNoteEnabled?: boolean
+  /** Where to inject author's note: 'post-history' (default) | 'in-chat' (at depth) | 'before-prompt' */
+  authorNotePosition?: AuthorNotePosition
+  /** Injection depth from bottom of chat history (0..20, default 2) when position === 'in-chat' */
+  authorNoteDepth?: number
+  /** Role used for author's note injection ('system' | 'user' | 'assistant', default 'system') */
+  authorNoteRole?: AuthorNoteRole
   updatedAt: number
 }
 
@@ -279,6 +292,44 @@ export interface SummaryLlmConfig {
   model: string
   autoSummary: boolean
   autoSummaryInterval: number
+  /** Optional custom system prompt for plot memory summarization (empty = built-in default) */
+  customPrompt?: string
+}
+
+export type ComfyUiWorkflowMode = 'qwen-image-2.1-turbo' | 'custom'
+
+export interface ComfyUiConfig {
+  enabled: boolean
+  baseUrl: string
+  workflowMode: ComfyUiWorkflowMode
+  /** Custom ComfyUI API workflow JSON supporting {{prompt}}, {{negative_prompt}}, {{width}}, {{height}}, {{seed}} */
+  customWorkflowJson: string
+  unetName: string
+  clipName: string
+  vaeName: string
+  width: number
+  height: number
+  stylePrefix: string
+  negativePrompt: string
+  includeCardAppearance: boolean
+  useLlmPromptRefine: boolean
+  showMessageButton: boolean
+  timeoutSec: number
+}
+
+export interface GalleryImageRecord {
+  id: string
+  sessionId: string
+  fileName: string
+  url: string
+  prompt: string
+  negativePrompt: string
+  seed: number
+  width: number
+  height: number
+  messageSig?: string
+  messageSnippet?: string
+  createdAt: number
 }
 
 export interface TavernConfig {
@@ -305,6 +356,8 @@ export interface TavernConfig {
   greetingRotation: number
   /** Summary LLM settings */
   summaryLlm: SummaryLlmConfig
+  /** Local ComfyUI illustration settings */
+  comfyui: ComfyUiConfig
   /** 世界书触发扫描 */
   /** 只扫描最近 N 条消息（0 = 全部），默认 2，避免上一轮长文反触发整个世界书 */
   worldbookScanDepth: number
@@ -443,4 +496,180 @@ export interface CardImportInspection {
   embeddedWorldbook: Worldbook | null
   warnings: string[]
   summary: CharacterCard['compatSummary']
+}
+
+// ── Inspector & Diagnostics (v3.4.0) ─────────────────────────────────────────
+
+export interface RequestTraceMessage {
+  index: number
+  role: string
+  chars: number
+  estimatedTokens: number
+  blockTypes: string[]
+  toolCalls?: string[]
+  toolCallId?: string
+  preview: string
+  content: string
+}
+
+export interface RequestTraceEntry {
+  id: string
+  timestamp: number
+  sessionId: string
+  provider: string
+  model: string
+  mode: string
+  rewriteActive: boolean
+  suppressedReasoning: boolean
+  clampedMaxTokens?: number
+  originalMessageCount: number
+  finalMessageCount: number
+  droppedContextCount: number
+  strippedBlocks: number
+  appliedPromptRuleIds: string[]
+  toolNames: string[]
+  totalChars: number
+  estimatedTokens: number
+  messages: RequestTraceMessage[]
+}
+
+export type WorldbookTraceStatus =
+  | 'constant'
+  | 'keyword'
+  | 'full'
+  | 'evicted-max'
+  | 'evicted-chars'
+  | 'missed'
+  | 'disabled'
+  | 'skipped-initvar'
+
+export interface WorldbookTraceItem {
+  bookId: string
+  bookName: string
+  entryId: string
+  entryName: string
+  order: number
+  position: 'before' | 'after'
+  constant: boolean
+  status: WorldbookTraceStatus
+  matchedKeys: string[]
+  chars: number
+  hasEjs: boolean
+  ejsChanged: boolean
+  preview: string
+}
+
+export interface WorldbookTraceReport {
+  haystackChars: number
+  haystackPreview: string
+  scanDepth: number
+  userOnly: boolean
+  maxEntries: number
+  includedCount: number
+  totalEntries: number
+  items: WorldbookTraceItem[]
+}
+
+export interface RegexTraceStep {
+  ruleId: string
+  ruleName: string
+  scope: RegexScope
+  placement: number[]
+  mode: 'display' | 'prompt'
+  matched: boolean
+  skippedReason?: string
+  beforeChars: number
+  afterChars: number
+  matchPreview?: string
+  replacePreview?: string
+  artifactDialects: string[]
+}
+
+// ── Portable Library Bundle & Session Archive (v3.4.0) ───────────────────────
+
+export type BundleConflictStrategy = 'skip' | 'overwrite' | 'rename'
+
+export interface BundleCategoryCounts {
+  added: number
+  overwritten: number
+  renamed: number
+  skipped: number
+}
+
+export interface LibraryBundlePayload {
+  format: 'dsh-tavern-library-bundle'
+  version: 1
+  exportedAt: number
+  appVersion: string
+  cards: CharacterCard[]
+  worldbooks: Worldbook[]
+  presets: WritingPreset[]
+  personas: PlayerPersona[]
+  regexRules: RegexRule[]
+  config?: Partial<TavernConfig>
+}
+
+export interface SessionArchivePayload {
+  format: 'dsh-tavern-session-archive'
+  version: 1
+  exportedAt: number
+  appVersion: string
+  sourceSessionId: string
+  binding: SessionBinding
+  variables: SessionVariables
+  memory: SessionMemory
+  referencedNames: {
+    card?: string
+    preset?: string
+    persona?: string
+    worldbooks: string[]
+  }
+}
+
+// ── Stream Truncation & Anomaly Diagnostics ──────────────────────────────────
+
+export type StreamOutcomeKind =
+  | 'ok'
+  | 'max-tokens'
+  | 'content-filter'
+  | 'timeout'
+  | 'rate-limit'
+  | 'context-overflow'
+  | 'auth-error'
+  | 'network-error'
+  | 'empty-output'
+  | 'aborted'
+  | 'user-aborted'
+  | 'upstream-error'
+  | 'incomplete-stream'
+
+export interface StreamDiagnostic {
+  id: string
+  sessionId: string
+  timestamp: number
+  kind: StreamOutcomeKind
+  /** True when the turn ended abnormally or was truncated and deserves a UI alert */
+  isAbnormal: boolean
+  /** Short Chinese diagnostic title */
+  title: string
+  /** Human-readable explanation of what happened */
+  detail: string
+  /** Concrete next-step suggestion */
+  suggestion: string
+  /** Raw finish reason from provider/DSH when available */
+  rawReason?: string
+  /** Raw provider/DSH error code when available */
+  rawCode?: string
+  /** Raw error message snippet (redacted/clamped) */
+  rawMessage?: string
+  provider?: string
+  model?: string
+  emittedChars: number
+  durationMs: number
+  maxTokens?: number
+  clampedMaxTokens?: number
+  recoveredPartial?: boolean
+  canContinue: boolean
+  canRegenerate: boolean
+  source: 'llm-stream' | 'turn-end'
 }

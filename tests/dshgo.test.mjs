@@ -16,8 +16,12 @@ import { fileURLToPath } from 'node:url'
 import {
   createTavernHost,
   inject as topLevelInject,
+  buildAuthorNoteTabView,
   buildStripText,
   buildSessionView,
+  buildPresetsTabView,
+  buildWorldbooksTabView,
+  buildMemoryTabView,
   buildCardsView,
   buildVarsView,
   buildGreetingsView,
@@ -753,6 +757,122 @@ test('dshgo event-driven strip: emits immediately on sessionStore & libraryStore
     off()
     host.sessionStore.saveBinding(SID, { enabled: false })
     assert.equal(emits.length, 3)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('v3.4.0 dshgo vars panel: one-tap rollback-prev restores previous snapshot & passes NA v1 schema', () => {
+  const { host, calls } = seedHost()
+  try {
+    host.sessionStore.replaceState(SID, { hp: 100 }, 'manual', 1)
+    host.sessionStore.replaceState(SID, { hp: 20 }, 'message', 2)
+
+    const varsSpec = panelOf(calls, 'tavern-vars')
+    varsSpec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+    const expanded = varsSpec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(expanded)
+    const actionsNode = expanded.children.find(
+      (c) => c.type === 'actions' && c.items.some((i) => i.id === 'rollback-prev'),
+    )
+    assert.ok(actionsNode, 'Expanded vars view should expose rollback-prev action when ≥2 snapshots exist')
+
+    const res = varsSpec.actions['rollback-prev']({ sessionId: SID }, { surface: 'panel', locale: 'zh-CN' })
+    assert.equal(res.refresh, true)
+    assert.equal(host.sessionStore.getVariables(SID).state.hp, 100)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('v3.4.0 dshgo session hub tabs: presets, worldbooks, memory & author note pass strict NA v1 schema and respect zero-intervention', async () => {
+  const { host, calls } = seedHost()
+  try {
+    const presetA = host.libraryStore.createPreset({
+      name: '慢热细腻文风',
+      description: '注重心理与环境描写',
+      modules: [
+        { id: 'm1', name: '核心规则', content: '保持细腻文风', enabled: true, role: 'system', order: 0 },
+      ],
+      sampling: { temperature: 0.9 },
+    })
+    const wb1 = host.libraryStore.createWorldbook({
+      name: '江湖门派录',
+      source: 'global',
+      enabled: true,
+      triggerMode: 'keyword',
+      entries: [
+        { id: 'e1', name: '青云宗', keys: ['青云'], content: '正道大派', enabled: true, constant: false, order: 1, position: 'before' },
+      ],
+    })
+    host.sessionStore.addMemoryItem(SID, '第一幕：雨夜相逢', 'manual')
+    host.sessionStore.addMemoryItem(SID, '第二幕：约定同行', 'summary')
+    host.sessionStore.saveBinding(SID, { authorNote: '保持古风克制语调' })
+
+    const spec = panelOf(calls, 'tavern-session')
+    spec.actions['toggle-fold']({ sessionId: SID }, { surface: 'panel' })
+
+    // 1. Presets tab: binds & clears preset without force-enabling disabled session
+    spec.actions['session-tab']({ sessionId: SID }, { value: { value: 'presets' } })
+    const presetsView = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(presetsView)
+    host.sessionStore.saveBinding(SID, { enabled: false })
+    const bindRes = spec.actions['bind-preset']({ sessionId: SID }, { value: { presetId: presetA.id } })
+    assert.equal(bindRes.refresh, true)
+    assert.equal(host.sessionStore.getBinding(SID).writingPresetId, presetA.id)
+    assert.equal(host.sessionStore.getBinding(SID).enabled, false, 'bind-preset must NEVER force-enable disabled session')
+    const clearRes = spec.actions['clear-preset']({ sessionId: SID }, {})
+    assert.equal(clearRes.refresh, true)
+    assert.equal(host.sessionStore.getBinding(SID).writingPresetId, null)
+
+    // 2. Worldbooks tab: toggles worldbook & switches trigger mode without force-enabling
+    spec.actions['session-tab']({ sessionId: SID }, { value: { value: 'worldbooks' } })
+    const wbView = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(wbView)
+    const togWb = spec.actions['toggle-worldbook']({ sessionId: SID }, { value: { worldbookId: wb1.id } })
+    assert.equal(togWb.refresh, true)
+    assert.ok(host.sessionStore.getBinding(SID).worldbookIds.includes(wb1.id))
+    assert.equal(host.sessionStore.getBinding(SID).worldbookSelectionExplicit, true)
+    assert.equal(host.sessionStore.getBinding(SID).enabled, false, 'toggle-worldbook must NEVER force-enable disabled session')
+    spec.actions['wb-mode']({ sessionId: SID }, { value: { value: 'full' } })
+    assert.equal(host.sessionStore.getBinding(SID).worldbookMode, 'full')
+
+    // 3. Memory tab: renders items, delete-latest requires confirmed, async summarize degrades gracefully to toast
+    spec.actions['session-tab']({ sessionId: SID }, { value: { value: 'memory' } })
+    const memView = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(memView)
+    assert.equal(spec.actions['delete-latest-memory']({ sessionId: SID }, { value: { confirmed: false } }), undefined)
+    assert.equal(host.sessionStore.getMemory(SID).items.length, 2)
+    const delRes = spec.actions['delete-latest-memory']({ sessionId: SID }, { value: { confirmed: true } })
+    assert.equal(delRes.refresh, true)
+    assert.equal(host.sessionStore.getMemory(SID).items.length, 1)
+    const sumRes = await spec.actions['summarize-memory']({ sessionId: SID }, { locale: 'zh-CN' })
+    assert.ok(typeof sumRes.toast === 'string' && sumRes.toast.length > 0, 'Unconfigured LLM should return friendly toast')
+
+    // 4. Author Note tab: pause/enable, switch to in-chat, adjust depth, cycle role
+    spec.actions['session-tab']({ sessionId: SID }, { value: { value: 'note' } })
+    const noteView1 = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(noteView1)
+    spec.actions['toggle-author-note']({ sessionId: SID }, {})
+    assert.equal(host.sessionStore.getBinding(SID).authorNoteEnabled, false)
+    spec.actions['toggle-author-note']({ sessionId: SID }, {})
+    assert.equal(host.sessionStore.getBinding(SID).authorNoteEnabled, true)
+    spec.actions['an-position']({ sessionId: SID }, { value: { value: 'in-chat' } })
+    spec.actions['an-depth']({ sessionId: SID }, { value: { value: '4' } })
+    spec.actions['cycle-an-role']({ sessionId: SID }, {})
+    const finalB = host.sessionStore.getBinding(SID)
+    assert.equal(finalB.authorNotePosition, 'in-chat')
+    assert.equal(finalB.authorNoteDepth, 4)
+    assert.equal(finalB.authorNoteRole, 'user')
+    const noteView2 = spec.view({ sessionId: SID }, { locale: 'zh-CN' })
+    assertValidV1View(noteView2)
+    assert.ok(noteView2.children.some((c) => c.type === 'options' && c.id === 'an-depth' && c.selected === '4'))
+
+    // 5. Pure builders also pass strict NA v1 schema directly (including empty / no-session states)
+    assertValidV1View(buildPresetsTabView({ hasSession: false, boundPresetId: null, boundPresetName: null, presets: [], page: 0 }))
+    assertValidV1View(buildWorldbooksTabView({ hasSession: false, worldbookMode: 'inherit', worldbooks: [], page: 0 }))
+    assertValidV1View(buildMemoryTabView({ hasSession: false, items: [], lastSummarizedFloor: 0 }))
+    assertValidV1View(buildAuthorNoteTabView({ hasSession: false, authorNote: '', authorNoteEnabled: true, authorNotePosition: 'post-history', authorNoteDepth: 2, authorNoteRole: 'system' }))
   } finally {
     host.dispose()
   }

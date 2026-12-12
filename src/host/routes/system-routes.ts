@@ -9,6 +9,7 @@ import {
   expandMacros,
   parseStatusFallback,
   type BootstrapPayload,
+  type LibraryBundleImportRequest,
   type MacroContext,
   type MacroEvalRequest,
   type MacroEvalResponse,
@@ -19,13 +20,23 @@ import {
 import {
   cleanLegacyResidualPresets,
   countLegacyResidualPresetBlocks,
+  exportLibraryBundle,
   findLegacyTavernSkills,
+  importLibraryBundle,
   isTavernPresetDeclared,
   syncTavernPresetDeclaration,
 } from '../../storage/index'
 import { listDshProviders } from '../dsh-connections'
 import { resolveEffectiveBinding, resolveSessionResources } from '../session-resolver'
-import { MAX_BODY_DEFAULT, readJsonBody, sendOk, validateIdParam, type RouteDeps } from './http-utils'
+import {
+  HttpError,
+  MAX_BODY_BUNDLE_IMPORT,
+  MAX_BODY_DEFAULT,
+  readJsonBody,
+  sendOk,
+  validateIdParam,
+  type RouteDeps,
+} from './http-utils'
 
 export async function handleSystemRoute(
   deps: RouteDeps,
@@ -64,7 +75,7 @@ export async function handleSystemRoute(
       sendOk(res, libraryStore.getClientConfig())
       return true
     }
-    if (method === 'PUT') {
+    if (method === 'PUT' || method === 'POST') {
       const body = await readJsonBody<Partial<TavernConfig>>(req, MAX_BODY_DEFAULT)
       libraryStore.updateConfig(body)
       sendOk(res, libraryStore.getClientConfig())
@@ -74,6 +85,26 @@ export async function handleSystemRoute(
 
   if (segments.length === 1 && segments[0] === 'backup' && method === 'GET') {
     sendOk(res, libraryStore.exportBackup())
+    return true
+  }
+
+  if (segments.length === 2 && segments[0] === 'bundle' && segments[1] === 'export' && method === 'GET') {
+    sendOk(res, exportLibraryBundle(libraryStore, pkg.version))
+    return true
+  }
+
+  if (segments.length === 2 && segments[0] === 'bundle' && segments[1] === 'import' && method === 'POST') {
+    const body = await readJsonBody<LibraryBundleImportRequest>(req, MAX_BODY_BUNDLE_IMPORT)
+    try {
+      const report = importLibraryBundle(libraryStore, body.bundle, {
+        strategy: body.strategy,
+        includeConfig: body.includeConfig === true,
+        dryRun: body.dryRun === true,
+      })
+      sendOk(res, report)
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : '导入素材包失败')
+    }
     return true
   }
 

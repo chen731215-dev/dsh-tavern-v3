@@ -1,20 +1,26 @@
 /**
  * In-Session Header Chip (`conversation.session.header.actions`)
  * + 2-Column Per-Session Decoupled Configuration & Context Diagnostics Modal.
+ *
+ * Sub-components live in `SessionResourcePickers.tsx` and `SessionContextDiagnostics.tsx`.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { BootstrapPayload, SessionDetailResponse } from '../../core/api-contract'
 import type {
+  AuthorNotePosition,
+  AuthorNoteRole,
   SessionBinding,
   Worldbook,
   WorldbookTriggerMode,
   WritingPreset,
 } from '../../core/types'
 import { api } from '../api'
-import { IconChevron, IconExternal, IconTable, IconTavern } from '../components/Icons'
-import { Badge, Button, CollapsibleCard, Field, Modal, Toggle } from '../components/ui'
+import { IconExternal, IconTable, IconTavern } from '../components/Icons'
+import { Badge, Button, Field, Modal, Toggle } from '../components/ui'
 import { tavernStore, useBootstrap, useSessionDetail } from '../store'
+import { SessionContextDiagnostics } from './SessionContextDiagnostics'
+import { PresetModulePickerCard, WorldbookPickerSection } from './SessionResourcePickers'
 
 export interface SessionHeaderChipProps {
   sessionId?: string
@@ -30,6 +36,10 @@ interface BindingDraft {
   disabledWorldbookEntryIds: string[]
   worldbookMode: 'inherit' | WorldbookTriggerMode
   authorNote: string
+  authorNoteEnabled: boolean
+  authorNotePosition: AuthorNotePosition
+  authorNoteDepth: number
+  authorNoteRole: AuthorNoteRole
 }
 
 const EMPTY_DRAFT: BindingDraft = {
@@ -42,6 +52,10 @@ const EMPTY_DRAFT: BindingDraft = {
   disabledWorldbookEntryIds: [],
   worldbookMode: 'inherit',
   authorNote: '',
+  authorNoteEnabled: true,
+  authorNotePosition: 'post-history',
+  authorNoteDepth: 2,
+  authorNoteRole: 'system',
 }
 
 function sameStringSet(a: string[], b: string[]): boolean {
@@ -62,6 +76,10 @@ function isSameDraft(a: BindingDraft, b: BindingDraft): boolean {
     (a.personaId || null) === (b.personaId || null) &&
     a.worldbookMode === b.worldbookMode &&
     a.authorNote === b.authorNote &&
+    a.authorNoteEnabled === b.authorNoteEnabled &&
+    a.authorNotePosition === b.authorNotePosition &&
+    a.authorNoteDepth === b.authorNoteDepth &&
+    a.authorNoteRole === b.authorNoteRole &&
     sameStringSet(a.worldbookIds, b.worldbookIds) &&
     sameStringSet(a.disabledWorldbookEntryIds, b.disabledWorldbookEntryIds) &&
     sameStringSet(a.disabledWritingModuleIds, b.disabledWritingModuleIds)
@@ -107,6 +125,19 @@ function buildDraftFromDetail(
     disabledWorldbookEntryIds: [...(b.disabledWorldbookEntryIds || [])],
     worldbookMode: b.worldbookMode ?? 'inherit',
     authorNote: b.authorNote || '',
+    authorNoteEnabled: b.authorNoteEnabled !== false,
+    authorNotePosition:
+      b.authorNotePosition === 'in-chat' || b.authorNotePosition === 'before-prompt'
+        ? b.authorNotePosition
+        : 'post-history',
+    authorNoteDepth:
+      typeof b.authorNoteDepth === 'number' && Number.isFinite(b.authorNoteDepth)
+        ? Math.min(Math.max(Math.round(b.authorNoteDepth), 0), 20)
+        : 2,
+    authorNoteRole:
+      b.authorNoteRole === 'user' || b.authorNoteRole === 'assistant'
+        ? b.authorNoteRole
+        : 'system',
   }
 }
 
@@ -114,9 +145,6 @@ export function SessionHeaderChip({ sessionId }: SessionHeaderChipProps) {
   const { detail } = useSessionDetail(sessionId)
 
   if (!sessionId) return null
-
-  // dsh-go 原生「插件」弹层把网页部件装进 iframe 岛；单独一枚顶栏胶囊在那里
-  // 是无意义碎片（用户反馈「只有一小段非常奇怪」）——岛内隐藏，真实网页顶栏保留。
   if (typeof window !== 'undefined' && window.self !== window.top) return null
 
   const enabled = Boolean(detail?.binding.enabled)
@@ -165,13 +193,6 @@ export function SessionBindingModal({
   const [baseline, setBaseline] = useState<BindingDraft | null>(null)
   const initKeyRef = useRef<string>('')
   const userExplicitlyToggledRef = useRef<boolean>(false)
-
-  // Accordion & filter UI state
-  const [expandedWbIds, setExpandedWbIds] = useState<Record<string, boolean>>({})
-  const [wbSearch, setWbSearch] = useState<Record<string, string>>({})
-  const [modulesExpanded, setModulesExpanded] = useState(false)
-  const [modSearch, setModSearch] = useState('')
-  const [previewModId, setPreviewModId] = useState<string | null>(null)
 
   useEffect(() => {
     if (!detail) return
@@ -235,7 +256,6 @@ export function SessionBindingModal({
   const enabled = Boolean(detail?.binding.enabled)
   const isUnconfiguredSession = Boolean(detail && !detail.binding.enabled && !detail.binding.updatedAt)
   const shouldAutoEnable = (): boolean => isUnconfiguredSession && !userExplicitlyToggledRef.current
-  const stats = detail?.promptPreview.stats
 
   const handleCardChange = (nextCardId: string | null) => {
     setDraft((prev) => {
@@ -265,7 +285,6 @@ export function SessionBindingModal({
       disabledWritingModuleIds:
         prev.writingPresetId === nextPresetId ? prev.disabledWritingModuleIds : [],
     }))
-    setModSearch('')
   }
 
   const toggleWorldbook = (wbId: string) => {
@@ -354,6 +373,10 @@ export function SessionBindingModal({
         disabledWorldbookEntryIds: Array.from(new Set(draft.disabledWorldbookEntryIds)),
         worldbookMode: draft.worldbookMode,
         authorNote: draft.authorNote,
+        authorNoteEnabled: draft.authorNoteEnabled,
+        authorNotePosition: draft.authorNotePosition,
+        authorNoteDepth: draft.authorNoteDepth,
+        authorNoteRole: draft.authorNoteRole,
       }
       const updated = await api.updateSessionBinding(sessionId, patch)
       tavernStore.setSessionDetail(updated)
@@ -370,21 +393,6 @@ export function SessionBindingModal({
       setSaving(false)
     }
   }
-
-  const tokenPct = stats ? Math.min(100, Math.round((stats.estimatedTokens / 16000) * 100)) : 0
-
-  const filteredModules = useMemo(() => {
-    if (!selectedWritingPreset) return []
-    const q = modSearch.trim().toLowerCase()
-    if (!q) return selectedWritingPreset.modules
-    return selectedWritingPreset.modules.filter(
-      (m) => m.name.toLowerCase().includes(q) || m.content.toLowerCase().includes(q),
-    )
-  }, [selectedWritingPreset, modSearch])
-
-  const activeModuleCount = selectedWritingPreset
-    ? selectedWritingPreset.modules.filter((m) => m.enabled && !disabledModSet.has(m.id)).length
-    : 0
 
   return (
     <Modal
@@ -428,7 +436,6 @@ export function SessionBindingModal({
         </div>
       ) : (
         <div className="tv3-session-modal-grid">
-          {/* Left Column: Per-Session Decoupled Config */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="tv3-card" style={{ padding: '10px 14px' }}>
               <div className="tv3-toggle-row" style={{ padding: 0 }}>
@@ -503,312 +510,24 @@ export function SessionBindingModal({
             </div>
 
             {selectedWritingPreset && (
-              <div className="tv3-picker-card tv3-picker-card-on">
-                <div className="tv3-picker-head">
-                  <div className="tv3-row" style={{ gap: 6, minWidth: 0 }}>
-                    <span className="tv3-picker-title">{selectedWritingPreset.name}</span>
-                    <Badge tone="brand">写作预设</Badge>
-                  </div>
-                  <button
-                    type="button"
-                    className="tv3-picker-expand-btn"
-                    aria-expanded={modulesExpanded}
-                    onClick={() => setModulesExpanded((v) => !v)}
-                  >
-                    <span>
-                      调整本对话模块 (启用 {activeModuleCount} / 总 {selectedWritingPreset.modules.length})
-                    </span>
-                    <IconChevron size={13} dir={modulesExpanded ? 'down' : 'right'} />
-                  </button>
-                </div>
-
-                {modulesExpanded && (
-                  <div className="tv3-picker-body">
-                    {selectedWritingPreset.modules.length === 0 ? (
-                      <div className="tv3-field-hint" style={{ padding: '4px 2px' }}>
-                        此写作预设暂无提示词模块。
-                      </div>
-                    ) : (
-                      <>
-                        <div className="tv3-picker-toolbar">
-                          {selectedWritingPreset.modules.length > 8 ? (
-                            <input
-                              className="tv3-input tv3-picker-search"
-                              placeholder={`筛选 ${selectedWritingPreset.modules.length} 条模块…`}
-                              value={modSearch}
-                              onChange={(e) => setModSearch(e.target.value)}
-                            />
-                          ) : (
-                            <span className="tv3-field-hint">
-                              逐条勾选本对话启用的模块（不修改全局素材库）
-                            </span>
-                          )}
-                          <div className="tv3-row" style={{ gap: 4, flexShrink: 0 }}>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => setAllPresetModules(selectedWritingPreset, true)}
-                            >
-                              全选
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => setAllPresetModules(selectedWritingPreset, false)}
-                            >
-                              全不选
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div className="tv3-entry-checklist tv3-scroll">
-                          {filteredModules.length === 0 ? (
-                            <div className="tv3-field-hint" style={{ padding: '6px 4px' }}>
-                              未找到匹配的模块。
-                            </div>
-                          ) : (
-                            filteredModules.map((mod) => {
-                              const libDisabled = !mod.enabled
-                              const modChecked = mod.enabled && !disabledModSet.has(mod.id)
-                              const isPreviewing = previewModId === mod.id
-                              return (
-                                <div key={mod.id}>
-                                  <div
-                                    className={`tv3-entry-check-item ${libDisabled ? 'tv3-entry-check-disabled' : ''}`}
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      className="tv3-checkbox"
-                                      checked={modChecked}
-                                      disabled={libDisabled}
-                                      aria-label={`启用模块 ${mod.name || '未命名模块'}`}
-                                      onChange={() => !libDisabled && toggleWritingModule(mod.id)}
-                                    />
-                                    <span
-                                      className="tv3-entry-check-main"
-                                      style={{ cursor: 'pointer' }}
-                                      onClick={() => setPreviewModId(isPreviewing ? null : mod.id)}
-                                    >
-                                      <span className="tv3-entry-check-name">{mod.name || '未命名模块'}</span>
-                                      {mod.content.trim() && (
-                                        <span className="tv3-entry-check-meta">
-                                          {mod.content.replace(/\s+/g, ' ').trim().slice(0, 52)}
-                                        </span>
-                                      )}
-                                    </span>
-                                    <span className="tv3-entry-check-tags">
-                                      <Badge tone="neutral">{mod.role}</Badge>
-                                      {libDisabled && <Badge tone="neutral">库内停用</Badge>}
-                                      {mod.content.trim() && (
-                                        <Button
-                                          variant="ghost"
-                                          size="sm"
-                                          onClick={() => setPreviewModId(isPreviewing ? null : mod.id)}
-                                        >
-                                          {isPreviewing ? '收起' : '查看'}
-                                        </Button>
-                                      )}
-                                    </span>
-                                  </div>
-                                  {isPreviewing && mod.content.trim() && (
-                                    <div className="tv3-mod-preview-box tv3-scroll">
-                                      {mod.content}
-                                    </div>
-                                  )}
-                                </div>
-                              )
-                            })
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
+              <PresetModulePickerCard
+                key={selectedWritingPreset.id}
+                preset={selectedWritingPreset}
+                disabledModSet={disabledModSet}
+                onToggleModule={toggleWritingModule}
+                onSetAllModules={setAllPresetModules}
+              />
             )}
 
-            <Field
-              label="世界书与条目选择"
-              hint="勾选本对话要挂载的世界书（支持独立库与角色内嵌）；展开可控制单条条目在本对话内的启停。"
-              extra={
-                <Badge tone="neutral">
-                  已选 {draft.worldbookIds.length} / {sortedWorldbooks.length} 本
-                </Badge>
-              }
-            >
-              {sortedWorldbooks.length === 0 ? (
-                <div className="tv3-field-hint">素材库暂无世界书，可在「酒馆工作台 → 世界书」中导入或新建。</div>
-              ) : (
-                <div className="tv3-picker-list">
-                  {sortedWorldbooks.map((wb) => {
-                    const checked = draft.worldbookIds.includes(wb.id)
-                    const isActiveEmb = Boolean(
-                      activeCard?.embeddedWorldbookId && wb.id === activeCard.embeddedWorldbookId,
-                    )
-                    const expanded = Boolean(expandedWbIds[wb.id])
-                    const totalEntryCount = wb.entries.length
-                    const activeEntryCount = wb.entries.filter(
-                      (e) => e.enabled && !isEntryDisabled(wb.id, e.id),
-                    ).length
-                    const query = (wbSearch[wb.id] || '').trim().toLowerCase()
-                    const filteredEntries = query
-                      ? wb.entries.filter(
-                          (e) =>
-                            e.name.toLowerCase().includes(query) ||
-                            e.keys.some((k) => k.toLowerCase().includes(query)),
-                        )
-                      : wb.entries
-
-                    return (
-                      <div
-                        key={wb.id}
-                        className={`tv3-picker-card ${checked ? 'tv3-picker-card-on' : ''}`}
-                      >
-                        <div className="tv3-picker-head">
-                          <label className="tv3-picker-check-label">
-                            <input
-                              type="checkbox"
-                              className="tv3-checkbox"
-                              checked={checked}
-                              onChange={() => toggleWorldbook(wb.id)}
-                            />
-                            <span className="tv3-picker-title">{wb.name}</span>
-                            {isActiveEmb ? (
-                              <Badge tone="brand">内嵌</Badge>
-                            ) : wb.source === 'embedded' ? (
-                              <Badge tone="neutral">内嵌</Badge>
-                            ) : (
-                              <Badge tone="neutral">库</Badge>
-                            )}
-                          </label>
-
-                          {checked ? (
-                            <button
-                              type="button"
-                              className="tv3-picker-expand-btn"
-                              aria-expanded={expanded}
-                              onClick={() =>
-                                setExpandedWbIds((prev) => ({ ...prev, [wb.id]: !prev[wb.id] }))
-                              }
-                            >
-                              <span>
-                                {expanded ? '收起条目' : '展开条目'} (启用 {activeEntryCount} / 总 {totalEntryCount})
-                              </span>
-                              <IconChevron size={13} dir={expanded ? 'down' : 'right'} />
-                            </button>
-                          ) : (
-                            <span className="tv3-field-hint" style={{ flexShrink: 0 }}>
-                              {totalEntryCount} 条
-                            </span>
-                          )}
-                        </div>
-
-                        {checked && expanded && (
-                          <div className="tv3-picker-body">
-                            {totalEntryCount === 0 ? (
-                              <div className="tv3-field-hint" style={{ padding: '4px 2px' }}>
-                                此世界书暂无条目。
-                              </div>
-                            ) : (
-                              <>
-                                <div className="tv3-picker-toolbar">
-                                  {totalEntryCount > 8 ? (
-                                    <input
-                                      className="tv3-input tv3-picker-search"
-                                      placeholder={`筛选 ${totalEntryCount} 条词条（名称或关键词）…`}
-                                      value={wbSearch[wb.id] || ''}
-                                      onChange={(e) =>
-                                        setWbSearch((prev) => ({ ...prev, [wb.id]: e.target.value }))
-                                      }
-                                    />
-                                  ) : (
-                                    <span className="tv3-field-hint">
-                                      逐条勾选本对话启用的词条（不修改全局素材库）
-                                    </span>
-                                  )}
-                                  <div className="tv3-row" style={{ gap: 4, flexShrink: 0 }}>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      onClick={() => setAllBookEntries(wb, true)}
-                                    >
-                                      全选
-                                    </Button>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      onClick={() => setAllBookEntries(wb, false)}
-                                    >
-                                      全不选
-                                    </Button>
-                                  </div>
-                                </div>
-
-                                <div className="tv3-entry-checklist tv3-scroll">
-                                  {filteredEntries.length === 0 ? (
-                                    <div className="tv3-field-hint" style={{ padding: '6px 4px' }}>
-                                      未找到匹配的词条。
-                                    </div>
-                                  ) : (
-                                    filteredEntries.map((entry) => {
-                                      const libDisabled = !entry.enabled
-                                      const entryChecked =
-                                        entry.enabled && !isEntryDisabled(wb.id, entry.id)
-                                      return (
-                                        <label
-                                          key={entry.id}
-                                          className={`tv3-entry-check-item ${libDisabled ? 'tv3-entry-check-disabled' : ''}`}
-                                          title={
-                                            libDisabled
-                                              ? '该词条在世界书素材库中已关闭，如需启用请前往素材库开启'
-                                              : entry.keys.length > 0
-                                                ? `关键词：${entry.keys.join('、')}`
-                                                : entry.constant
-                                                  ? '常驻词条'
-                                                  : entry.name
-                                          }
-                                        >
-                                          <input
-                                            type="checkbox"
-                                            className="tv3-checkbox"
-                                            checked={entryChecked}
-                                            disabled={libDisabled}
-                                            onChange={() =>
-                                              !libDisabled && toggleWorldbookEntry(wb.id, entry.id)
-                                            }
-                                          />
-                                          <span className="tv3-entry-check-main">
-                                            <span className="tv3-entry-check-name">
-                                              {entry.name || '未命名词条'}
-                                            </span>
-                                            {entry.keys.length > 0 && (
-                                              <span className="tv3-entry-check-meta">
-                                                {entry.keys.slice(0, 3).join('、')}
-                                                {entry.keys.length > 3
-                                                  ? ` +${entry.keys.length - 3}`
-                                                  : ''}
-                                              </span>
-                                            )}
-                                          </span>
-                                          <span className="tv3-entry-check-tags">
-                                            {entry.constant && <Badge tone="brand">常驻</Badge>}
-                                            {libDisabled && <Badge tone="neutral">库内停用</Badge>}
-                                          </span>
-                                        </label>
-                                      )
-                                    })
-                                  )}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </Field>
+            <WorldbookPickerSection
+              worldbooks={sortedWorldbooks}
+              selectedWorldbookIds={draft.worldbookIds}
+              activeCard={activeCard}
+              isEntryDisabled={isEntryDisabled}
+              onToggleWorldbook={toggleWorldbook}
+              onToggleEntry={toggleWorldbookEntry}
+              onSetAllEntries={setAllBookEntries}
+            />
 
             <Field label="本对话世界书触发模式">
               <select
@@ -827,105 +546,90 @@ export function SessionBindingModal({
               </select>
             </Field>
 
-            <Field label="本对话作者注释 / 剧情指令 (Author's Note)">
-              <textarea
-                className="tv3-textarea"
-                rows={3}
-                placeholder="仅对当前对话生效的临时剧情指导或场景补充…"
-                value={draft.authorNote}
-                onChange={(e) => setDraft((prev) => ({ ...prev, authorNote: e.target.value }))}
-              />
+            <Field
+              label="本对话作者注释 / 剧情指令 (Author's Note)"
+              hint="也可直接在聊天右侧边栏「注释」页签实时编辑与切换深度。"
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="tv3-row-between">
+                  <span style={{ fontSize: 12, color: 'var(--dsw-alias-text-secondary, #6b7280)' }}>
+                    启用注入（关闭时保留正文但不生效）
+                  </span>
+                  <Toggle
+                    label="启用作者注释"
+                    checked={draft.authorNoteEnabled}
+                    onChange={(next) => setDraft((prev) => ({ ...prev, authorNoteEnabled: next }))}
+                  />
+                </div>
+                <textarea
+                  className="tv3-textarea"
+                  rows={3}
+                  placeholder="仅对当前对话生效的临时剧情指导或场景补充…"
+                  value={draft.authorNote}
+                  onChange={(e) => setDraft((prev) => ({ ...prev, authorNote: e.target.value }))}
+                />
+                <div className="tv3-grid-2">
+                  <select
+                    className="tv3-select"
+                    value={draft.authorNotePosition}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        authorNotePosition: e.target.value as AuthorNotePosition,
+                      }))
+                    }
+                  >
+                    <option value="post-history">位置：文末（对话后）</option>
+                    <option value="in-chat">位置：对话内深度注入</option>
+                    <option value="before-prompt">位置：前置（设定开头）</option>
+                  </select>
+                  <div className="tv3-row" style={{ gap: 6 }}>
+                    {draft.authorNotePosition === 'in-chat' && (
+                      <input
+                        type="number"
+                        className="tv3-input"
+                        style={{ width: 76 }}
+                        min={0}
+                        max={20}
+                        title="注入深度（0 = 最新消息之后）"
+                        value={draft.authorNoteDepth}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setDraft((prev) => ({
+                            ...prev,
+                            authorNoteDepth: Number.isFinite(v)
+                              ? Math.min(Math.max(Math.round(v), 0), 20)
+                              : 2,
+                          }))
+                        }}
+                      />
+                    )}
+                    <select
+                      className="tv3-select"
+                      style={{ flex: 1 }}
+                      value={draft.authorNoteRole}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          authorNoteRole: e.target.value as AuthorNoteRole,
+                        }))
+                      }
+                    >
+                      <option value="system">角色：system</option>
+                      <option value="user">角色：user</option>
+                      <option value="assistant">角色：assistant</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
             </Field>
           </div>
 
-          {/* Right Column: Live Context Diagnostics */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div className="tv3-card">
-              <div className="tv3-row-between">
-                <span className="tv3-card-title">本轮上下文诊断</span>
-                <div className="tv3-row" style={{ gap: 6 }}>
-                  {isDraftDirty && <Badge tone="warn">改动未保存，保存后刷新诊断</Badge>}
-                  <Badge tone={enabled ? 'success' : 'neutral'}>{enabled ? '生效中' : '未启用'}</Badge>
-                </div>
-              </div>
-              <div className="tv3-meter-bar">
-                <div className="tv3-meter-fill" style={{ width: `${tokenPct}%` }} />
-              </div>
-              <div className="tv3-row-between" style={{ fontSize: 12, marginBottom: 10 }}>
-                <span>总字符：{stats?.totalChars ?? 0}</span>
-                <strong>约 {stats?.estimatedTokens ?? 0} tokens</strong>
-              </div>
-
-              {stats && (
-                <div className="tv3-meter-rows">
-                  <div className="tv3-meter-row">
-                    <span>角色卡</span>
-                    <span className="tv3-meter-val">{stats.card} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>玩家人设</span>
-                    <span className="tv3-meter-val">{stats.persona} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>世界书</span>
-                    <span className="tv3-meter-val">{stats.worldbook} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>写作预设</span>
-                    <span className="tv3-meter-val">{stats.writingPreset} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>记忆总结</span>
-                    <span className="tv3-meter-val">{stats.memory} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>实时变量</span>
-                    <span className="tv3-meter-val">{stats.variables} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>风格与约束</span>
-                    <span className="tv3-meter-val">{stats.style} 字</span>
-                  </div>
-                  <div className="tv3-meter-row">
-                    <span>作者注释</span>
-                    <span className="tv3-meter-val">{stats.authorNote} 字</span>
-                  </div>
-                  {stats.nsfw > 0 && (
-                    <div className="tv3-meter-row">
-                      <span>自定义提示段</span>
-                      <span className="tv3-meter-val">{stats.nsfw} 字</span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {stats && stats.matchedWorldbookEntries.length > 0 && (
-                <div style={{ marginTop: 12 }}>
-                  <div className="tv3-field-hint" style={{ marginBottom: 6 }}>
-                    已命中的世界书词条（{stats.matchedWorldbookEntries.length}）
-                  </div>
-                  <div className="tv3-chip-list">
-                    {stats.matchedWorldbookEntries.slice(0, 16).map((name, i) => (
-                      <Badge key={`${name}-${i}`} tone="neutral">
-                        {name}
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {detail?.promptPreview.cardSection && (
-              <CollapsibleCard title="原始系统提示词预览">
-                <pre className="tv3-code-pre">
-                  {detail.promptPreview.cardSection}
-                  {detail.promptPreview.nsfwSection
-                    ? `\n\n--- [自定义提示段] ---\n\n${detail.promptPreview.nsfwSection}`
-                    : ''}
-                </pre>
-              </CollapsibleCard>
-            )}
-          </div>
+          <SessionContextDiagnostics
+            detail={detail}
+            enabled={enabled}
+            isDraftDirty={isDraftDirty}
+          />
         </div>
       )}
     </Modal>

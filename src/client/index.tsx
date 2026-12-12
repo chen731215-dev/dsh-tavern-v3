@@ -8,6 +8,7 @@ import { IconTavern } from './components/Icons'
 import { ToastHost } from './components/ui'
 import { startTavernObserver } from './renderer/observer'
 import { HeroLauncher } from './session/HeroLauncher'
+import { IllustrationStudioModal } from './session/IllustrationStudioModal'
 import { RightSidebarTab } from './session/RightSidebarTab'
 import { SessionBindingModal, SessionHeaderChip } from './session/SessionHeaderChip'
 import { tavernStore, useTavernStore } from './store'
@@ -67,6 +68,12 @@ function TavernRootOverlay() {
         <SessionBindingModal
           sessionId={store.bindingModalSessionId}
           onClose={() => tavernStore.closeBindingModal()}
+        />
+      )}
+      {store.illustrateStudio && (
+        <IllustrationStudioModal
+          request={store.illustrateStudio}
+          onClose={() => tavernStore.closeIllustrateStudio()}
         />
       )}
       <ToastHost toasts={store.toasts} onDismiss={(id) => tavernStore.dismissToast(id)} />

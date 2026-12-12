@@ -255,7 +255,19 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
     return { id, name: fallbackName, modules: [], updatedAt: now }
   }
 
-  const obj = raw as Record<string, unknown>
+  // Unwrap single-item array or `{ preset: ... }` / `{ data: ... }` envelopes
+  let root: unknown = raw
+  if (Array.isArray(root) && root.length > 0 && root[0] && typeof root[0] === 'object') {
+    root = root[0]
+  }
+  let obj = root as Record<string, unknown>
+  if (!obj.prompts && !obj.modules) {
+    if (obj.preset && typeof obj.preset === 'object' && !Array.isArray(obj.preset)) {
+      obj = obj.preset as Record<string, unknown>
+    } else if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      obj = obj.data as Record<string, unknown>
+    }
+  }
   const presetName = String(obj.name || fallbackName).trim() || fallbackName
   const regexScripts = extractPresetRegexScripts(obj)
   const sampling = extractSampling(obj)
@@ -292,8 +304,14 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
     }
   }
 
-  // SillyTavern Chat Completion Preset shape: { prompts: [...], prompt_order?: [...] }
-  const prompts = (Array.isArray(obj.prompts) ? obj.prompts : []) as StPromptItem[]
+  // SillyTavern Chat Completion Preset shape: { prompts: [...] | {...}, prompt_order?: [...] }
+  const prompts: StPromptItem[] = Array.isArray(obj.prompts)
+    ? (obj.prompts as StPromptItem[])
+    : obj.prompts && typeof obj.prompts === 'object'
+      ? (Object.values(obj.prompts as Record<string, unknown>).filter(
+          (v): v is StPromptItem => Boolean(v && typeof v === 'object'),
+        ) as StPromptItem[])
+      : []
   const byId = new Map<string, StPromptItem>()
   for (const p of prompts) {
     if (p && typeof p.identifier === 'string') {
@@ -374,9 +392,45 @@ export function convertStPreset(raw: unknown, fallbackName = '导入写作预设
       const item = byId.get(row.identifier)
       addPrompt(item, row.enabled, row.identifier)
     }
+    // If prompt_order referenced only empty/missing identifiers, fall back to raw prompts array
+    if (modules.length === 0 && prompts.length > 0) {
+      for (const p of prompts) {
+        addPrompt(p, p.enabled, p.identifier)
+      }
+    }
   } else {
     for (const p of prompts) {
       addPrompt(p, p.enabled, p.identifier)
+    }
+  }
+
+  // Fallback for legacy OpenAI / Instruct / System Prompt presets without `prompts[]`
+  if (modules.length === 0) {
+    const legacyFields: Array<{ key: string; label: string; role: WritingModule['role'] }> = [
+      { key: 'main_prompt', label: '主提示词 (Main Prompt)', role: 'system' },
+      { key: 'system_prompt', label: '系统提示词 (System Prompt)', role: 'system' },
+      { key: 'content', label: '预设正文', role: 'system' },
+      { key: 'enhance_definitions', label: '角色设定强化', role: 'system' },
+      { key: 'jailbreak_prompt', label: '后置指令 (Post-History)', role: 'system' },
+      { key: 'post_history_instructions', label: '后置指令 (Post-History)', role: 'system' },
+      { key: 'impersonation_prompt', label: '续写/扮演提示', role: 'system' },
+    ]
+    for (const field of legacyFields) {
+      const val = obj[field.key]
+      if (typeof val === 'string' && val.trim().length > 0) {
+        const text = val.trim()
+        const dedupeKey = `${field.label}::${text}`
+        if (seen.has(dedupeKey)) continue
+        seen.add(dedupeKey)
+        modules.push({
+          id: `legacy-${field.key}`,
+          name: field.label,
+          content: text,
+          enabled: true,
+          role: field.role,
+          order: modules.length,
+        })
+      }
     }
   }
 

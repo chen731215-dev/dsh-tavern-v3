@@ -2,6 +2,7 @@ export * from './paths'
 export * from './session-log-reader'
 export * from './library-store'
 export * from './session-store'
+export * from './bundle-sync'
 export {
   LEGACY_V2_PRESET_BEGIN_MARKER,
   LEGACY_V2_PRESET_END_MARKER,

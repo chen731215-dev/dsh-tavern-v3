@@ -4,3 +4,6 @@ _scratch/
 *.log
 *.tgz
 .DS_Store
+.npmrc
+.env
+.env.*

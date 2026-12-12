@@ -122,6 +122,10 @@ export function startTavernObserver(): () => void {
       }
       return
     }
+    const snap = tavernStore.getSnapshot()
+    if (!snap.bootstrap && !snap.loading) {
+      void tavernStore.loadBootstrap()
+    }
 
     pruneDisconnectedDecorations()
     const targets = collectMessageTargets(document)
@@ -147,6 +151,10 @@ export function startTavernObserver(): () => void {
         disposeAllMessageDecorations()
       }
       return
+    }
+    const snap = tavernStore.getSnapshot()
+    if (!snap.bootstrap && !snap.loading) {
+      void tavernStore.loadBootstrap()
     }
     const nextKey = `${detail.sessionId}:${detail.card?.id ?? ''}`
     if (lastSessionKey && lastSessionKey !== nextKey) {

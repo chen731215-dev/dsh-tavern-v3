@@ -3,22 +3,32 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import pkg from '../../../package.json'
 import {
   buildSystemPrompt,
   expandMacros,
   generateUpdateBlock,
   getCardGreetings,
+  splitStoryIntoParagraphs,
   stripGreetingEnvelopes,
+  type CompactMemoryRequest,
   type GreetingInsertRequest,
   type GreetingInsertResponse,
   type MacroContext,
   type MemoryItem,
+  type SessionArchiveImportRequest,
+  type SessionArchiveImportResponse,
   type SessionBinding,
   type SessionDetailResponse,
+  type SessionStreamStatusResponse,
   type VariableEditRequest,
   type VariableEditResponse,
 } from '../../core/index'
-import { readSessionTextMessages } from '../../storage/index'
+import {
+  exportSessionArchive,
+  importSessionArchive,
+  readSessionTextMessages,
+} from '../../storage/index'
 import {
   detectSessionAgentPreset,
   isTavernAgentPresetId,
@@ -26,7 +36,8 @@ import {
   resolveEffectiveBinding,
   resolveSessionResources,
 } from '../session-resolver'
-import { summarizeSessionMemory } from '../summary-service'
+import { compactSessionMemories, summarizeSessionMemory } from '../summary-service'
+import { buildSessionInspector } from './inspector-routes'
 import {
   decodeSegment,
   HttpError,
@@ -39,7 +50,7 @@ import {
 } from './http-utils'
 
 export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionDetailResponse {
-  const { ctx, paths, libraryStore, sessionStore } = deps
+  const { ctx, paths, libraryStore, sessionStore, requestTraceStore } = deps
   const binding = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sessionId)
   const resources = resolveSessionResources(binding, libraryStore)
   const config = libraryStore.getConfig()
@@ -103,6 +114,7 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
     defaultGreetingIndex,
     promptPreview,
     activeRegexRules: resources.activeRegexRules,
+    lastStreamDiagnostic: requestTraceStore?.getActiveDiagnostic(sessionId) ?? null,
   }
 }
 
@@ -134,8 +146,75 @@ export async function handleSessionRoute(
 
   const sub = segments[2]
 
-  // PUT /api/tavern/sessions/:sid/binding
-  if (sub === 'binding' && segments.length === 3 && method === 'PUT') {
+  // GET/DELETE /api/tavern/sessions/:sid/stream-status
+  if (sub === 'stream-status' && segments.length === 3) {
+    if (method === 'GET') {
+      const messages = readSessionTextMessages(paths.sessionsRoot, sid)
+      let lastUserMessage = ''
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user' && messages[i]?.text.trim()) {
+          lastUserMessage = messages[i]!.text.trim()
+          break
+        }
+      }
+      const resp: SessionStreamStatusResponse = {
+        sessionId: sid,
+        diagnostic: deps.requestTraceStore?.getActiveDiagnostic(sid) ?? null,
+        lastUserMessage,
+      }
+      sendOk(res, resp)
+      return true
+    }
+    if (method === 'DELETE') {
+      const diagId = url.searchParams.get('id') || undefined
+      deps.requestTraceStore?.dismissDiagnostic(sid, diagId)
+      sendOk(res, { dismissed: true, sessionId: sid })
+      return true
+    }
+  }
+
+  // GET/DELETE /api/tavern/sessions/:sid/inspector
+  if (sub === 'inspector' && segments.length === 3) {
+    if (method === 'GET') {
+      sendOk(res, buildSessionInspector(deps, sid))
+      return true
+    }
+    if (method === 'DELETE') {
+      deps.requestTraceStore?.clear(sid)
+      sendOk(res, { cleared: true, sessionId: sid })
+      return true
+    }
+  }
+
+  // GET/POST /api/tavern/sessions/:sid/archive
+  if (sub === 'archive' && segments.length === 3) {
+    if (method === 'GET') {
+      sendOk(res, exportSessionArchive(libraryStore, sessionStore, sid, pkg.version))
+      return true
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<SessionArchiveImportRequest>(req, MAX_BODY_DEFAULT)
+      try {
+        const result = importSessionArchive(libraryStore, sessionStore, sid, body.archive, {
+          includeBinding: body.includeBinding !== false,
+          includeVariables: body.includeVariables !== false,
+          includeMemory: body.includeMemory !== false,
+        })
+        const resp: SessionArchiveImportResponse = {
+          sessionId: sid,
+          ...result,
+          detail: buildSessionDetail(deps, sid),
+        }
+        sendOk(res, resp)
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : '导入会话存档失败')
+      }
+      return true
+    }
+  }
+
+  // PUT/POST /api/tavern/sessions/:sid/binding
+  if (sub === 'binding' && segments.length === 3 && (method === 'PUT' || method === 'POST')) {
     const body = await readJsonBody<Partial<SessionBinding>>(req, MAX_BODY_DEFAULT)
     const patch: Partial<SessionBinding> = {}
     if (body.enabled !== undefined) patch.enabled = body.enabled
@@ -155,6 +234,10 @@ export async function handleSessionRoute(
     if (body.worldbookMode !== undefined) patch.worldbookMode = body.worldbookMode
     if (body.greetingIndex !== undefined) patch.greetingIndex = body.greetingIndex
     if (body.authorNote !== undefined) patch.authorNote = body.authorNote
+    if (body.authorNoteEnabled !== undefined) patch.authorNoteEnabled = body.authorNoteEnabled
+    if (body.authorNotePosition !== undefined) patch.authorNotePosition = body.authorNotePosition
+    if (body.authorNoteDepth !== undefined) patch.authorNoteDepth = body.authorNoteDepth
+    if (body.authorNoteRole !== undefined) patch.authorNoteRole = body.authorNoteRole
     sessionStore.saveBinding(sid, patch)
     sendOk(res, buildSessionDetail(deps, sid))
     return true
@@ -235,6 +318,18 @@ export async function handleSessionRoute(
           response = { variables: updated, generatedBlock: generated.block }
           break
         }
+        case 'rollback': {
+          if (!body.snapshotId) {
+            throw new HttpError(400, '回滚操作缺少 snapshotId')
+          }
+          try {
+            const updated = sessionStore.rollbackToSnapshot(sid, body.snapshotId)
+            response = { variables: updated }
+          } catch (err) {
+            throw new HttpError(404, err instanceof Error ? err.message : '未找到指定变量快照')
+          }
+          break
+        }
         default:
           throw new HttpError(400, `不支持的变量操作模式：${String(body.mode)}`)
       }
@@ -251,6 +346,21 @@ export async function handleSessionRoute(
       try {
         const result = await summarizeSessionMemory(paths, libraryStore, sessionStore, sid, {
           maxMessages: body.maxMessages,
+        })
+        sendOk(res, result)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = /HTTP \d+|请求失败|返回内容为空/.test(msg) ? 502 : 400
+        sendErr(res, status, msg)
+      }
+      return true
+    }
+
+    if (segments.length === 4 && segments[3] === 'compact' && method === 'POST') {
+      const body = await readJsonBody<CompactMemoryRequest>(req, MAX_BODY_DEFAULT)
+      try {
+        const result = await compactSessionMemories(paths, libraryStore, sessionStore, sid, {
+          keepLatest: body.keepLatest,
         })
         sendOk(res, result)
       } catch (err) {
@@ -312,6 +422,37 @@ export async function handleSessionRoute(
   }
 
   // POST /api/tavern/sessions/:sid/greeting (NEVER rewrites DSH session log!)
+  if (sub === 'latest-paragraphs' && segments.length === 3 && method === 'GET') {
+    const msgs = readSessionTextMessages(paths.sessionsRoot, sid)
+    let rawText = ''
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]!.role === 'assistant' && msgs[i]!.text.trim()) {
+        rawText = msgs[i]!.text
+        break
+      }
+    }
+    sendOk(res, {
+      sessionId: sid,
+      rawText,
+      paragraphs: splitStoryIntoParagraphs(rawText),
+    })
+    return true
+  }
+
+  if (sub === 'gallery') {
+    if (segments.length === 3 && method === 'GET') {
+      sendOk(res, { sessionId: sid, images: sessionStore.listGallery(sid) })
+      return true
+    }
+    if (segments.length === 4 && method === 'DELETE') {
+      const imageId = decodeSegment(segments[3]!)
+      const result = sessionStore.deleteGalleryImage(sid, imageId)
+      if (!result.deleted) throw new HttpError(404, `插图不存在：${imageId}`)
+      sendOk(res, { deleted: true, sessionId: sid, images: result.images })
+      return true
+    }
+  }
+
   if (sub === 'greeting' && segments.length === 3 && method === 'POST') {
     const body = await readJsonBody<GreetingInsertRequest>(req, MAX_BODY_DEFAULT)
     const binding = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sid)

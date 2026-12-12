@@ -92,7 +92,10 @@ export type DshGoActionResult =
   | undefined
   | void
 
-export type DshGoActionHandler = (scope: DshGoScope, event: DshGoEvent) => DshGoActionResult
+export type DshGoActionHandler = (
+  scope: DshGoScope,
+  event: DshGoEvent,
+) => DshGoActionResult | Promise<DshGoActionResult>
 export type DshGoViewFn = (scope: DshGoScope, caps: DshGoCaps) => DshGoView
 export type DshGoDataFn = (
   scope: DshGoScope,

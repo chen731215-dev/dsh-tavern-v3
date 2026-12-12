@@ -492,3 +492,77 @@
 .tv3-var-str {
   color: var(--dsw-alias-json-tree-string, var(--dsw-alias-label-primary, #1f2328));
 }
+
+/* ── Stream Truncation & Anomaly Diagnostic Banner ──────────────────────── */
+
+.tv3-stream-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.2));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.06));
+  font-size: 12.5px;
+  line-height: 1.45;
+  flex-wrap: wrap;
+}
+
+.tv3-stream-banner-warn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 9%, var(--dsw-alias-bg-base, transparent));
+}
+
+.tv3-stream-banner-danger {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 44%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 9%, var(--dsw-alias-bg-base, transparent));
+}
+
+.tv3-stream-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.tv3-stream-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--dsw-alias-label-primary, #1f2328);
+}
+
+.tv3-stream-banner-warn .tv3-stream-banner-head svg {
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+}
+
+.tv3-stream-banner-danger .tv3-stream-banner-head svg {
+  color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+
+.tv3-stream-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tv3-stream-banner-desc {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+  word-break: break-word;
+}
+
+.tv3-stream-banner-hint {
+  color: var(--dsw-alias-label-primary, #1f2328);
+}
+
+.tv3-stream-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}

@@ -17,15 +17,22 @@
  */
 
 import {
+  buildAuthorNoteTabView,
   buildCardsView,
   buildGreetingsView,
+  buildMemoryTabView,
+  buildPresetsTabView,
   buildSessionView,
   buildStripText,
   buildVarsView,
+  buildWorldbooksTabView,
   CARDS_PAGE_SIZE,
   clampText,
   fitViewBudget,
+  isSessionSubTab,
   L,
+  PRESETS_PAGE_SIZE,
+  WORLDBOOKS_PAGE_SIZE,
   type DshGoActionHandler,
   type DshGoActionResult,
   type DshGoCaps,
@@ -35,11 +42,14 @@ import {
   type DshGoView,
   type DshGoViewFn,
   type DshGoViewNode,
+  type SessionSubTab,
 } from '../core/dshgo/index'
 import {
   expandMacros,
   getCardGreetings,
   stripGreetingEnvelopes,
+  type AuthorNotePosition,
+  type AuthorNoteRole,
   type MacroContext,
   type SessionBinding,
 } from '../core/index'
@@ -52,12 +62,15 @@ import {
   type TavernPaths,
 } from '../storage/index'
 import { resolveEffectiveBinding, resolveSessionResources, type ResolvedSessionResources } from './session-resolver'
+import { compactSessionMemories, summarizeSessionMemory } from './summary-service'
 import type { CordisLikeContext } from './index'
 
 export interface DshGoDeps {
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  summarizeMemory?: typeof summarizeSessionMemory
+  compactMemory?: typeof compactSessionMemories
 }
 
 const INSERT_MAX = 2000
@@ -121,8 +134,13 @@ export function registerDshGo(ctx: CordisLikeContext, deps: DshGoDeps): () => vo
 
 function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): () => void {
   const { paths, libraryStore, sessionStore } = deps
+  const runSummarize = deps.summarizeMemory ?? summarizeSessionMemory
+  const runCompact = deps.compactMemory ?? compactSessionMemories
   const stripCleanups = new Set<() => void>()
   const cardPages = new Map<string, number>()
+  const presetPages = new Map<string, number>()
+  const worldbookPages = new Map<string, number>()
+  const sessionTabs = new Map<string, SessionSubTab>()
   const panelExpanded = new Map<string, boolean>()
 
   const log = (level: 'WARN' | 'ERROR', message: string, err?: unknown): void => {
@@ -180,11 +198,18 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
   }
 
   const safeAction = (fn: DshGoActionHandler): DshGoActionHandler => (scope, event) => {
-    try {
-      return fn(scope, event)
-    } catch (err) {
+    const onError = (err: unknown): DshGoActionResult => {
       log('ERROR', `dshGo action failed: ${event?.action ?? event?.id ?? '?'}`, err)
       return { toast: le(event, '操作失败，请查看插件日志', 'Action failed; see plugin log') }
+    }
+    try {
+      const res = fn(scope, event)
+      if (res && typeof (res as Promise<DshGoActionResult>).then === 'function') {
+        return (res as Promise<DshGoActionResult>).catch(onError)
+      }
+      return res
+    } catch (err) {
+      return onError(err)
     }
   }
 
@@ -333,13 +358,124 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
     {
       view: (scope, caps) => {
         const sid = sidOf(scope)
+        const tabKey = sid || '(global)'
+        const activeTab: SessionSubTab = sessionTabs.get(tabKey) ?? 'overview'
+
         if (!sid) {
+          if (activeTab === 'presets') {
+            return buildPresetsTabView(
+              { hasSession: false, boundPresetId: null, boundPresetName: null, presets: [], page: 0 },
+              caps,
+            )
+          }
+          if (activeTab === 'worldbooks') {
+            return buildWorldbooksTabView(
+              { hasSession: false, worldbookMode: 'inherit', worldbooks: [], page: 0 },
+              caps,
+            )
+          }
+          if (activeTab === 'memory') {
+            return buildMemoryTabView({ hasSession: false, items: [], lastSummarizedFloor: 0 }, caps)
+          }
+          if (activeTab === 'note') {
+            return buildAuthorNoteTabView(
+              {
+                hasSession: false,
+                authorNote: '',
+                authorNoteEnabled: true,
+                authorNotePosition: 'post-history',
+                authorNoteDepth: 2,
+                authorNoteRole: 'system',
+              },
+              caps,
+            )
+          }
           return buildSessionView(
             { hasSession: false, enabled: false, cardName: null, presetName: null, personaName: null, worldbookCount: 0, varCount: 0, memoryCount: 0, greetingCount: 0, greetingIndex: 0, regexCount: 0 },
             caps,
           )
         }
+
         const { binding, resources } = readSession(sid)
+
+        if (activeTab === 'presets') {
+          const presets = libraryStore.listPresets().slice().sort((a, b) => b.updatedAt - a.updatedAt)
+          return buildPresetsTabView(
+            {
+              hasSession: true,
+              boundPresetId: binding.writingPresetId ?? null,
+              boundPresetName: resources.writingPreset?.name ?? null,
+              presets: presets.map((p) => ({
+                id: p.id,
+                name: p.name,
+                description: p.description,
+                enabledModules: p.modules.filter((m) => m.enabled).length,
+                totalModules: p.modules.length,
+                hasSampling: Boolean(
+                  p.sampling &&
+                    (p.sampling.temperature !== undefined || p.sampling.maxTokens !== undefined),
+                ),
+              })),
+              page: presetPages.get(tabKey) ?? 0,
+            },
+            caps,
+          )
+        }
+
+        if (activeTab === 'worldbooks') {
+          const activeEmbId = resources.card?.embeddedWorldbookId
+          const activeWbIds = new Set(resources.worldbooks.map((w) => w.id))
+          const allBooks = libraryStore.listWorldbooks().slice().sort((a, b) => {
+            const prio = (w: typeof a) =>
+              activeEmbId && w.id === activeEmbId ? 0 : w.source !== 'embedded' ? 1 : 2
+            const dp = prio(a) - prio(b)
+            return dp !== 0 ? dp : b.updatedAt - a.updatedAt
+          })
+          return buildWorldbooksTabView(
+            {
+              hasSession: true,
+              worldbookMode: binding.worldbookMode ?? 'inherit',
+              worldbooks: allBooks.map((wb) => ({
+                id: wb.id,
+                name: wb.name,
+                source: wb.source,
+                isCardEmbedded: Boolean(activeEmbId && wb.id === activeEmbId),
+                enabledEntries: wb.entries.filter((e) => e.enabled).length,
+                totalEntries: wb.entries.length,
+                selected: activeWbIds.has(wb.id),
+              })),
+              page: worldbookPages.get(tabKey) ?? 0,
+            },
+            caps,
+          )
+        }
+
+        if (activeTab === 'memory') {
+          const memory = sessionStore.getMemory(sid)
+          return buildMemoryTabView(
+            {
+              hasSession: true,
+              items: memory.items,
+              lastSummarizedFloor: memory.lastSummarizedFloor,
+            },
+            caps,
+          )
+        }
+
+        if (activeTab === 'note') {
+          return buildAuthorNoteTabView(
+            {
+              hasSession: true,
+              authorNote: binding.authorNote || '',
+              authorNoteEnabled: binding.authorNoteEnabled !== false,
+              authorNotePosition: binding.authorNotePosition ?? 'post-history',
+              authorNoteDepth: binding.authorNoteDepth ?? 2,
+              authorNoteRole: binding.authorNoteRole ?? 'system',
+            },
+            caps,
+          )
+        }
+
         const vars = sessionStore.getVariables(sid, resources.card?.initvarData ?? null)
         const memory = sessionStore.getMemory(sid)
         const greetings = getCardGreetings(resources.card)
@@ -365,6 +501,159 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
         'open-cards': () => ({ open: 'panel:tavern-cards' }),
         'open-vars': () => ({ open: 'panel:tavern-vars' }),
         'open-greetings': () => ({ open: 'panel:tavern-greetings' }),
+        'session-tab': (scope, event) => {
+          const val = event.value?.value
+          if (!isSessionSubTab(val)) return undefined
+          setBounded(sessionTabs, sidOf(scope) || '(global)', val)
+          return { refresh: true }
+        },
+        'bind-preset': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const preset = libraryStore.getPreset(String(event.value?.presetId ?? ''))
+          if (!preset) return { toast: le(event, '写作预设不存在', 'Preset not found') }
+          // Never force-enable: respect an explicit disable (zero-intervention rule).
+          sessionStore.saveBinding(sid, { writingPresetId: preset.id, disabledWritingModuleIds: [] })
+          return { toast: le(event, `已切换预设「${clampText(preset.name, 26)}」`, 'Preset switched'), refresh: true }
+        },
+        'clear-preset': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          sessionStore.saveBinding(sid, { writingPresetId: null, disabledWritingModuleIds: [] })
+          return { toast: le(event, '已解除写作预设', 'Preset cleared'), refresh: true }
+        },
+        'preset-prev': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          setBounded(presetPages, key, Math.max(0, (presetPages.get(key) ?? 0) - 1))
+          return { refresh: true }
+        },
+        'preset-next': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          const total = libraryStore.listPresets().length
+          const maxPage = Math.max(0, Math.ceil(total / PRESETS_PAGE_SIZE) - 1)
+          setBounded(presetPages, key, Math.min(maxPage, (presetPages.get(key) ?? 0) + 1))
+          return { refresh: true }
+        },
+        'wb-mode': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const raw = event.value?.value
+          if (raw !== 'inherit' && raw !== 'keyword' && raw !== 'full') return undefined
+          sessionStore.saveBinding(sid, { worldbookMode: raw })
+          const label =
+            raw === 'keyword'
+              ? le(event, '已设为关键词触发', 'Mode: keyword')
+              : raw === 'full'
+                ? le(event, '已设为全量注入', 'Mode: full')
+                : le(event, '已设为跟随各书', 'Mode: inherit')
+          return { toast: label, refresh: true }
+        },
+        'toggle-worldbook': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const wb = libraryStore.getWorldbook(String(event.value?.worldbookId ?? ''))
+          if (!wb) return { toast: le(event, '世界书不存在', 'Worldbook not found') }
+          const { binding, resources } = readSession(sid)
+          const currentIds = binding.worldbookSelectionExplicit
+            ? [...binding.worldbookIds]
+            : resources.worldbooks.map((w) => w.id)
+          const exists = currentIds.includes(wb.id)
+          const nextIds = exists ? currentIds.filter((id) => id !== wb.id) : [...currentIds, wb.id]
+          // Never force-enable: respect an explicit disable (zero-intervention rule).
+          sessionStore.saveBinding(sid, { worldbookIds: nextIds, worldbookSelectionExplicit: true })
+          return {
+            toast: exists
+              ? le(event, `已停用「${clampText(wb.name, 26)}」`, 'Worldbook disabled')
+              : le(event, `已启用「${clampText(wb.name, 26)}」`, 'Worldbook enabled'),
+            refresh: true,
+          }
+        },
+        'wb-prev': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          setBounded(worldbookPages, key, Math.max(0, (worldbookPages.get(key) ?? 0) - 1))
+          return { refresh: true }
+        },
+        'wb-next': (scope) => {
+          const key = sidOf(scope) || '(global)'
+          const total = libraryStore.listWorldbooks().length
+          const maxPage = Math.max(0, Math.ceil(total / WORLDBOOKS_PAGE_SIZE) - 1)
+          setBounded(worldbookPages, key, Math.min(maxPage, (worldbookPages.get(key) ?? 0) + 1))
+          return { refresh: true }
+        },
+        'summarize-memory': async (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          try {
+            await runSummarize(paths, libraryStore, sessionStore, sid)
+            return { toast: le(event, 'AI 剧情记忆已生成', 'Summary generated'), refresh: true }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            return { toast: clampText(msg || le(event, 'AI 总结失败', 'Summarize failed'), 80) }
+          }
+        },
+        'compact-memory': async (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          try {
+            const res = await runCompact(paths, libraryStore, sessionStore, sid, { keepLatest: 2 })
+            return {
+              toast: le(event, `已将 ${res.compactedCount} 条旧记忆合并为 1 条`, `Compacted ${res.compactedCount} memories`),
+              refresh: true,
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            return { toast: clampText(msg || le(event, '合并记忆失败', 'Compact failed'), 80) }
+          }
+        },
+        'delete-latest-memory': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          if (event.value?.confirmed !== true) return undefined
+          const memory = sessionStore.getMemory(sid)
+          const latest = memory.items[memory.items.length - 1]
+          if (!latest) return { toast: le(event, '没有可删除的记忆', 'No memory to delete') }
+          sessionStore.deleteMemoryItem(sid, latest.id)
+          return { toast: le(event, '已删除最新一条记忆', 'Deleted latest memory'), refresh: true }
+        },
+        'toggle-author-note': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const { binding } = readSession(sid)
+          const next = binding.authorNoteEnabled === false
+          sessionStore.saveBinding(sid, { authorNoteEnabled: next })
+          return {
+            toast: next
+              ? le(event, '已启用作者注释', 'Author Note enabled')
+              : le(event, '已暂停作者注释', 'Author Note paused'),
+            refresh: true,
+          }
+        },
+        'an-position': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const raw = event.value?.value
+          if (raw !== 'post-history' && raw !== 'in-chat' && raw !== 'before-prompt') return undefined
+          sessionStore.saveBinding(sid, { authorNotePosition: raw as AuthorNotePosition })
+          return { refresh: true }
+        },
+        'an-depth': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const raw = Number(event.value?.value)
+          if (!Number.isFinite(raw)) return undefined
+          const clamped = Math.min(Math.max(Math.round(raw), 0), 20)
+          sessionStore.saveBinding(sid, { authorNoteDepth: clamped })
+          return { toast: le(event, `注入深度已设为 ${clamped}`, `Depth set to ${clamped}`), refresh: true }
+        },
+        'cycle-an-role': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const { binding } = readSession(sid)
+          const cur: AuthorNoteRole = binding.authorNoteRole ?? 'system'
+          const next: AuthorNoteRole = cur === 'system' ? 'user' : cur === 'user' ? 'assistant' : 'system'
+          sessionStore.saveBinding(sid, { authorNoteRole: next })
+          return { toast: le(event, `作者注释角色：${next}`, `Role: ${next}`), refresh: true }
+        },
       },
     },
   ))
@@ -439,11 +728,26 @@ function wireDshGo(svc: DshGoService, ctx: CordisLikeContext, deps: DshGoDeps): 
             lastDiffs: vars.lastDiffs,
             revision: vars.revision,
             canReset: binding.enabled && !!resources.card?.initvarData,
+            canUndo: binding.enabled && vars.snapshots.length >= 2,
           },
           caps,
         )
       },
       actions: {
+        'rollback-prev': (scope, event) => {
+          const sid = sidOf(scope)
+          if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }
+          const vars = sessionStore.getVariables(sid)
+          if (vars.snapshots.length < 2) {
+            return { toast: le(event, '没有可撤销的历史检查点', 'No previous checkpoint') }
+          }
+          const prev = vars.snapshots[vars.snapshots.length - 2]!
+          sessionStore.rollbackToSnapshot(sid, prev.id)
+          return {
+            toast: le(event, `已回滚至第 ${prev.floor} 轮快照`, `Rolled back to floor ${prev.floor}`),
+            refresh: true,
+          }
+        },
         'reset-vars': (scope, event) => {
           const sid = sidOf(scope)
           if (!sid) return { toast: le(event, '请在对话中操作', 'Open from a session') }

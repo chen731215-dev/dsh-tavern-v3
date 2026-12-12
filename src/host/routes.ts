@@ -10,7 +10,9 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { appendPluginLog, getCtxService } from '../storage/index'
-import { HttpError, sendErr, type RouteDeps } from './routes/http-utils'
+import { HttpError, describeRequestShape, sendErr, type RouteDeps } from './routes/http-utils'
+import { handleComfyUiRoute } from './routes/comfyui-routes'
+import { handleInspectorLabRoute } from './routes/inspector-routes'
 import { handleLibraryRoute } from './routes/library-routes'
 import { handleSessionRoute } from './routes/session-routes'
 import { handleSystemRoute } from './routes/system-routes'
@@ -27,6 +29,7 @@ export function createTavernRequestHandler(
   const { paths } = deps
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const startedAt = Date.now()
     const method = (req.method || 'GET').toUpperCase()
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const rawPath = url.pathname
@@ -38,6 +41,10 @@ export function createTavernRequestHandler(
       let handled = false
       if (head === 'sessions') {
         handled = await handleSessionRoute(deps, method, segments, url, req, res)
+      } else if (head === 'comfyui') {
+        handled = await handleComfyUiRoute(deps, method, segments, url, req, res)
+      } else if (head === 'inspector') {
+        handled = await handleInspectorLabRoute(deps, method, segments, req, res)
       } else if (
         head === 'cards' ||
         head === 'worldbooks' ||
@@ -49,15 +56,38 @@ export function createTavernRequestHandler(
       } else {
         handled = await handleSystemRoute(deps, method, segments, req, res)
       }
-      if (handled) return
+      if (handled) {
+        const elapsed = Date.now() - startedAt
+        if (elapsed >= 2000 && method !== 'GET') {
+          appendPluginLog(
+            paths,
+            'WARN',
+            `Slow HTTP ${method} ${rawPath} (${elapsed}ms, ${describeRequestShape(req)})`,
+          )
+        }
+        return
+      }
       sendErr(res, 404, `未找到路由：${method} ${rawPath}`)
     } catch (err) {
+      const elapsed = Date.now() - startedAt
       if (err instanceof HttpError) {
+        if (err.status === 408 || err.status >= 500) {
+          appendPluginLog(
+            paths,
+            'WARN',
+            `HTTP ${err.status} (${method} ${rawPath}, ${elapsed}ms, ${describeRequestShape(req)}): ${err.message}`,
+          )
+        }
         sendErr(res, err.status, err.message)
         return
       }
       const message = err instanceof Error ? err.message : String(err)
-      appendPluginLog(paths, 'ERROR', `HTTP route error (${method} ${rawPath})`, err)
+      appendPluginLog(
+        paths,
+        'ERROR',
+        `HTTP route error (${method} ${rawPath}, ${elapsed}ms, ${describeRequestShape(req)})`,
+        err,
+      )
       sendErr(res, 500, message || '服务器内部错误')
     }
   }

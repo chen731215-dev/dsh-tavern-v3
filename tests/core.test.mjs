@@ -1571,3 +1571,302 @@ test('v3.3.5 Gemini thoughtSignature replayState on SPreset synthetic tool calls
   })
   assert.equal(dsReq.messages[2].source.replayState, undefined)
 })
+
+test('v3.4.0 inspector pure engine: summarizeRewriteRequest, traceWorldbookSelection & traceRegexRules', () => {
+  // 1. Request trace summary
+  const trace = core.summarizeRewriteRequest({
+    id: 'tr-1',
+    sessionId: 's1',
+    provider: 'gemini',
+    model: 'pg-gemini-4-neon',
+    mode: 'spreset-channel(soliumbra_reply)',
+    rewriteActive: true,
+    suppressedReasoning: true,
+    clampedMaxTokens: 8192,
+    originalMessageCount: 4,
+    droppedContextCount: 1,
+    strippedBlocks: 2,
+    appliedPromptRuleIds: ['rx-p1'],
+    tools: [{ name: 'soliumbra_reply' }, { name: 'context' }],
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'EFFORT LEVEL: 0.' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c1', name: 'context', arguments: '{"query":"sync"}' }],
+      },
+    ],
+  })
+  assert.equal(trace.finalMessageCount, 2)
+  assert.equal(trace.clampedMaxTokens, 8192)
+  assert.deepEqual(trace.toolNames, ['soliumbra_reply', 'context'])
+  assert.deepEqual(trace.messages[1].toolCalls, ['context'])
+  assert.ok(trace.estimatedTokens > 0)
+
+  // 2. Worldbook trace: constant vs keyword vs evicted-max vs missed vs disabled vs EJS
+  const book = {
+    id: 'wb-1',
+    name: '测试世界书',
+    enabled: true,
+    triggerMode: 'keyword',
+    source: 'global',
+    updatedAt: 1,
+    entries: [
+      { id: 'e-const', name: '蓝灯总纲', keys: [], content: '基础世界观', enabled: true, constant: true, order: 1, position: 'before' },
+      { id: 'e-ejs', name: '阶段人设', keys: ['城镇'], content: '<%_ if (getvar("lv") >= 2) { _%>高阶<%_ } else { _%>初阶<%_ } _%>', enabled: true, constant: false, order: 2, position: 'after' },
+      { id: 'e-evict', name: '被淘汰词条', keys: ['城镇'], content: '会被 maxEntries=2 淘汰', enabled: true, constant: false, order: 3, position: 'after' },
+      { id: 'e-miss', name: '未命中词条', keys: ['火山'], content: '不会触发', enabled: true, constant: false, order: 4, position: 'after' },
+      { id: 'e-init', name: '[initvar]初始变量', keys: [], content: '{"lv":1}', enabled: true, constant: true, order: 0, position: 'before' },
+    ],
+  }
+  const wbReport = core.traceWorldbookSelection(
+    [book],
+    '玩家来到了城镇广场',
+    'inherit',
+    48000,
+    { depth: 2, userOnly: true, maxEntries: 2 },
+    { variables: { lv: 3 }, worldbooks: [book] },
+  )
+  assert.equal(wbReport.includedCount, 2)
+  const byId = Object.fromEntries(wbReport.items.map((i) => [i.entryId, i]))
+  assert.equal(byId['e-const'].status, 'constant')
+  assert.equal(byId['e-ejs'].status, 'keyword')
+  assert.equal(byId['e-ejs'].hasEjs, true)
+  assert.equal(byId['e-ejs'].ejsChanged, true)
+  assert.equal(byId['e-ejs'].preview, '高阶')
+  assert.equal(byId['e-evict'].status, 'evicted-max')
+  assert.equal(byId['e-miss'].status, 'missed')
+  assert.equal(byId['e-init'].status, 'skipped-initvar')
+
+  // 3. Regex step-by-step trace
+  const rules = [
+    { id: 'r-disabled', name: '禁用项', findRegex: '/abc/g', replaceString: 'x', placement: [2], disabled: true, scope: 'global' },
+    { id: 'r-prompt', name: '仅请求期', findRegex: '/abc/g', replaceString: 'x', placement: [2], promptOnly: true, scope: 'preset' },
+    { id: 'r-hit', name: '美化替换', findRegex: '/\\[HP:(\\d+)\\]/g', replaceString: '生命=$1', placement: [2], markdownOnly: true, scope: 'card' },
+  ]
+  const rxTrace = core.traceRegexRules('状态 [HP:99]', rules, { placement: 2, mode: 'display', depth: 0 })
+  assert.equal(rxTrace.appliedCount, 1)
+  assert.equal(rxTrace.finalText, '状态 生命=99')
+  assert.equal(rxTrace.steps[0].skippedReason, '已禁用')
+  assert.equal(rxTrace.steps[1].skippedReason, '仅请求期 promptOnly')
+  assert.equal(rxTrace.steps[2].matched, true)
+})
+
+test('v3.4.0 Author Note: pause toggle, before-prompt, post-history, and in-chat depth injection', () => {
+  const cfg = {
+    defaultCardId: null,
+    defaultWritingPresetId: null,
+    defaultPersonaId: null,
+    defaultWorldbookMode: 'keyword',
+    extraPrompt: '',
+    antiClicheEnabled: false,
+    bannedWords: [],
+    restrictCodingTools: false,
+    allowWebSearchHint: false,
+    injectVariablesToPrompt: false,
+    nsfwEnabled: false,
+    nsfwPrompt: '',
+    enableCardHtmlSandbox: true,
+    enableStatusFallback: true,
+    enableDisplayRegex: true,
+    greetingRotation: 0,
+    summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 10 },
+    worldbookScanDepth: 2,
+    worldbookScanUserOnly: true,
+    worldbookScanAssistantChars: 400,
+    worldbookMaxEntries: 12,
+    presetSamplingEnabled: true,
+    tavernPromptIsolation: true,
+    experimentalRequestRewrite: true,
+    requestRewriteStripCot: true,
+    requestRewritePromptOnly: true,
+    requestRewriteSplitHistory: true,
+    requestRewriteSuppressReasoning: false,
+    spresetAutoCompat: true,
+    requestRewriteAllowPrefill: false,
+    pseudoReplyTool: '',
+  }
+  const card = {
+    id: 'c1', name: '白凝冰', description: '冰系剑修', personality: '', scenario: '',
+    firstMessage: '', alternateGreetings: [], tags: [], regexScripts: [], helperScripts: [],
+    initvarData: null, compatSummary: {}, updatedAt: 1,
+  }
+  const baseBinding = {
+    sessionId: 's-an', enabled: true, cardId: 'c1', writingPresetId: null, personaId: null,
+    worldbookIds: [], worldbookMode: 'inherit', greetingIndex: 0,
+    authorNote: '保持雨夜氛围，突出 {{char}} 的冷静细节', updatedAt: 1,
+  }
+
+  // 1. Paused (authorNoteEnabled: false) -> completely omitted even when text is present
+  const paused = core.buildSystemPrompt({
+    card, persona: null, worldbooks: [], writingPreset: null,
+    binding: { ...baseBinding, authorNoteEnabled: false, authorNotePosition: 'in-chat', authorNoteDepth: 2 },
+    config: cfg, memory: null, variables: null, recentText: '',
+  })
+  assert.equal(paused.stats.authorNote, 0)
+  assert.ok(!paused.cardSection.includes('雨夜氛围'))
+  assert.equal(paused.stLayout.inChatInjections.length, 0)
+
+  // 2. in-chat @D2 with user role -> enters inChatInjections & splices at exact chat depth 2
+  const inChat = core.buildSystemPrompt({
+    card, persona: null, worldbooks: [], writingPreset: null,
+    binding: { ...baseBinding, authorNoteEnabled: true, authorNotePosition: 'in-chat', authorNoteDepth: 2, authorNoteRole: 'user' },
+    config: cfg, memory: null, variables: null, recentText: '',
+  })
+  assert.ok(inChat.stats.authorNote > 0)
+  assert.equal(inChat.stLayout.inChatInjections.length, 1)
+  assert.equal(inChat.stLayout.inChatInjections[0].injectionDepth, 2)
+  assert.equal(inChat.stLayout.inChatInjections[0].role, 'user')
+  assert.ok(inChat.stLayout.inChatInjections[0].content.includes('白凝冰'))
+  assert.ok(!inChat.stLayout.inChatInjections[0].content.includes('{{char}}'))
+
+  const history = [
+    { role: 'system', content: [{ type: 'text', text: 'old' }] },
+    { role: 'user', content: [{ type: 'text', text: '回合1' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '回复1' }] },
+    { role: 'user', content: [{ type: 'text', text: '回合2' }] },
+  ]
+  const split = core.applyStPromptLayout(history, inChat.stLayout, { provider: 'gemini', model: 'm' })
+  // chatHistory length = 3 -> depth 2 inserts at index 1 (between 回合1 and 回复1), plus leading system = index 2
+  const injectedIdx = split.messages.findIndex((m) => m.content[0].text.includes('雨夜氛围'))
+  const reply1Idx = split.messages.findIndex((m) => m.content[0].text === '回复1')
+  assert.equal(injectedIdx, reply1Idx - 1, 'Depth 2 must splice right before the last 2 chat messages')
+
+  // 3. before-prompt -> placed at the start of preHistorySystem
+  const before = core.buildSystemPrompt({
+    card, persona: null, worldbooks: [], writingPreset: null,
+    binding: { ...baseBinding, authorNoteEnabled: true, authorNotePosition: 'before-prompt', authorNoteRole: 'system' },
+    config: cfg, memory: null, variables: null, recentText: '',
+  })
+  assert.ok(before.stLayout.preHistorySystem.startsWith('# 当前场景作者注释'))
+})
+
+test('v3.4.0 Worldbook Analyzer: detects duplicate keys, dead entries, broad keys, constant quota & heatmap triggers', () => {
+  const book = {
+    id: 'wb-an',
+    name: '修仙世界书',
+    enabled: true,
+    triggerMode: 'keyword',
+    source: 'global',
+    updatedAt: 1,
+    entries: [
+      { id: 'e1', name: '常驻总纲', keys: [], content: '世界背景总纲', enabled: true, constant: true, order: 1, position: 'before' },
+      { id: 'e2', name: '青云宗甲', keys: ['青云', '剑'], content: '青云宗外门设定', enabled: true, constant: false, order: 2, position: 'after' },
+      { id: 'e3', name: '青云宗乙', keys: ['青云'], content: '青云宗内门秘闻', enabled: true, constant: false, order: 3, position: 'after' },
+      { id: 'e4', name: '忘记填关键词的词条', keys: [], content: '永远触发不了', enabled: true, constant: false, order: 4, position: 'after' },
+      { id: 'e5', name: '停用词条', keys: ['青云'], content: '不计入冲突', enabled: false, constant: false, order: 5, position: 'after' },
+    ],
+  }
+
+  const report = core.analyzeWorldbookHealth(book, { maxEntries: 2, testText: '主角步入青云山门' })
+  assert.equal(report.totalEntries, 5)
+  assert.equal(report.enabledEntries, 4)
+  assert.equal(report.constantEntries, 1)
+  assert.equal(report.deadEntries, 1)
+  assert.equal(report.conflicts.length, 1)
+  assert.equal(report.conflicts[0].keyword, '青云')
+  assert.equal(report.conflicts[0].entries.length, 2)
+  assert.ok(report.risks.some((r) => r.kind === 'duplicate-key'))
+  assert.ok(report.risks.some((r) => r.kind === 'dead-entry'))
+  assert.ok(report.risks.some((r) => r.kind === 'broad-key'))
+
+  const byId = Object.fromEntries(report.cells.map((c) => [c.entryId, c]))
+  assert.equal(byId.e1.status, 'constant')
+  assert.equal(byId.e2.status, 'keyword')
+  assert.equal(byId.e2.hasConflict, true)
+  assert.equal(byId.e3.status, 'evicted-max', 'maxEntries=2 keeps constant e1 + higher-order e2, evicting e3')
+  assert.equal(byId.e4.isDead, true)
+  assert.equal(byId.e5.status, 'disabled')
+  assert.equal(report.triggeredCount, 2)
+  assert.equal(report.evictedCount, 1)
+})
+
+test('v3.4.0 Stream Diagnostics: classifies max-tokens, content-filter, timeout, rate-limit, context-overflow, empty-output & user-abort', () => {
+  const maxTok = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'llm-stream',
+    finishReason: { kind: 'max-tokens' },
+    emittedChars: 2400,
+    maxTokens: 4096,
+    sawFinishChunk: true,
+    durationMs: 6500,
+  })
+  assert.equal(maxTok.kind, 'max-tokens')
+  assert.equal(maxTok.isAbnormal, true)
+  assert.equal(maxTok.canContinue, true)
+  assert.equal(maxTok.canRegenerate, true)
+  assert.ok(maxTok.title.includes('max_tokens'))
+
+  const safety = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'llm-stream',
+    finishReason: { kind: 'content-filter' },
+    emittedChars: 120,
+    sawFinishChunk: true,
+  })
+  assert.equal(safety.kind, 'content-filter')
+  assert.equal(safety.isAbnormal, true)
+  assert.equal(safety.canContinue, false)
+  assert.equal(safety.canRegenerate, true)
+
+  const timeoutErr = Object.assign(new Error('Headers timed out with key sk-secret1234567890'), {
+    code: 'UND_ERR_HEADERS_TIMEOUT',
+  })
+  const timed = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'llm-stream',
+    error: timeoutErr,
+    emittedChars: 0,
+    durationMs: 30000,
+  })
+  assert.equal(timed.kind, 'timeout')
+  assert.equal(timed.isAbnormal, true)
+  assert.ok(timed.rawMessage.includes('[REDACTED_KEY]'), 'must redact leaked keys in rawMessage')
+  assert.ok(!timed.rawMessage.includes('sk-secret1234567890'))
+
+  const rate = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'turn-end',
+    turnEndReason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } },
+  })
+  assert.equal(rate.kind, 'rate-limit')
+  assert.equal(rate.isAbnormal, true)
+
+  const ctxOv = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'turn-end',
+    turnEndReason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' } },
+  })
+  assert.equal(ctxOv.kind, 'context-overflow')
+  assert.equal(ctxOv.isAbnormal, true)
+
+  const empty = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'llm-stream',
+    finishReason: { kind: 'stop' },
+    emittedChars: 0,
+    emittedToolCalls: 0,
+    sawFinishChunk: true,
+  })
+  assert.equal(empty.kind, 'empty-output')
+  assert.equal(empty.isAbnormal, true)
+  assert.equal(empty.canRegenerate, true)
+
+  const userStop = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'turn-end',
+    turnEndReason: { kind: 'aborted', reason: 'user' },
+    emittedChars: 300,
+  })
+  assert.equal(userStop.kind, 'user-aborted')
+  assert.equal(userStop.isAbnormal, false)
+
+  const ok = core.classifyStreamOutcome({
+    sessionId: 's1',
+    source: 'llm-stream',
+    finishReason: { kind: 'stop' },
+    emittedChars: 800,
+    sawFinishChunk: true,
+  })
+  assert.equal(ok.kind, 'ok')
+  assert.equal(ok.isAbnormal, false)
+})

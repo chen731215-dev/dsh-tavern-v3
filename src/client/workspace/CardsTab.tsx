@@ -37,6 +37,25 @@ interface PendingImport {
   importEmbeddedWorldbook: boolean
 }
 
+const GREETING_TEMPLATES: Array<{ label: string; text: string }> = [
+  {
+    label: '初遇切入',
+    text: '细雨打在窗檐上，{{char}}抬眼看向推门而入的{{user}}，目光略作停顿后放下了手中的物件。\n\n“比约定时间早到了一会儿。先坐吧，外头风大。”',
+  },
+  {
+    label: '日常互动',
+    text: '午后的阳光斜斜洒在桌面上，{{char}}一边整理手头的琐事，一边随口朝{{user}}偏了偏头。\n\n“正好你也在——帮我拿个主意？”',
+  },
+  {
+    label: '冲突转折',
+    text: '空气骤然绷紧，{{char}}一步挡在门廊前，神色比平日冷静得多，低声向{{user}}示意。\n\n“别出声，情况有变。我们只有三分钟决定往哪边走。”',
+  },
+  {
+    label: '久别重逢',
+    text: '人群散去后的长街安静得出奇，{{char}}在路灯下站定，望着迎面走来的{{user}}，唇角终于露出一点真切的笑意。\n\n“好久不见，{{user}}。没想到会在这里碰上。”',
+  },
+]
+
 export function CardsTab() {
   const { bootstrap } = useBootstrap()
   const cards = bootstrap?.cards ?? []
@@ -49,6 +68,8 @@ export function CardsTab() {
   const [saving, setSaving] = useState(false)
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null)
   const [importing, setImporting] = useState(false)
+  const [batchMode, setBatchMode] = useState(false)
+  const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([])
 
   const selectedCard = useMemo(
     () => (selectedId ? cards.find((c) => c.id === selectedId) ?? null : null),
@@ -100,6 +121,79 @@ export function CardsTab() {
     } finally {
       setImporting(false)
     }
+  }
+
+  const handleBatchImport = async (payloads: DroppedFilePayload[]) => {
+    setImporting(true)
+    let okCount = 0
+    const errors: string[] = []
+    try {
+      for (const payload of payloads) {
+        try {
+          await api.importCard({
+            fileName: payload.fileName,
+            fileBase64: payload.fileBase64,
+            jsonText: payload.jsonText,
+            dryRun: false,
+            importEmbeddedWorldbook: true,
+          })
+          okCount++
+        } catch (err) {
+          errors.push(`${payload.fileName}: ${err instanceof Error ? err.message : '解析失败'}`)
+        }
+      }
+      await tavernStore.refreshAll()
+      if (errors.length === 0) {
+        tavernStore.toast(`批量导入完成：成功导入 ${okCount} 张角色卡（含内嵌世界书）`, 'ok')
+      } else {
+        tavernStore.toast(
+          `批量导入完成：成功 ${okCount} 张，失败 ${errors.length} 张（${errors[0]}）`,
+          okCount > 0 ? 'info' : 'err',
+        )
+      }
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  const toggleBatchSelect = (cardId: string) => {
+    setBatchSelectedIds((prev) =>
+      prev.includes(cardId) ? prev.filter((id) => id !== cardId) : [...prev, cardId],
+    )
+  }
+
+  const handleBatchExport = () => {
+    const picked = cards.filter((c) => batchSelectedIds.includes(c.id))
+    if (picked.length === 0) {
+      tavernStore.toast('请先勾选至少 1 张角色卡', 'info')
+      return
+    }
+    const embIds = new Set(
+      picked.map((c) => c.embeddedWorldbookId).filter((id): id is string => Boolean(id)),
+    )
+    const linkedBooks = (bootstrap?.worldbooks ?? []).filter((w) => embIds.has(w.id))
+    const bundle = {
+      format: 'dsh-tavern-library-bundle',
+      version: 1,
+      exportedAt: Date.now(),
+      appVersion: bootstrap?.version || '3.4.0',
+      cards: picked,
+      worldbooks: linkedBooks,
+      presets: [],
+      personas: [],
+      regexRules: [],
+    }
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `tavern-cards-batch-${picked.length}.json`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    tavernStore.toast(
+      `已批量导出 ${picked.length} 张角色卡${linkedBooks.length > 0 ? `及 ${linkedBooks.length} 本内嵌世界书` : ''}（可在「正则与设置」一键导入）`,
+      'ok',
+    )
   }
 
   const handleConfirmImport = async () => {
@@ -158,6 +252,7 @@ export function CardsTab() {
         alternateGreetings: draft.alternateGreetings,
         systemPrompt: draft.systemPrompt,
         postHistoryInstructions: draft.postHistoryInstructions,
+        appearancePrompt: draft.appearancePrompt,
         regexScripts: draft.regexScripts,
       })
       await tavernStore.refreshAll()
@@ -301,6 +396,18 @@ export function CardsTab() {
               onChange={(e) => patchDraft({ firstMessage: e.target.value })}
             />
           </Field>
+          <Field
+            label="角色外貌锚点（本地 ComfyUI 生图专用 · 可选）"
+            hint="填写角色固定发色、瞳色、体型、标志性服饰，开启 ComfyUI 剧情插图时会自动拼接以保持画风与人物一致。"
+          >
+            <textarea
+              className="tv3-textarea"
+              rows={2}
+              placeholder="例如：银色长发高马尾，琥珀色眼眸，身着深蓝滚金边旅行斗篷与白色衬衫"
+              value={draft.appearancePrompt ?? ''}
+              onChange={(e) => patchDraft({ appearancePrompt: e.target.value })}
+            />
+          </Field>
         </div>
 
         <CollapsibleCard
@@ -311,18 +418,66 @@ export function CardsTab() {
           {draft.alternateGreetings.map((greeting, idx) => (
             <div key={idx} className="tv3-field">
               <div className="tv3-field-label">
-                <span>备用开场白 #{idx + 1}</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    const next = draft.alternateGreetings.filter((_, i) => i !== idx)
-                    patchDraft({ alternateGreetings: next })
-                  }}
-                >
-                  <IconTrash size={13} />
-                  <span>移除</span>
-                </Button>
+                <span>备用开场白 #{idx + 1}（{greeting.length} 字）</span>
+                <div className="tv3-row" style={{ gap: 4 }}>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    title="与主开场白互换"
+                    onClick={() => {
+                      const prevFirst = draft.firstMessage
+                      const next = draft.alternateGreetings.slice()
+                      next[idx] = prevFirst
+                      patchDraft({ firstMessage: greeting, alternateGreetings: next })
+                      tavernStore.toast(`已将备用开场白 #${idx + 1} 设为主开场白`, 'info')
+                    }}
+                  >
+                    设为主开场
+                  </Button>
+                  {idx > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      title="上移"
+                      aria-label="上移"
+                      onClick={() => {
+                        const next = draft.alternateGreetings.slice()
+                        ;[next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!]
+                        patchDraft({ alternateGreetings: next })
+                      }}
+                    >
+                      <IconChevron size={13} dir="up" />
+                    </Button>
+                  )}
+                  {idx < draft.alternateGreetings.length - 1 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      title="下移"
+                      aria-label="下移"
+                      onClick={() => {
+                        const next = draft.alternateGreetings.slice()
+                        ;[next[idx + 1], next[idx]] = [next[idx]!, next[idx + 1]!]
+                        patchDraft({ alternateGreetings: next })
+                      }}
+                    >
+                      <IconChevron size={13} dir="down" />
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      const next = draft.alternateGreetings.filter((_, i) => i !== idx)
+                      patchDraft({ alternateGreetings: next })
+                    }}
+                  >
+                    <IconTrash size={13} />
+                    <span>移除</span>
+                  </Button>
+                </div>
               </div>
               <textarea
                 className="tv3-textarea"
@@ -336,15 +491,27 @@ export function CardsTab() {
               />
             </div>
           ))}
-          <div>
+          <div className="tv3-row" style={{ flexWrap: 'wrap', gap: 6 }}>
             <Button
               variant="secondary"
               size="sm"
               onClick={() => patchDraft({ alternateGreetings: [...draft.alternateGreetings, ''] })}
             >
               <IconPlus size={14} />
-              <span>新增备用开场白</span>
+              <span>新增空白开场白</span>
             </Button>
+            {GREETING_TEMPLATES.map((tpl) => (
+              <Button
+                key={tpl.label}
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  patchDraft({ alternateGreetings: [...draft.alternateGreetings, tpl.text] })
+                }
+              >
+                + 模板：{tpl.label}
+              </Button>
+            ))}
           </div>
         </CollapsibleCard>
 
@@ -418,25 +585,69 @@ export function CardsTab() {
         <div className="tv3-search-wrap">
           <input
             className="tv3-input tv3-search-input"
-            placeholder="搜索角色名、标签或简介…"
+            placeholder="搜索角色名、标签或简介（按 / 快速聚焦）…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
-        <div className="tv3-row">
+        <div className="tv3-row" style={{ flexWrap: 'wrap' }}>
           <DropZone
             compact
+            multiple
             accept=".png,.json,image/png,application/json"
-            label={importing ? '正在解析角色卡…' : '拖拽或导入角色卡 (PNG / JSON)'}
+            label={importing ? '正在解析角色卡…' : '拖拽/批量导入 (PNG/JSON)'}
             disabled={importing}
             onFile={handleInspectFile}
+            onFiles={handleBatchImport}
           />
+          {cards.length > 0 && (
+            <Button
+              variant={batchMode ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => {
+                setBatchMode((v) => !v)
+                setBatchSelectedIds([])
+              }}
+            >
+              <span>{batchMode ? '退出批量' : '批量导出'}</span>
+            </Button>
+          )}
           <Button variant="primary" size="sm" onClick={() => void handleCreateBlank()}>
             <IconPlus size={14} />
             <span>新建空白卡</span>
           </Button>
         </div>
       </div>
+
+      {batchMode && (
+        <div className="tv3-batch-bar">
+          <div className="tv3-row" style={{ gap: 8 }}>
+            <Badge tone="brand">已选 {batchSelectedIds.length} / {filteredCards.length} 张</Badge>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() =>
+                setBatchSelectedIds(
+                  batchSelectedIds.length === filteredCards.length
+                    ? []
+                    : filteredCards.map((c) => c.id),
+                )
+              }
+            >
+              {batchSelectedIds.length === filteredCards.length ? '取消全选' : '全选当前列表'}
+            </Button>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={batchSelectedIds.length === 0}
+            onClick={handleBatchExport}
+          >
+            <IconDownload size={14} />
+            <span>导出选中角色卡包</span>
+          </Button>
+        </div>
+      )}
 
       {filteredCards.length === 0 ? (
         <EmptyState
@@ -469,14 +680,15 @@ export function CardsTab() {
         <div className="tv3-card-grid">
           {filteredCards.map((card) => {
             const isDefault = defaultCardId === card.id
+            const isBatchPicked = batchMode && batchSelectedIds.includes(card.id)
             const initial = (card.name.trim()[0] || '?').toUpperCase()
             const cs = card.compatSummary
             return (
               <button
                 key={card.id}
                 type="button"
-                className={`tv3-char-tile ${isDefault ? 'tv3-char-tile-default' : ''}`}
-                onClick={() => setSelectedId(card.id)}
+                className={`tv3-char-tile ${isDefault ? 'tv3-char-tile-default' : ''} ${isBatchPicked ? 'tv3-char-tile-picked' : ''}`}
+                onClick={() => (batchMode ? toggleBatchSelect(card.id) : setSelectedId(card.id))}
               >
                 <div className="tv3-char-poster">
                   {card.avatar ? (
@@ -487,7 +699,15 @@ export function CardsTab() {
                     </div>
                   )}
                   <div className="tv3-char-poster-top">
-                    {isDefault ? <Badge tone="brand">默认</Badge> : <span />}
+                    {batchMode ? (
+                      <Badge tone={isBatchPicked ? 'brand' : 'neutral'}>
+                        {isBatchPicked ? '✓ 已选' : '点选'}
+                      </Badge>
+                    ) : isDefault ? (
+                      <Badge tone="brand">默认</Badge>
+                    ) : (
+                      <span />
+                    )}
                     {cs.worldbookEntries > 0 && <Badge tone="neutral">世界书 {cs.worldbookEntries}</Badge>}
                   </div>
                 </div>

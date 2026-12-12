@@ -16,6 +16,43 @@ const POSITION_LABELS: Record<PersonaPosition, string> = {
   depth: '按深度插入',
 }
 
+const PERSONA_TEMPLATES: Array<{
+  label: string
+  name: string
+  title: string
+  description: string
+  position: PersonaPosition
+}> = [
+  {
+    label: '异界旅人',
+    name: '旅人',
+    title: '游历四方的记录者',
+    description: '性格沉稳好奇，善于倾听与观察细节，随身携带一本记录风土人情的旧笔记，遇事习惯先衡量局势再行动。',
+    position: 'after',
+  },
+  {
+    label: '都市调查员',
+    name: '林深',
+    title: '独立调查员',
+    description: '思维缜密、言辞克制，擅长从零碎线索中梳理关联，面对异常事件保持冷静务实的态度。',
+    position: 'after',
+  },
+  {
+    label: '学院搭档',
+    name: '阿澈',
+    title: '同级搭档',
+    description: '随和直率、反应敏锐，与同伴相处自然默契，既能接住轻松玩笑，也能在关键时刻并肩应对难题。',
+    position: 'after',
+  },
+  {
+    label: '纯粹旁观者',
+    name: '过客',
+    title: '低存在感路人',
+    description: '不自带特殊背景或超凡能力，以普通人视角参与事件，把叙事重心更多留给角色与世界本身。',
+    position: 'after',
+  },
+]
+
 export function PersonasTab() {
   const { bootstrap } = useBootstrap()
   const personas = bootstrap?.personas ?? []
@@ -46,19 +83,19 @@ export function PersonasTab() {
     setDirty(true)
   }
 
-  const handleCreate = async () => {
+  const handleCreate = async (template?: (typeof PERSONA_TEMPLATES)[number]) => {
     try {
       const created = await api.createPersona({
-        name: '旅人',
-        title: '',
-        description: '',
-        position: 'after',
+        name: template?.name ?? '旅人',
+        title: template?.title ?? '',
+        description: template?.description ?? '',
+        position: template?.position ?? 'after',
         depth: 1,
         role: 'system',
       })
       await tavernStore.refreshAll()
       setSelectedId(created.id)
-      tavernStore.toast('已新建玩家人设', 'ok')
+      tavernStore.toast(template ? `已按「${template.label}」模板创建人设` : '已新建玩家人设', 'ok')
     } catch (err) {
       tavernStore.toast(err instanceof Error ? err.message : '新建失败', 'err')
     }
@@ -244,6 +281,22 @@ export function PersonasTab() {
           <IconPlus size={14} />
           <span>新建人设</span>
         </Button>
+      </div>
+
+      <div className="tv3-card" style={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <span style={{ fontSize: 12.5, fontWeight: 600 }}>一键套用快速人设模板</span>
+        <div className="tv3-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+          {PERSONA_TEMPLATES.map((tpl) => (
+            <Button
+              key={tpl.label}
+              variant="secondary"
+              size="sm"
+              onClick={() => void handleCreate(tpl)}
+            >
+              + {tpl.label}（{tpl.title}）
+            </Button>
+          ))}
+        </div>
       </div>
 
       {personas.length === 0 ? (

@@ -6,19 +6,37 @@
 
 import type {
   AssembledPrompt,
+  AuthorNotePosition,
+  AuthorNoteRole,
   BootstrapPayload,
+  BundleCategoryCounts,
+  BundleConflictStrategy,
   CardImportInspection,
   CharacterCard,
+  ComfyUiConfig,
+  ComfyUiWorkflowMode,
   DshSessionSummary,
+  GalleryImageRecord,
+  LibraryBundlePayload,
   MemoryItem,
   ParsedStatusFallback,
   PlayerPersona,
+  PromptSectionStats,
   RegexRule,
+  RegexTraceStep,
+  RequestTraceEntry,
+  SessionArchivePayload,
   SessionBinding,
   SessionMemory,
   SessionVariables,
+  StreamDiagnostic,
+  StreamOutcomeKind,
   TavernConfig,
   Worldbook,
+  WorldbookEntry,
+  WorldbookTraceReport,
+  WorldbookTraceStatus,
+  WorldbookTriggerMode,
   WritingPreset,
 } from './types'
 
@@ -55,6 +73,7 @@ export interface SessionDetailResponse {
   defaultGreetingIndex: number
   promptPreview: AssembledPrompt
   activeRegexRules: RegexRule[]
+  lastStreamDiagnostic?: StreamDiagnostic | null
 }
 
 export interface CardImportRequest {
@@ -75,12 +94,14 @@ export interface CardImportResponse {
 }
 
 export interface VariableEditRequest {
-  mode: 'merge' | 'replace' | 'reset' | 'extract' | 'generate'
+  mode: 'merge' | 'replace' | 'reset' | 'extract' | 'generate' | 'rollback'
   patch?: Record<string, unknown>
   state?: Record<string, unknown>
   messageText?: string
   floor?: number
-  source?: 'manual' | 'message' | 'card-write'
+  source?: 'manual' | 'message' | 'card-write' | 'rollback'
+  /** Target snapshot ID when mode === 'rollback' */
+  snapshotId?: string
 }
 
 export interface VariableEditResponse {
@@ -148,11 +169,230 @@ export interface MacroEvalResponse {
   output: string
 }
 
+export interface SessionInspectorResponse {
+  sessionId: string
+  traces: RequestTraceEntry[]
+  diagnostics?: StreamDiagnostic[]
+  worldbookTrace: WorldbookTraceReport
+  promptStats: PromptSectionStats
+}
+
+export interface InspectorLabRequest {
+  sessionId?: string
+  sampleText: string
+  mode?: 'display' | 'prompt'
+  placement?: 1 | 2
+  depth?: number
+  testEjs?: string
+  testWorldbookInput?: string
+}
+
+export interface InspectorLabArtifact {
+  ruleId: string
+  ruleName: string
+  dialect: string
+  position: 'top' | 'bottom'
+  chars: number
+  html: string
+}
+
+export interface InspectorLabSemanticSummary {
+  thinkingCount: number
+  summaryCount: number
+  commentCount: number
+  optionCount: number
+  options: string[]
+  cleanedStoryChars: number
+}
+
+export interface InspectorLabResponse {
+  regexSteps: RegexTraceStep[]
+  appliedCount: number
+  finalText: string
+  statusBarHtml: string | null
+  renderedArtifacts: InspectorLabArtifact[]
+  fallback: ParsedStatusFallback | null
+  semanticSummary: InspectorLabSemanticSummary
+  ejsOutput?: string
+  worldbookTrace?: WorldbookTraceReport
+}
+
+export interface LibraryBundleImportRequest {
+  bundle: unknown
+  strategy?: BundleConflictStrategy
+  includeConfig?: boolean
+  dryRun?: boolean
+}
+
+export interface LibraryBundleImportReport {
+  dryRun: boolean
+  strategy: BundleConflictStrategy
+  counts: {
+    cards: BundleCategoryCounts
+    worldbooks: BundleCategoryCounts
+    presets: BundleCategoryCounts
+    personas: BundleCategoryCounts
+    regexRules: BundleCategoryCounts
+  }
+  configUpdated: boolean
+  warnings: string[]
+}
+
+export interface SessionArchiveImportRequest {
+  archive: unknown
+  includeBinding?: boolean
+  includeVariables?: boolean
+  includeMemory?: boolean
+}
+
+export interface SessionArchiveImportResponse {
+  sessionId: string
+  bindingRestored: boolean
+  variablesRestored: boolean
+  memoryRestored: boolean
+  warnings: string[]
+  detail: SessionDetailResponse
+}
+
+export interface CompactMemoryRequest {
+  keepLatest?: number
+}
+
+export interface CompactMemoryResponse {
+  compactedCount: number
+  added: MemoryItem
+  memory: SessionMemory
+}
+
+export interface WorldbookMetaPatch {
+  name?: string
+  description?: string
+  enabled?: boolean
+  triggerMode?: WorldbookTriggerMode
+}
+
+export interface WorldbookMetaResponse {
+  id: string
+  name: string
+  description?: string
+  enabled: boolean
+  triggerMode: WorldbookTriggerMode
+  updatedAt: number
+}
+
+export interface WorldbookEntryPatchResponse {
+  worldbookId: string
+  entry: WorldbookEntry
+  updatedAt: number
+}
+
+export interface ComfyUiDeviceInfo {
+  name: string
+  type: string
+  vramTotalMb: number
+  vramFreeMb: number
+}
+
+export interface ComfyUiStatusResponse {
+  connected: boolean
+  baseUrl: string
+  comfyuiVersion?: string
+  pytorchVersion?: string
+  devices: ComfyUiDeviceInfo[]
+  queueRunning?: number
+  queuePending?: number
+  error?: string
+}
+
+export interface ComfyUiGenerateRequest {
+  /** Session ID (or '__test__' for workspace test renders) */
+  sessionId?: string
+  /** Explicit visual prompt override (optional when messageText is given) */
+  prompt?: string
+  /** Raw assistant story text to distill into an illustration prompt */
+  messageText?: string
+  /** Optional FNV-1a message signature to bind image to a specific chat message */
+  messageSig?: string
+  /** Optional negative prompt override */
+  negativePrompt?: string
+  /** Optional dimensions override */
+  width?: number
+  height?: number
+  /** Optional seed override (random if omitted) */
+  seed?: number
+  /** Override whether to refine prompt with Summary LLM */
+  useLlmRefine?: boolean
+}
+
+export interface ComfyUiGenerateResponse {
+  image: GalleryImageRecord
+  elapsedMs: number
+  refinedByLlm: boolean
+}
+
+export interface ComfyUiStoryboardRequest {
+  sessionId?: string
+  text: string
+  panelCount: 4 | 9
+  useLlm?: boolean
+}
+
+export interface ComfyUiStoryboardPanel {
+  index: number
+  prompt: string
+  caption: string
+}
+
+export interface ComfyUiStoryboardResponse {
+  panels: ComfyUiStoryboardPanel[]
+  refinedByLlm: boolean
+}
+
+export interface ComfyUiSaveCompositeRequest {
+  sessionId: string
+  fileBase64: string
+  prompt: string
+  negativePrompt?: string
+  width: number
+  height: number
+  seed?: number
+  messageSig?: string
+  messageSnippet?: string
+}
+
+export interface SessionGalleryResponse {
+  sessionId: string
+  images: GalleryImageRecord[]
+}
+
+export interface SessionLatestParagraphsResponse {
+  sessionId: string
+  rawText: string
+  paragraphs: string[]
+}
+
+export interface SessionStreamStatusResponse {
+  sessionId: string
+  diagnostic: StreamDiagnostic | null
+  lastUserMessage: string
+}
+
 export type {
+  AuthorNotePosition,
+  AuthorNoteRole,
   BootstrapPayload,
+  BundleCategoryCounts,
+  BundleConflictStrategy,
+  ComfyUiConfig,
+  ComfyUiWorkflowMode,
   DshSessionSummary,
   CharacterCard,
+  GalleryImageRecord,
+  StreamDiagnostic,
+  StreamOutcomeKind,
   Worldbook,
+  WorldbookEntry,
+  WorldbookTriggerMode,
   WritingPreset,
   PlayerPersona,
   RegexRule,
@@ -160,4 +400,10 @@ export type {
   SessionBinding,
   SessionVariables,
   SessionMemory,
+  RequestTraceEntry,
+  WorldbookTraceReport,
+  WorldbookTraceStatus,
+  RegexTraceStep,
+  LibraryBundlePayload,
+  SessionArchivePayload,
 }

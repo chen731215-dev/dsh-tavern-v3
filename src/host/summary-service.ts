@@ -7,7 +7,7 @@
  * `/chat/completions`, sanitizes output via `sanitizeModelOutput`, and persists to `SessionStore`.
  */
 
-import type { SummarizeMemoryResponse } from '../core/index'
+import type { CompactMemoryResponse, MemoryItem, SummarizeMemoryResponse } from '../core/index'
 import { sanitizeModelOutput } from '../core/index'
 import {
   readSessionTextMessages,
@@ -42,26 +42,34 @@ function resolveChatCompletionsUrl(rawBaseUrl: string): string {
   return `${cleaned}/v1/chat/completions`
 }
 
+const DEFAULT_SUMMARY_SYSTEM_PROMPT = [
+  '你是角色扮演（RP）剧情记忆整理助手。',
+  '请将提供的对话片段提炼为一段紧凑、客观、可直接用于后续剧情延续的中文前情提要（150~400字）。',
+  '要求：',
+  '1. 保留关键人物、地点、事件转折、人物关系/好感变化、重要约定与未解伏笔。',
+  '2. 忽略状态栏代码、HTML 标签、变量指令、工具输出与寒暄废话。',
+  '3. 只输出提要正文，不要添加标题、客套话或免责声明。',
+].join('\n')
+
 function buildSummaryMessages(
   transcript: string,
   existingMemories: string[],
+  customPrompt?: string,
 ): Array<{ role: 'system' | 'user'; content: string }> {
   const existingBlock =
     existingMemories.length > 0
       ? `\n已有前情记忆（避免重复记录相同信息）：\n${existingMemories.slice(-6).map((m, i) => `${i + 1}. ${m}`).join('\n')}\n`
       : ''
 
+  const systemPrompt =
+    typeof customPrompt === 'string' && customPrompt.trim()
+      ? customPrompt.trim()
+      : DEFAULT_SUMMARY_SYSTEM_PROMPT
+
   return [
     {
       role: 'system',
-      content: [
-        '你是角色扮演（RP）剧情记忆整理助手。',
-        '请将提供的对话片段提炼为一段紧凑、客观、可直接用于后续剧情延续的中文前情提要（150~400字）。',
-        '要求：',
-        '1. 保留关键人物、地点、事件转折、人物关系/好感变化、重要约定与未解伏笔。',
-        '2. 忽略状态栏代码、HTML 标签、变量指令、工具输出与寒暄废话。',
-        '3. 只输出提要正文，不要添加标题、客套话或免责声明。',
-      ].join('\n'),
+      content: systemPrompt,
     },
     {
       role: 'user',
@@ -150,6 +158,7 @@ export async function summarizeSessionMemory(
   const messages = buildSummaryMessages(
     transcript,
     memory.items.map((item) => item.content),
+    llmCfg.customPrompt,
   )
 
   const timeoutSignal = AbortSignal.timeout(SUMMARY_TIMEOUT_MS)
@@ -201,4 +210,116 @@ export async function summarizeSessionMemory(
     latestFloor,
   )
   return { added: item, memory: updatedMemory }
+}
+
+/**
+ * Consolidate older memory items into a single compact chronicle item while preserving
+ * the newest `keepLatest` entries untouched.
+ */
+export async function compactSessionMemories(
+  paths: TavernPaths,
+  libraryStore: LibraryStore,
+  sessionStore: SessionStore,
+  sessionId: string,
+  opts: { keepLatest?: number; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<CompactMemoryResponse> {
+  if (opts.signal?.aborted) {
+    throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error('记忆合并请求已取消')
+  }
+
+  const memory = sessionStore.getMemory(sessionId)
+  const keepLatest = Math.min(Math.max(Math.floor(opts.keepLatest ?? 2), 0), 20)
+  const compactCount = memory.items.length - keepLatest
+  if (compactCount < 2) {
+    throw new Error(`至少需要 2 条待合并的旧记忆（当前共 ${memory.items.length} 条，保留最新 ${keepLatest} 条）。`)
+  }
+
+  const config = libraryStore.getConfig()
+  const llmCfg = config.summaryLlm
+  let baseUrl = ''
+  let apiKey = ''
+  let model = ''
+  if (llmCfg.mode === 'custom') {
+    baseUrl = llmCfg.baseUrl.trim()
+    apiKey = llmCfg.apiKey.trim()
+    model = llmCfg.model.trim() || 'deepseek-chat'
+  } else {
+    const resolved = resolveProviderCredentials(paths, llmCfg.providerId)
+    if (!resolved) {
+      throw new Error('未找到可用的 DSH 模型连接，请先配置摘要 LLM 提供商或改用自定义接口。')
+    }
+    baseUrl = resolved.baseUrl
+    apiKey = resolved.apiKey
+    model = llmCfg.model.trim() || resolved.defaultModel || 'deepseek-chat'
+  }
+  if (!baseUrl) throw new Error('摘要 LLM 未配置接口地址（baseUrl）。')
+  if (!apiKey) throw new Error('摘要 LLM 未配置有效的 API Key。')
+
+  const toCompact = memory.items.slice(0, compactCount)
+  const keptTail = memory.items.slice(compactCount)
+  const joined = toCompact.map((item, i) => `${i + 1}. ${item.content}`).join('\n\n')
+
+  const endpoint = resolveChatCompletionsUrl(baseUrl)
+  const timeoutSignal = AbortSignal.timeout(SUMMARY_TIMEOUT_MS)
+  const requestSignal = opts.signal ? AbortSignal.any([timeoutSignal, opts.signal]) : timeoutSignal
+  const doFetch = opts.fetchImpl ?? fetch
+
+  const response = await doFetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        {
+          role: 'system',
+          content:
+            '你是角色扮演长期记忆合并助手。请将多条前情提要按时间顺序合并压缩为一条连贯、去重、信息密度高的中文剧情总览（250~600字），保留所有关键人物、关系变化、核心物品与未解伏笔，不要输出标题或客套话。',
+        },
+        {
+          role: 'user',
+          content: `请合并以下 ${toCompact.length} 条历史记忆：\n\n${joined}`,
+        },
+      ],
+      temperature: 0.25,
+      max_tokens: 1100,
+    }),
+    signal: requestSignal,
+  })
+
+  if (!response.ok) {
+    let errBody = ''
+    try {
+      errBody = (await response.text()).slice(0, 300)
+    } catch {
+      // ignore
+    }
+    throw new Error(`记忆合并 LLM 请求失败（HTTP ${response.status}）${errBody ? `：${errBody}` : ''}`)
+  }
+
+  const jsonPayload: unknown = await response.json()
+  const rawCompact = extractCompletionContent(jsonPayload)
+  const cleaned = sanitizeModelOutput(rawCompact, 6000)
+  if (!cleaned) {
+    throw new Error('记忆合并 LLM 返回内容为空。')
+  }
+
+  const mergedItem: MemoryItem = {
+    id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    content: cleaned,
+    source: 'summary',
+    createdAt: Date.now(),
+  }
+  const updatedMemory = sessionStore.updateMemory(
+    sessionId,
+    [mergedItem, ...keptTail],
+    memory.lastSummarizedFloor,
+  )
+  return {
+    compactedCount: toCompact.length,
+    added: mergedItem,
+    memory: updatedMemory,
+  }
 }
