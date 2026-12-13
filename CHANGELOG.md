@@ -2,6 +2,19 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.5.0 — DSH 0.3.0 深度兼容与本地 ComfyUI 多模态扩展（Qwen-Image 修图 + Wan 2.2 视频生成）（2026-12-13）
+
+- **DSH 0.3.0（React 19 / Cordis 4.2 / Session v4）全面兼容适配**（[package.json](package.json)、[session-resolver.ts](src/host/session-resolver.ts)、[session-utils.ts](src/host/hooks/session-utils.ts)、[session-lifecycle.ts](src/host/hooks/session-lifecycle.ts)、[request-pipeline.ts](src/host/hooks/request-pipeline.ts)、[session-log-reader.ts](src/storage/session-log-reader.ts)、[routes.ts](src/host/routes.ts)）：
+  - `engines.dsh` 更新为 `">=0.2.2-rc.1 || >=0.3.0-alpha.1"`，兼容 DSH 0.2.2 与 0.3.0 全系列预览/正式版。
+  - 适配 DSH 0.3.0 内置「聊天模式（`chat` / `preset-chat`）」：将其纳入非酒馆内置预设隔离列表，并在 `system-prompt/assemble` 检测到 `complete: true` 覆盖型预设与酒馆标准模式冲突时输出明确诊断提示。
+  - 适配 DSH 0.3.0 增量章节式 `system/message`（`source.sections`）：`inspectExistingSystemNodes` 区分新式增量系统节点与旧式重复全量节点，避免每轮误触发 `startsRequestSeries: true` 击穿 Prompt Cache。
+  - 统一在 v4 磁盘日志、实时 `deriveMessages()` 与 `agent/inbox/claimed` 中过滤 `skill-catalog` 与 `agent-instructions`，防止 `<available_skills>` 与 `AGENTS.md` 污染楼层计数、`{{lastUserMessage}}` 及世界书扫描。
+  - 对 ComfyUI 长耗时生成/修图/视频及摘要接口豁免 2 秒 `Slow HTTP` 警告，保持 `plugin.log` 整洁。
+- **本地 ComfyUI 扩展多模态工作流：标准精绘、Turbo 指令修图与 Wan 2.2 视频生成**（[comfyui-media-workflows.ts](src/core/comfyui-media-workflows.ts)、[comfyui-media-client.ts](src/host/comfyui-media-client.ts)、[comfyui-routes.ts](src/host/routes/comfyui-routes.ts)、[GalleryMediaPreviewModal.tsx](src/client/session/GalleryMediaPreviewModal.tsx)、[SidebarGalleryPanel.tsx](src/client/session/SidebarGalleryPanel.tsx)、[ComfyUiSettingsPanel.tsx](src/client/workspace/ComfyUiSettingsPanel.tsx)）：
+  - 新增 `Qwen-Image 2.1 Standard`（25 步精绘）工作流模式与 `POST /api/tavern/comfyui/edit` 指令修图（基于 `Qwen-Image-Edit` Turbo 工作流，自动上传画廊原图并保留版本溯源 `sourceImageId`）。
+  - 新增 `POST /api/tavern/comfyui/video`（基于 `Wan 2.2 TI2V-5B` 统一图生视频 I2V / 文生视频 T2V 工作流，支持 `fp8_e4m3fn` 权重精度、帧数与步数配置）及同源 MP4 代理 HTTP `Range` 分片流式播放（`206 Partial Content`）。
+  - 新增画廊全屏媒体预览弹层，支持查看图片/视频、基于任意画廊图一键重画、局部指令修图与图生视频。
+
 ## 3.4.0 — 请求透视实验室、跨端素材包/会话存档同步、变量检查点回滚、记忆升级与核心模块拆分（2026-12-12）
 
 - **内置「请求透视 & 调试实验室」页签**（[inspector.ts](src/core/inspector.ts)、[request-trace.ts](src/host/request-trace.ts)、[inspector-routes.ts](src/host/routes/inspector-routes.ts)、[InspectorTab.tsx](src/client/workspace/InspectorTab.tsx)）：
