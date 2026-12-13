@@ -421,7 +421,7 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
                   : 0) + (detail.binding.disabledWritingModuleIds?.length ? 1 : 0) || undefined,
             },
             { id: 'memory', label: '记忆', count: detail.memory.items.length },
-            { id: 'gallery', label: '插画' },
+            { id: 'gallery', label: '插画/视频' },
             { id: 'diag', label: '诊断' },
           ]}
         />

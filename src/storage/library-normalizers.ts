@@ -10,7 +10,17 @@ import type {
   SummaryLlmConfig,
   TavernConfig,
 } from '../core/index'
-import { DEFAULT_COMFYUI_CONFIG, clampImageDimension, deepClone } from '../core/index'
+import {
+  DEFAULT_COMFYUI_CONFIG,
+  clampEditResolution,
+  clampImageDimension,
+  clampStandardSteps,
+  clampVideoDimension,
+  clampVideoFps,
+  clampVideoFrames,
+  clampVideoSteps,
+  deepClone,
+} from '../core/index'
 
 export const MASKED_API_KEY = '••••••••'
 
@@ -101,16 +111,28 @@ function normalizeComfyBaseUrl(raw: unknown): string {
 export function normalizeComfyUiConfig(raw: Partial<ComfyUiConfig> | null | undefined): ComfyUiConfig {
   const src = raw && typeof raw === 'object' ? raw : {}
   const timeoutNum = Number(src.timeoutSec)
+  const workflowMode =
+    src.workflowMode === 'custom'
+      ? 'custom'
+      : src.workflowMode === 'qwen-image-2.1-standard'
+        ? 'qwen-image-2.1-standard'
+        : 'qwen-image-2.1-turbo'
   return {
     enabled: src.enabled === true,
     baseUrl: normalizeComfyBaseUrl(src.baseUrl),
-    workflowMode: src.workflowMode === 'custom' ? 'custom' : 'qwen-image-2.1-turbo',
+    workflowMode,
     customWorkflowJson:
       typeof src.customWorkflowJson === 'string' ? src.customWorkflowJson.slice(0, 200_000) : '',
     unetName:
       typeof src.unetName === 'string' && src.unetName.trim()
         ? src.unetName.trim().slice(0, 260)
         : DEFAULT_COMFYUI_CONFIG.unetName,
+    standardUnetName:
+      typeof src.standardUnetName === 'string' && src.standardUnetName.trim()
+        ? src.standardUnetName.trim().slice(0, 260)
+        : DEFAULT_COMFYUI_CONFIG.standardUnetName,
+    standardSteps: clampStandardSteps(src.standardSteps, DEFAULT_COMFYUI_CONFIG.standardSteps),
+    editResolution: clampEditResolution(src.editResolution, DEFAULT_COMFYUI_CONFIG.editResolution),
     clipName:
       typeof src.clipName === 'string' && src.clipName.trim()
         ? src.clipName.trim().slice(0, 260)
@@ -136,6 +158,24 @@ export function normalizeComfyUiConfig(raw: Partial<ComfyUiConfig> | null | unde
       Number.isFinite(timeoutNum) && timeoutNum >= 15
         ? Math.min(Math.round(timeoutNum), 600)
         : DEFAULT_COMFYUI_CONFIG.timeoutSec,
+    videoUnetName:
+      typeof src.videoUnetName === 'string' && src.videoUnetName.trim()
+        ? src.videoUnetName.trim().slice(0, 260)
+        : DEFAULT_COMFYUI_CONFIG.videoUnetName,
+    videoClipName:
+      typeof src.videoClipName === 'string' && src.videoClipName.trim()
+        ? src.videoClipName.trim().slice(0, 260)
+        : DEFAULT_COMFYUI_CONFIG.videoClipName,
+    videoVaeName:
+      typeof src.videoVaeName === 'string' && src.videoVaeName.trim()
+        ? src.videoVaeName.trim().slice(0, 260)
+        : DEFAULT_COMFYUI_CONFIG.videoVaeName,
+    videoWeightDtype: src.videoWeightDtype === 'default' ? 'default' : 'fp8_e4m3fn',
+    videoWidth: clampVideoDimension(src.videoWidth, DEFAULT_COMFYUI_CONFIG.videoWidth),
+    videoHeight: clampVideoDimension(src.videoHeight, DEFAULT_COMFYUI_CONFIG.videoHeight),
+    videoFrames: clampVideoFrames(src.videoFrames, DEFAULT_COMFYUI_CONFIG.videoFrames),
+    videoSteps: clampVideoSteps(src.videoSteps, DEFAULT_COMFYUI_CONFIG.videoSteps),
+    videoFps: clampVideoFps(src.videoFps, DEFAULT_COMFYUI_CONFIG.videoFps),
   }
 }
 

@@ -369,6 +369,14 @@ export function extractTextBlocks(content: unknown): string {
   return parts.join('\n')
 }
 
+/** DSH-injected user-role context sources that are not player chat turns. */
+const SKIPPED_USER_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'time-context',
+  'skill-catalog',
+  'agent-instructions',
+])
+
 /**
  * Read chronological user & assistant text messages from a DSH session log.
  * Excludes tool-call and thinking blocks.
@@ -401,7 +409,7 @@ export function readSessionTextMessages(
             ? (nestedMsg.source as Record<string, unknown>)
             : null
       const sourceKind = typeof source?.kind === 'string' ? source.kind : ''
-      if (sourceKind === 'runtime-context' || sourceKind === 'time-context') {
+      if (SKIPPED_USER_SOURCE_KINDS.has(sourceKind)) {
         continue
       }
       const text = extractTextBlocks(data.content ?? nestedMsg?.content)

@@ -91,9 +91,9 @@ export function ComfyUiSettingsPanel({
       <div className="tv3-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div className="tv3-row-between">
           <div>
-            <h4 className="tv3-card-title">本地 ComfyUI 剧情插图对接</h4>
+            <h4 className="tv3-card-title">本地 ComfyUI 生图 / 修图 / 视频对接</h4>
             <p className="tv3-card-sub">
-              直接调用本机 ComfyUI API（默认内置 Qwen-Image 2.1 Turbo 8 步中文工作流），通过同源代理展示并缓存插图，不修改 DSH 原始会话日志。
+              直接调用本机 ComfyUI API（内置 Qwen-Image 2.1 极速 8 步 / 标准 25 步 / 局部修图，以及 Wan 2.2 TI2V-5B 本地文生与图生视频），通过同源代理展示并缓存，不修改 DSH 原始会话日志。
             </p>
           </div>
           <Toggle
@@ -120,17 +120,24 @@ export function ComfyUiSettingsPanel({
             </div>
           </Field>
 
-          <Field label="工作流模式" hint="Qwen-Image 2.1 Turbo 原生支持中文自然语言">
+          <Field label="工作流模式" hint="支持 8 步极速 Turbo、25 步高精标准版及自定义 JSON">
             <select
               className="tv3-select"
               value={comfy.workflowMode}
-              onChange={(e) =>
+              onChange={(e) => {
+                const v = e.target.value
                 onPatch({
-                  workflowMode: e.target.value === 'custom' ? 'custom' : 'qwen-image-2.1-turbo',
+                  workflowMode:
+                    v === 'custom'
+                      ? 'custom'
+                      : v === 'qwen-image-2.1-standard'
+                        ? 'qwen-image-2.1-standard'
+                        : 'qwen-image-2.1-turbo',
                 })
-              }
+              }}
             >
-              <option value="qwen-image-2.1-turbo">内置 Qwen-Image 2.1 Turbo（推荐 · 8 步原生中文）</option>
+              <option value="qwen-image-2.1-turbo">内置 Qwen-Image 2.1 Turbo（推荐 · 8 步极速中文）</option>
+              <option value="qwen-image-2.1-standard">内置 Qwen-Image 2.1 标准高精版（25 步 · 手脚解剖更稳）</option>
               <option value="custom">自定义 ComfyUI API 工作流 JSON（扩展 Flux / SDXL / LoRA）</option>
             </select>
           </Field>
@@ -265,30 +272,155 @@ export function ComfyUiSettingsPanel({
           </Field>
         </div>
 
-        {comfy.workflowMode === 'qwen-image-2.1-turbo' ? (
-          <CollapsibleCard title="高级：内置 Qwen-Image 2.1 模型文件名配置" defaultOpen={false}>
-            <div className="tv3-grid-3">
-              <Field label="Diffusion / UNET 模型">
-                <input
-                  className="tv3-input"
-                  value={comfy.unetName}
-                  onChange={(e) => onPatch({ unetName: e.target.value })}
-                />
-              </Field>
-              <Field label="Text Encoder (CLIP)">
-                <input
-                  className="tv3-input"
-                  value={comfy.clipName}
-                  onChange={(e) => onPatch({ clipName: e.target.value })}
-                />
-              </Field>
-              <Field label="VAE 模型">
-                <input
-                  className="tv3-input"
-                  value={comfy.vaeName}
-                  onChange={(e) => onPatch({ vaeName: e.target.value })}
-                />
-              </Field>
+        {comfy.workflowMode !== 'custom' ? (
+          <CollapsibleCard title="高级：Qwen-Image 2.1（极速/标准/修图）与 Wan 2.2 视频模型配置" defaultOpen={false}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="tv3-grid-3">
+                <Field label="Turbo 8步 UNET 模型">
+                  <input
+                    className="tv3-input"
+                    value={comfy.unetName}
+                    onChange={(e) => onPatch({ unetName: e.target.value })}
+                  />
+                </Field>
+                <Field label="标准高精 UNET 模型">
+                  <input
+                    className="tv3-input"
+                    value={comfy.standardUnetName}
+                    onChange={(e) => onPatch({ standardUnetName: e.target.value })}
+                  />
+                </Field>
+                <Field label="Text Encoder (CLIP)">
+                  <input
+                    className="tv3-input"
+                    value={comfy.clipName}
+                    onChange={(e) => onPatch({ clipName: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <div className="tv3-grid-3">
+                <Field label="VAE 模型">
+                  <input
+                    className="tv3-input"
+                    value={comfy.vaeName}
+                    onChange={(e) => onPatch({ vaeName: e.target.value })}
+                  />
+                </Field>
+                <Field label="标准版采样步数" hint="推荐 25 步">
+                  <input
+                    type="number"
+                    min={8}
+                    max={50}
+                    className="tv3-input"
+                    value={comfy.standardSteps}
+                    onChange={(e) => onPatch({ standardSteps: Number(e.target.value) || 25 })}
+                  />
+                </Field>
+                <Field label="局部修图参考分辨率" hint="768 推荐快 · 0 原尺寸">
+                  <input
+                    type="number"
+                    step={32}
+                    min={0}
+                    max={1536}
+                    className="tv3-input"
+                    value={comfy.editResolution}
+                    onChange={(e) => onPatch({ editResolution: Number(e.target.value) })}
+                  />
+                </Field>
+              </div>
+              <div className="tv3-section-label" style={{ margin: '4px 0 0' }}>
+                Wan 2.2 TI2V-5B 本地视频模型（图生视频 / 文生视频）
+              </div>
+              <div className="tv3-grid-3">
+                <Field label="Wan 2.2 UNET">
+                  <input
+                    className="tv3-input"
+                    value={comfy.videoUnetName}
+                    onChange={(e) => onPatch({ videoUnetName: e.target.value })}
+                  />
+                </Field>
+                <Field label="Wan Text Encoder">
+                  <input
+                    className="tv3-input"
+                    value={comfy.videoClipName}
+                    onChange={(e) => onPatch({ videoClipName: e.target.value })}
+                  />
+                </Field>
+                <Field label="Wan 2.2 VAE">
+                  <input
+                    className="tv3-input"
+                    value={comfy.videoVaeName}
+                    onChange={(e) => onPatch({ videoVaeName: e.target.value })}
+                  />
+                </Field>
+              </div>
+              <div className="tv3-grid-3">
+                <Field label="权重精度" hint="16GB 显存推荐 fp8_e4m3fn">
+                  <select
+                    className="tv3-select"
+                    value={comfy.videoWeightDtype}
+                    onChange={(e) =>
+                      onPatch({
+                        videoWeightDtype: e.target.value === 'default' ? 'default' : 'fp8_e4m3fn',
+                      })
+                    }
+                  >
+                    <option value="fp8_e4m3fn">fp8_e4m3fn（16GB 显存推荐 · 快 3 倍）</option>
+                    <option value="default">default（FP16 原精度 · 需更大显存）</option>
+                  </select>
+                </Field>
+                <Field label="视频尺寸 (宽×高)" hint="默认 512×512">
+                  <div className="tv3-row" style={{ gap: 6 }}>
+                    <input
+                      type="number"
+                      step={32}
+                      min={384}
+                      max={1280}
+                      className="tv3-input"
+                      value={comfy.videoWidth}
+                      onChange={(e) => onPatch({ videoWidth: Number(e.target.value) || 512 })}
+                    />
+                    <input
+                      type="number"
+                      step={32}
+                      min={384}
+                      max={1280}
+                      className="tv3-input"
+                      value={comfy.videoHeight}
+                      onChange={(e) => onPatch({ videoHeight: Number(e.target.value) || 512 })}
+                    />
+                  </div>
+                </Field>
+                <Field label="帧数 / 步数 / FPS" hint="帧数按 4k+1 对齐（33/49/81）">
+                  <div className="tv3-row" style={{ gap: 6 }}>
+                    <input
+                      type="number"
+                      step={4}
+                      min={17}
+                      max={121}
+                      className="tv3-input"
+                      value={comfy.videoFrames}
+                      onChange={(e) => onPatch({ videoFrames: Number(e.target.value) || 49 })}
+                    />
+                    <input
+                      type="number"
+                      min={6}
+                      max={40}
+                      className="tv3-input"
+                      value={comfy.videoSteps}
+                      onChange={(e) => onPatch({ videoSteps: Number(e.target.value) || 16 })}
+                    />
+                    <input
+                      type="number"
+                      min={8}
+                      max={30}
+                      className="tv3-input"
+                      value={comfy.videoFps}
+                      onChange={(e) => onPatch({ videoFps: Number(e.target.value) || 24 })}
+                    />
+                  </div>
+                </Field>
+              </div>
             </div>
           </CollapsibleCard>
         ) : (

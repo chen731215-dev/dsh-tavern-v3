@@ -28,7 +28,7 @@ import { ensureDir, readJsonSafe, sanitizeId, writeJsonAtomic, type TavernPaths 
 
 const MAX_SNAPSHOTS = 100
 const MAX_GALLERY_IMAGES = 120
-const SAFE_IMAGE_FILE_RE = /^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)$/i
+const SAFE_IMAGE_FILE_RE = /^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp|mp4|webm)$/i
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
@@ -606,6 +606,11 @@ export class SessionStore {
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
   }
 
+  getGalleryImage(sid: string, imageId: string): GalleryImageRecord | null {
+    const safeSid = sid === '__test__' ? '__test__' : sanitizeId(sid)
+    return this.listGallery(safeSid).find((item) => item.id === imageId) ?? null
+  }
+
   saveGalleryImage(
     sid: string,
     meta: {
@@ -614,14 +619,19 @@ export class SessionStore {
       seed: number
       width: number
       height: number
+      mediaKind?: 'image' | 'video'
+      workflowMode?: string
+      sourceImageId?: string
+      durationSec?: number
       messageSig?: string
       messageSnippet?: string
     },
     imageBytes: Buffer,
-    ext: 'png' | 'jpg' | 'webp' = 'png',
+    ext: 'png' | 'jpg' | 'webp' | 'mp4' | 'webm' = 'png',
   ): GalleryImageRecord {
     const safeSid = sid === '__test__' ? '__test__' : sanitizeId(sid)
-    const id = makeId('img')
+    const isVideo = meta.mediaKind === 'video' || ext === 'mp4' || ext === 'webm'
+    const id = makeId(isVideo ? 'vid' : 'img')
     const fileName = `${id}.${ext}`
     const imagesDir = this.galleryImagesDir(safeSid)
     ensureDir(imagesDir)
@@ -633,6 +643,12 @@ export class SessionStore {
       sessionId: safeSid,
       fileName,
       url: `/api/tavern/comfyui/images/${encodeURIComponent(safeSid)}/${encodeURIComponent(fileName)}`,
+      mediaKind: isVideo ? 'video' : 'image',
+      ...(meta.workflowMode ? { workflowMode: meta.workflowMode } : {}),
+      ...(meta.sourceImageId ? { sourceImageId: meta.sourceImageId } : {}),
+      ...(typeof meta.durationSec === 'number' && Number.isFinite(meta.durationSec)
+        ? { durationSec: meta.durationSec }
+        : {}),
       prompt: meta.prompt,
       negativePrompt: meta.negativePrompt,
       seed: meta.seed,

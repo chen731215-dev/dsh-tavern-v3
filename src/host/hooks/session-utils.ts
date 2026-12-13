@@ -125,6 +125,13 @@ export function extractSessionIdsFromContext(context: unknown): {
   }
 }
 
+const SKIPPED_USER_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'time-context',
+  'skill-catalog',
+  'agent-instructions',
+])
+
 export function extractMessagesFromLiveSession(
   ctx: unknown,
   sessionId: string,
@@ -144,7 +151,7 @@ export function extractMessagesFromLiveSession(
   }
   if (!target) return []
 
-  // Real DSH 0.2.2-rc.5 live Session exposes derived model history via `deriveMessages()`
+  // Real DSH 0.2.2+ / 0.3.0 live Session exposes derived model history via `deriveMessages()`
   if (typeof target.deriveMessages === 'function') {
     try {
       const derived = (target.deriveMessages as () => unknown)()
@@ -156,7 +163,7 @@ export function extractMessagesFromLiveSession(
           if (item.role !== 'user' && item.role !== 'assistant') continue
           if (item.role === 'user' && isPlainObject(item.source)) {
             const sourceKind = typeof item.source.kind === 'string' ? item.source.kind : ''
-            if (sourceKind === 'runtime-context' || sourceKind === 'time-context') continue
+            if (SKIPPED_USER_SOURCE_KINDS.has(sourceKind)) continue
           }
           const text = extractTextBlocks(item.content)
           if (text) {
@@ -191,7 +198,7 @@ export function extractMessagesFromLiveSession(
           ? nested.source
           : null
       const sourceKind = typeof source?.kind === 'string' ? source.kind : ''
-      if (sourceKind === 'runtime-context' || sourceKind === 'time-context') continue
+      if (SKIPPED_USER_SOURCE_KINDS.has(sourceKind)) continue
       const text = extractTextBlocks(data.content ?? nested?.content)
       if (text) {
         floor++
@@ -276,17 +283,24 @@ export function computeBindingPromptStamp(binding: SessionBinding, config: Taver
 export function inspectExistingSystemNodes(sessionObj: Record<string, unknown> | null): {
   total: number
   nonEmpty: number
+  legacyNonEmpty: number
   latestTime: number
 } {
-  if (!sessionObj) return { total: 0, nonEmpty: 0, latestTime: 0 }
+  if (!sessionObj) return { total: 0, nonEmpty: 0, legacyNonEmpty: 0, latestTime: 0 }
 
-  const recordInfo = (ev: unknown): { nonEmpty: boolean; time: number } | null => {
+  const recordInfo = (
+    ev: unknown,
+  ): { nonEmpty: boolean; sectionTracked: boolean; time: number } | null => {
     if (!isPlainObject(ev) || ev.type !== 'system/message') return null
     const data = isPlainObject(ev.data) ? ev.data : null
     const msg = data && isPlainObject(data.message) ? data.message : null
     const text = extractTextBlocks(msg?.content)
+    const msgSource = msg && isPlainObject(msg.source) ? msg.source : null
+    // DSH 0.2.2-rc.5+ / 0.3.0 emits incremental section-tracked system updates with `source.sections`.
+    // Multiple section-tracked system messages are normal and should NOT trigger duplicate-node rebaseline.
+    const sectionTracked = Boolean(msgSource && Array.isArray(msgSource.sections))
     const time = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
-    return { nonEmpty: text.length > 0, time }
+    return { nonEmpty: text.length > 0, sectionTracked, time }
   }
 
   const surface = isPlainObject(sessionObj.surface) ? sessionObj.surface : null
@@ -294,19 +308,23 @@ export function inspectExistingSystemNodes(sessionObj: Record<string, unknown> |
   if (surfaceNodes && typeof sessionObj.eventAt === 'function') {
     let total = 0
     let nonEmpty = 0
+    let legacyNonEmpty = 0
     let latestTime = 0
     for (const seq of surfaceNodes) {
       try {
         const info = recordInfo((sessionObj.eventAt as (s: unknown) => unknown)(seq))
         if (!info) continue
         total++
-        if (info.nonEmpty) nonEmpty++
+        if (info.nonEmpty) {
+          nonEmpty++
+          if (!info.sectionTracked) legacyNonEmpty++
+        }
         if (info.time > latestTime) latestTime = info.time
       } catch {
         // ignore lookup failure
       }
     }
-    return { total, nonEmpty, latestTime }
+    return { total, nonEmpty, legacyNonEmpty, latestTime }
   }
 
   const evList =
@@ -325,7 +343,7 @@ export function inspectExistingSystemNodes(sessionObj: Record<string, unknown> |
           ? sessionObj.log
           : []
 
-  const surviving = new Map<number, { nonEmpty: boolean; time: number }>()
+  const surviving = new Map<number, { nonEmpty: boolean; sectionTracked: boolean; time: number }>()
   let syntheticSeq = 1
   for (const ev of evList) {
     const info = recordInfo(ev)
@@ -345,12 +363,16 @@ export function inspectExistingSystemNodes(sessionObj: Record<string, unknown> |
   }
 
   let nonEmpty = 0
+  let legacyNonEmpty = 0
   let latestTime = 0
   for (const info of surviving.values()) {
-    if (info.nonEmpty) nonEmpty++
+    if (info.nonEmpty) {
+      nonEmpty++
+      if (!info.sectionTracked) legacyNonEmpty++
+    }
     if (info.time > latestTime) latestTime = info.time
   }
-  return { total: surviving.size, nonEmpty, latestTime }
+  return { total: surviving.size, nonEmpty, legacyNonEmpty, latestTime }
 }
 
 export function extractLastMessages(messages: SessionTextMessage[]): {

@@ -296,7 +296,7 @@ export interface SummaryLlmConfig {
   customPrompt?: string
 }
 
-export type ComfyUiWorkflowMode = 'qwen-image-2.1-turbo' | 'custom'
+export type ComfyUiWorkflowMode = 'qwen-image-2.1-turbo' | 'qwen-image-2.1-standard' | 'custom'
 
 export interface ComfyUiConfig {
   enabled: boolean
@@ -305,6 +305,12 @@ export interface ComfyUiConfig {
   /** Custom ComfyUI API workflow JSON supporting {{prompt}}, {{negative_prompt}}, {{width}}, {{height}}, {{seed}} */
   customWorkflowJson: string
   unetName: string
+  /** High-precision non-distilled Qwen-Image 2.1 UNET filename (e.g. 25 steps) */
+  standardUnetName: string
+  /** Sampling steps for Qwen-Image 2.1 Standard mode (8..50, default 25) */
+  standardSteps: number
+  /** Reference image encoding resolution for Qwen-Image 2.1 Turbo Image Edit (512..1536, default 768) */
+  editResolution: number
   clipName: string
   vaeName: string
   width: number
@@ -315,6 +321,16 @@ export interface ComfyUiConfig {
   useLlmPromptRefine: boolean
   showMessageButton: boolean
   timeoutSec: number
+  /** Local Wan 2.2 TI2V-5B video generation settings */
+  videoUnetName: string
+  videoClipName: string
+  videoVaeName: string
+  videoWeightDtype: 'fp8_e4m3fn' | 'default'
+  videoWidth: number
+  videoHeight: number
+  videoFrames: number
+  videoSteps: number
+  videoFps: number
 }
 
 export interface GalleryImageRecord {
@@ -322,6 +338,10 @@ export interface GalleryImageRecord {
   sessionId: string
   fileName: string
   url: string
+  mediaKind?: 'image' | 'video'
+  workflowMode?: string
+  sourceImageId?: string
+  durationSec?: number
   prompt: string
   negativePrompt: string
   seed: number

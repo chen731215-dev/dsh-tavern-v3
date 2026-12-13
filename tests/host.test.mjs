@@ -2484,3 +2484,367 @@ test('v3.4.0 Stream truncation & anomaly diagnostics: captures llm/stream finish
     fs.rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('v3.4.0 Local ComfyUI extended media: Qwen-Image 2.1 Standard 25-step, Turbo Image Edit, Wan 2.2 TI2V-5B I2V/T2V & HTTP Range MP4 proxy', async () => {
+  const home = makeTmpHome()
+  let comfyServer = null
+  try {
+    const fakePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('mock-qwen-png-payload-1234567890'),
+    ])
+    const fakeMp4 = Buffer.from('00000018ftypmp42mock-wan22-video-bytes-abcdef0123456789')
+    const capturedGraphs = []
+    let uploadCalls = 0
+    let promptSeq = 0
+
+    comfyServer = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1')
+      if (u.pathname === '/upload/image' && req.method === 'POST') {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          uploadCalls += 1
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ name: `uploaded_${uploadCalls}.png`, subfolder: '', type: 'input' }))
+        })
+        return
+      }
+      if (u.pathname === '/prompt' && req.method === 'POST') {
+        let body = ''
+        req.on('data', (c) => (body += c))
+        req.on('end', () => {
+          const parsed = JSON.parse(body)
+          promptSeq += 1
+          const pid = `pid-ext-${promptSeq}`
+          capturedGraphs.push({ pid, graph: parsed.prompt })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ prompt_id: pid }))
+        })
+        return
+      }
+      if (u.pathname.startsWith('/history/')) {
+        const pid = u.pathname.slice('/history/'.length)
+        const rec = capturedGraphs.find((g) => g.pid === pid)
+        const isVideo = Boolean(rec && Object.values(rec.graph).some((n) => n?.class_type === 'SaveVideo'))
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            [pid]: {
+              status: { status_str: 'success', completed: true },
+              outputs: isVideo
+                ? {
+                    '12': {
+                      images: [
+                        {
+                          filename: 'dsh_tavern_wan22_00001_.mp4',
+                          subfolder: 'video',
+                          type: 'output',
+                          metadata: { width: 512, height: 512, duration: 2.04 },
+                        },
+                      ],
+                    },
+                  }
+                : {
+                    '13': {
+                      images: [
+                        {
+                          filename: 'dsh_tavern_out_00001_.png',
+                          subfolder: '',
+                          type: 'output',
+                          metadata: { width: 768, height: 768 },
+                        },
+                      ],
+                    },
+                  },
+            },
+          }),
+        )
+        return
+      }
+      if (u.pathname === '/view') {
+        const fn = u.searchParams.get('filename') || ''
+        if (fn.endsWith('.mp4')) {
+          res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fakeMp4.length) })
+          res.end(fakeMp4)
+        } else {
+          res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(fakePng.length) })
+          res.end(fakePng)
+        }
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await new Promise((resolve) => comfyServer.listen(0, '127.0.0.1', resolve))
+    const comfyUrl = `http://127.0.0.1:${comfyServer.address().port}`
+
+    const { ctx } = makeMockCtx()
+    const host = createTavernHost(ctx, { dshHome: home })
+    host.sessionStore.saveBinding('sess-media', { enabled: true })
+    host.libraryStore.updateConfig({
+      comfyui: {
+        ...host.libraryStore.getConfig().comfyui,
+        enabled: true,
+        baseUrl: comfyUrl,
+      },
+    })
+
+    // 1. Qwen-Image 2.1 Standard (25-step) override via workflowMode
+    const stdRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/generate', {
+      sessionId: 'sess-media',
+      prompt: '全身站姿女冒险者',
+      workflowMode: 'qwen-image-2.1-standard',
+      width: 832,
+      height: 1216,
+      seed: 1001,
+    })
+    assert.equal(stdRes.statusCode, 201)
+    assert.equal(stdRes.json.data.image.workflowMode, 'qwen-image-2.1-standard')
+    const stdGraph = capturedGraphs[0].graph
+    assert.equal(stdGraph['1'].inputs.unet_name, 'qwen_image_2.1_int8_convrot.safetensors')
+    assert.equal(stdGraph['7'].class_type, 'KSampler')
+    assert.equal(stdGraph['7'].inputs.steps, 25)
+
+    // 2. Qwen-Image 2.1 Turbo Image Edit on saved source image
+    const editRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/edit', {
+      sessionId: 'sess-media',
+      sourceImageId: stdRes.json.data.image.id,
+      prompt: '仅修正她的左脚为解剖结构正确的左脚',
+      resolution: 768,
+      seed: 2002,
+    })
+    assert.equal(editRes.statusCode, 201)
+    assert.equal(uploadCalls, 1)
+    assert.equal(editRes.json.data.image.sourceImageId, stdRes.json.data.image.id)
+    assert.equal(editRes.json.data.image.workflowMode, 'qwen-image-2.1-edit')
+    const editGraph = capturedGraphs[1].graph
+    assert.equal(editGraph['6'].class_type, 'LoadImage')
+    assert.equal(editGraph['6'].inputs.image, 'uploaded_1.png')
+    assert.deepEqual(editGraph['5'].inputs['images.image_1'], ['6', 0])
+    assert.equal(editGraph['5'].inputs.resolution, 768)
+
+    // 3. Wan 2.2 TI2V-5B Image-to-Video (I2V)
+    const i2vRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/video', {
+      sessionId: 'sess-media',
+      sourceImageId: editRes.json.data.image.id,
+      prompt: '微微眨眼，长发轻柔晃动',
+      width: 512,
+      height: 512,
+      frames: 49,
+      steps: 16,
+      seed: 3003,
+    })
+    assert.equal(i2vRes.statusCode, 201)
+    assert.equal(uploadCalls, 2)
+    assert.equal(i2vRes.json.data.video.mediaKind, 'video')
+    assert.equal(i2vRes.json.data.video.workflowMode, 'wan2.2-ti2v-5b')
+    assert.equal(i2vRes.json.data.video.sourceImageId, editRes.json.data.image.id)
+    const i2vGraph = capturedGraphs[2].graph
+    assert.equal(i2vGraph['1'].inputs.unet_name, 'wan2.2_ti2v_5B_fp16.safetensors')
+    assert.equal(i2vGraph['1'].inputs.weight_dtype, 'fp8_e4m3fn')
+    assert.equal(i2vGraph['5'].inputs.image, 'uploaded_2.png')
+    assert.deepEqual(i2vGraph['8'].inputs.start_image, ['5', 0])
+
+    // 4. Wan 2.2 TI2V-5B Text-to-Video (T2V, no LoadImage)
+    const t2vRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/comfyui/video', {
+      sessionId: 'sess-media',
+      prompt: '雨夜奇幻酒馆门廊灯火摇曳',
+      frames: 33,
+      steps: 12,
+    })
+    assert.equal(t2vRes.statusCode, 201)
+    assert.equal(uploadCalls, 2)
+    const t2vGraph = capturedGraphs[3].graph
+    assert.equal(t2vGraph['5'], undefined)
+    assert.equal(t2vGraph['8'].inputs.start_image, undefined)
+    assert.equal(t2vGraph['8'].inputs.length, 33)
+
+    // 5. Same-origin MP4 proxy supports Range requests (206 Partial Content)
+    const vidUrl = i2vRes.json.data.video.url
+    const rangeChunks = []
+    let rangeStatus = 0
+    const rangeHeaders = {}
+    const rangeReq = new EventEmitter()
+    rangeReq.method = 'GET'
+    rangeReq.url = vidUrl
+    rangeReq.headers = { range: 'bytes=0-15' }
+    await host.requestHandler(rangeReq, {
+      writeHead(code, hdrs) {
+        rangeStatus = code
+        Object.assign(rangeHeaders, hdrs)
+      },
+      end(chunk) {
+        if (chunk) rangeChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      },
+    })
+    assert.equal(rangeStatus, 206)
+    assert.equal(rangeHeaders['Content-Type'], 'video/mp4')
+    assert.equal(rangeHeaders['Accept-Ranges'], 'bytes')
+    assert.equal(rangeHeaders['Content-Range'], `bytes 0-15/${fakeMp4.length}`)
+    assert.deepEqual(Buffer.concat(rangeChunks), fakeMp4.subarray(0, 16))
+
+    host.dispose()
+  } finally {
+    if (comfyServer) comfyServer.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.3.0 compatibility: chat preset non-tavern, section-tracked system nodes, v4 skill-catalog filter, complete-section warning', async () => {
+  const home = makeTmpHome()
+  try {
+    const mock = makeMockCtx({
+      presetBySession: {
+        'sess-chat-mode': 'chat',
+        'sess-chat-prefixed': 'preset-chat',
+      },
+    })
+    const host = createTavernHost(mock.ctx, { dshHome: home })
+
+    // 1. DSH 0.3.0 built-in `chat` / `preset-chat` presets stay isolated (disabled by default)
+    const chatRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-chat-mode')
+    assert.equal(chatRes.statusCode, 200)
+    assert.equal(chatRes.json.data.binding.enabled, false)
+
+    const chatRes2 = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/sess-chat-prefixed')
+    assert.equal(chatRes2.statusCode, 200)
+    assert.equal(chatRes2.json.data.binding.enabled, false)
+
+    // 2. DSH 0.3.0 incremental section-tracked system/message nodes (>=2) do NOT trigger false startsRequestSeries rebaseline
+    const card = host.libraryStore.createCard({
+      name: 'Aria',
+      description: 'Test character {{lastUserMessage}}',
+    })
+    const savedBinding = host.sessionStore.saveBinding('sess-030-inc', {
+      enabled: true,
+      cardId: card.id,
+    })
+    const afterBindingTime = (savedBinding.updatedAt || Date.now()) + 1000
+
+    const sectionTrackedSession = {
+      id: 'sess-030-inc',
+      events: [
+        {
+          type: 'system/message',
+          seq: 1,
+          time: afterBindingTime,
+          data: {
+            message: {
+              role: 'system',
+              source: { kind: 'system-prompt', sections: [{ name: 'tavern:core', state: 'active', contentIndex: 0 }] },
+              content: [{ type: 'text', text: 'Initial system prompt' }],
+            },
+          },
+        },
+        {
+          type: 'system/message',
+          seq: 5,
+          time: afterBindingTime + 1000,
+          data: {
+            message: {
+              role: 'system',
+              source: { kind: 'system-prompt', sections: [{ name: 'tavern:core', state: 'active', contentIndex: 0 }] },
+              content: [{ type: 'text', text: 'Incremental section update' }],
+            },
+          },
+        },
+      ],
+      deriveMessages() {
+        return [
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: '真正的玩家发言' }],
+          },
+          {
+            role: 'user',
+            source: { kind: 'skill-catalog', form: 'catalog' },
+            content: [{ type: 'text', text: '<system-reminder><available_skills>noise</available_skills></system-reminder>' }],
+          },
+          {
+            role: 'user',
+            source: { kind: 'agent-instructions' },
+            content: [{ type: 'text', text: 'AGENTS.md coding rules' }],
+          },
+        ]
+      },
+    }
+
+    // Run pre-step listener chain (first listener checks rebaseline stamp)
+    assert.ok(mock.preStepListeners.length >= 1)
+    const rebaselineListener = mock.preStepListeners[0]
+    const decision = await rebaselineListener(
+      { agent: { session: sectionTrackedSession }, messages: [] },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(decision.kind, 'enter')
+    assert.notEqual(decision.startsRequestSeries, true)
+
+    // 3. v4 skill-catalog & agent-instructions are excluded from live deriveMessages (lastUserMessage stays clean)
+    const coreSec = mock.sections.find((s) => s.name === 'tavern:core')
+    assert.ok(coreSec)
+    const promptText = coreSec.text({ agent: { session: sectionTrackedSession } })
+    assert.ok(promptText.includes('真正的玩家发言'))
+    assert.ok(!promptText.includes('available_skills'))
+    assert.ok(!promptText.includes('AGENTS.md coding rules'))
+
+    // 4. system-prompt/assemble logs clear warning when a complete=true preset section collides with Tavern in standard mode
+    host.libraryStore.updateConfig({ experimentalRequestRewrite: false })
+    assert.ok(mock.assembleListeners.length >= 1)
+    const assembleListener = mock.assembleListeners[0]
+    await assembleListener(
+      {
+        sections: [
+          { name: 'deployment:persona-prefix', order: 0, text: '该助手为DeepSeek', complete: true },
+          { name: 'tavern:core', order: 100, text: 'Aria prompt' },
+        ],
+        contexts: [],
+      },
+      { agent: { session: sectionTrackedSession } },
+      async () => ({
+        sections: [
+          { name: 'deployment:persona-prefix', order: 0, text: '该助手为DeepSeek', complete: true },
+          { name: 'tavern:core', order: 100, text: 'Aria prompt' },
+        ],
+        contexts: [],
+      }),
+    )
+    const logContent = fs.readFileSync(host.paths.pluginLogFile, 'utf8')
+    assert.ok(logContent.includes('complete=true'))
+    assert.ok(logContent.includes('deployment:persona-prefix'))
+
+    // 5. v4 session log reader also skips skill-catalog & agent-instructions user/message events
+    const v4Dir = path.join(home, 'sessions', 'proj-v4', 'sess-v4-disk')
+    fs.mkdirSync(v4Dir, { recursive: true })
+    const v4Lines = [
+      JSON.stringify({ type: 'session', version: 4, id: 'sess-v4-disk', agentPreset: 'standard' }),
+      JSON.stringify({
+        type: 'user/message',
+        seq: 1,
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '磁盘真实玩家消息' }] },
+      }),
+      JSON.stringify({
+        type: 'user/message',
+        seq: 2,
+        data: { role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: '<available_skills>skip-me</available_skills>' }] },
+      }),
+      JSON.stringify({
+        type: 'user/message',
+        seq: 3,
+        data: { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'skip-agents-md' }] },
+      }),
+    ].join('\n')
+    fs.writeFileSync(path.join(v4Dir, 'session.v4.jsonl'), v4Lines, 'utf8')
+    host.sessionStore.saveBinding('sess-v4-disk', { enabled: true, cardId: card.id })
+    const diskPrompt = coreSec.text({ sessionId: 'sess-v4-disk' })
+    assert.ok(diskPrompt.includes('磁盘真实玩家消息'))
+    assert.ok(!diskPrompt.includes('skip-me'))
+    assert.ok(!diskPrompt.includes('skip-agents-md'))
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

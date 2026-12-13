@@ -7,6 +7,12 @@
  */
 
 import type { ComfyUiConfig } from './types'
+import {
+  QWEN_IMAGE_21_TURBO_SIGMAS,
+  buildQwenImage21StandardWorkflow,
+  clampImageDimension,
+  normalizeSeed,
+} from './comfyui-media-workflows'
 
 export const DEFAULT_COMFYUI_CONFIG: ComfyUiConfig = {
   enabled: false,
@@ -14,6 +20,9 @@ export const DEFAULT_COMFYUI_CONFIG: ComfyUiConfig = {
   workflowMode: 'qwen-image-2.1-turbo',
   customWorkflowJson: '',
   unetName: 'qwen_image_2.1_turbo_int8_convrot.safetensors',
+  standardUnetName: 'qwen_image_2.1_int8_convrot.safetensors',
+  standardSteps: 25,
+  editResolution: 768,
   clipName: 'qwen3vl_8b_int8_convrot.safetensors',
   vaeName: 'qwen_image_2.1_vae_bf16.safetensors',
   width: 1024,
@@ -24,10 +33,16 @@ export const DEFAULT_COMFYUI_CONFIG: ComfyUiConfig = {
   useLlmPromptRefine: false,
   showMessageButton: true,
   timeoutSec: 120,
+  videoUnetName: 'wan2.2_ti2v_5B_fp16.safetensors',
+  videoClipName: 'umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+  videoVaeName: 'wan2.2_vae.safetensors',
+  videoWeightDtype: 'fp8_e4m3fn',
+  videoWidth: 512,
+  videoHeight: 512,
+  videoFrames: 49,
+  videoSteps: 16,
+  videoFps: 24,
 }
-
-export const QWEN_IMAGE_21_TURBO_SIGMAS =
-  '1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0'
 
 export interface ComfyUiWorkflowParams {
   prompt: string
@@ -35,22 +50,9 @@ export interface ComfyUiWorkflowParams {
   width: number
   height: number
   seed: number
+  steps?: number
+  workflowMode?: ComfyUiConfig['workflowMode']
   filenamePrefix?: string
-}
-
-export function clampImageDimension(value: unknown, fallback = 1024): number {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return fallback
-  const clamped = Math.max(512, Math.min(2048, Math.round(n / 64) * 64))
-  return clamped
-}
-
-export function normalizeSeed(value: unknown): number {
-  const n = Number(value)
-  if (Number.isFinite(n) && n >= 0) {
-    return Math.floor(n) % 2147483647
-  }
-  return Math.floor(Math.random() * 2147483646) + 1
 }
 
 /**
@@ -280,7 +282,9 @@ export function buildComfyUiWorkflow(
   const height = clampImageDimension(params.height, config.height || 1024)
   const seed = normalizeSeed(params.seed)
 
-  if (config.workflowMode === 'custom' && config.customWorkflowJson.trim()) {
+  const effectiveMode = params.workflowMode ?? config.workflowMode
+
+  if (effectiveMode === 'custom' && config.customWorkflowJson.trim()) {
     let parsed: unknown
     try {
       parsed = JSON.parse(config.customWorkflowJson.replace(/^\uFEFF/, ''))
@@ -313,6 +317,15 @@ export function buildComfyUiWorkflow(
       })
     }
     return replaced
+  }
+
+  if (effectiveMode === 'qwen-image-2.1-standard') {
+    return buildQwenImage21StandardWorkflow(config, {
+      ...params,
+      width,
+      height,
+      seed,
+    })
   }
 
   return buildQwenImage21TurboWorkflow(config, {

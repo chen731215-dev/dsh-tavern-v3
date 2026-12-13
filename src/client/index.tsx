@@ -3,10 +3,12 @@
  * Registers 5 native DSH 0.2.2-rc.5 surfaces and 1 rAF-coalesced message observer.
  */
 
-import { Component, type ComponentType, type ReactNode } from 'react'
+import { Component, useState, type ComponentType, type ReactNode } from 'react'
+import { api } from './api'
 import { IconTavern } from './components/Icons'
 import { ToastHost } from './components/ui'
 import { startTavernObserver } from './renderer/observer'
+import { GalleryMediaPreviewModal } from './session/GalleryMediaPreviewModal'
 import { HeroLauncher } from './session/HeroLauncher'
 import { IllustrationStudioModal } from './session/IllustrationStudioModal'
 import { RightSidebarTab } from './session/RightSidebarTab'
@@ -62,6 +64,9 @@ const TavernGuideIcon = ({ size = 20 }: { size?: number }) => <IconTavern size={
 
 function TavernRootOverlay() {
   const store = useTavernStore()
+  const [rerolling, setRerolling] = useState(false)
+  const preview = store.mediaPreview
+
   return (
     <>
       {store.bindingModalSessionId && (
@@ -74,6 +79,57 @@ function TavernRootOverlay() {
         <IllustrationStudioModal
           request={store.illustrateStudio}
           onClose={() => tavernStore.closeIllustrateStudio()}
+        />
+      )}
+      {preview && (
+        <GalleryMediaPreviewModal
+          sessionId={preview.sessionId}
+          item={preview.item}
+          initialPanel={preview.initialPanel ?? 'none'}
+          comfy={store.bootstrap?.config.comfyui}
+          busy={rerolling}
+          onClose={() => tavernStore.closeMediaPreview()}
+          onSelectItem={(next) =>
+            tavernStore.openMediaPreview({
+              sessionId: preview.sessionId,
+              item: next,
+              initialPanel: 'none',
+            })
+          }
+          onDelete={async (item) => {
+            try {
+              const res = await api.deleteSessionGalleryImage(preview.sessionId, item.id)
+              tavernStore.setGalleryImages(preview.sessionId, res.images)
+              tavernStore.closeMediaPreview()
+              tavernStore.toast('已删除', 'ok')
+            } catch (err) {
+              tavernStore.toast(err instanceof Error ? err.message : '删除失败', 'err')
+            }
+          }}
+          onReroll={(item) => {
+            setRerolling(true)
+            void api
+              .generateComfyUiImage({
+                sessionId: preview.sessionId,
+                prompt: item.messageSnippet || item.prompt,
+                messageSig: item.messageSig,
+                width: item.width,
+                height: item.height,
+              })
+              .then((res) => {
+                tavernStore.prependGalleryImage(preview.sessionId, res.image)
+                tavernStore.openMediaPreview({
+                  sessionId: preview.sessionId,
+                  item: res.image,
+                  initialPanel: 'none',
+                })
+                tavernStore.toast(`重画完成（耗时 ${(res.elapsedMs / 1000).toFixed(1)}s）`, 'ok')
+              })
+              .catch((err) => {
+                tavernStore.toast(err instanceof Error ? err.message : '重画失败', 'err')
+              })
+              .finally(() => setRerolling(false))
+          }}
         />
       )}
       <ToastHost toasts={store.toasts} onDismiss={(id) => tavernStore.dismissToast(id)} />

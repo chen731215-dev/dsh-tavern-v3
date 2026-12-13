@@ -19,6 +19,10 @@ import { handleSystemRoute } from './routes/system-routes'
 
 export { type RouteDeps } from './routes/http-utils'
 
+/** Long-running inference/media endpoints where >2s response time is normal and expected. */
+const LONG_RUNNING_MUTATION_RE =
+  /^\/api\/tavern\/(?:comfyui\/(?:generate|edit|video|storyboard)|sessions\/[^/]+\/summarize)\/?$/
+
 /**
  * Create the standalone Node HTTP request handler for `/api/tavern/*`.
  * Exported separately so unit/integration tests can invoke it directly.
@@ -58,7 +62,7 @@ export function createTavernRequestHandler(
       }
       if (handled) {
         const elapsed = Date.now() - startedAt
-        if (elapsed >= 2000 && method !== 'GET') {
+        if (elapsed >= 2000 && method !== 'GET' && !LONG_RUNNING_MUTATION_RE.test(rawPath)) {
           appendPluginLog(
             paths,
             'WARN',

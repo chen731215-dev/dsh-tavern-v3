@@ -189,6 +189,8 @@ export async function generateComfyUiImage(
   params: {
     prompt: string
     negativePrompt: string
+    workflowMode?: ComfyUiConfig['workflowMode']
+    steps?: number
     width?: number
     height?: number
     seed?: number
@@ -201,11 +203,16 @@ export async function generateComfyUiImage(
   const width = clampImageDimension(params.width ?? config.width, config.width || 1024)
   const height = clampImageDimension(params.height ?? config.height, config.height || 1024)
   const seed = normalizeSeed(params.seed)
-  const timeoutMs = Math.max(15_000, Math.min(600_000, (config.timeoutSec || 120) * 1000))
+  const effectiveMode = params.workflowMode ?? config.workflowMode
+  const baseTimeoutMs = Math.max(15_000, Math.min(600_000, (config.timeoutSec || 120) * 1000))
+  const timeoutMs =
+    effectiveMode === 'qwen-image-2.1-standard' ? Math.max(baseTimeoutMs, 240_000) : baseTimeoutMs
 
   const workflow = buildComfyUiWorkflow(config, {
     prompt: params.prompt,
     negativePrompt: params.negativePrompt,
+    workflowMode: effectiveMode,
+    steps: params.steps,
     width,
     height,
     seed,

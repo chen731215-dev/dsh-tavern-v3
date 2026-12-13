@@ -315,6 +315,10 @@ export interface ComfyUiGenerateRequest {
   messageSig?: string
   /** Optional negative prompt override */
   negativePrompt?: string
+  /** Optional workflow mode override ('qwen-image-2.1-turbo' | 'qwen-image-2.1-standard' | 'custom') */
+  workflowMode?: ComfyUiWorkflowMode
+  /** Optional sampling steps override (used by qwen-image-2.1-standard) */
+  steps?: number
   /** Optional dimensions override */
   width?: number
   height?: number
@@ -328,6 +332,45 @@ export interface ComfyUiGenerateResponse {
   image: GalleryImageRecord
   elapsedMs: number
   refinedByLlm: boolean
+}
+
+export interface ComfyUiEditRequest {
+  sessionId: string
+  /** Existing gallery image ID in this session to edit */
+  sourceImageId: string
+  /** Natural-language Chinese/English edit instruction */
+  prompt: string
+  negativePrompt?: string
+  /** Reference image encoding resolution (0 = original size, default 768) */
+  resolution?: number
+  seed?: number
+}
+
+export interface ComfyUiEditResponse {
+  image: GalleryImageRecord
+  elapsedMs: number
+}
+
+export interface ComfyUiVideoRequest {
+  sessionId: string
+  /** Optional existing gallery image ID for Image-to-Video (omit for Text-to-Video) */
+  sourceImageId?: string
+  /** Motion / scene prompt (optional when messageText or source image is provided) */
+  prompt?: string
+  messageText?: string
+  messageSig?: string
+  negativePrompt?: string
+  width?: number
+  height?: number
+  frames?: number
+  steps?: number
+  fps?: number
+  seed?: number
+}
+
+export interface ComfyUiVideoResponse {
+  video: GalleryImageRecord
+  elapsedMs: number
 }
 
 export interface ComfyUiStoryboardRequest {

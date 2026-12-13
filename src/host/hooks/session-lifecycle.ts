@@ -102,7 +102,8 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
             if (
               sourceKind === 'runtime-context' ||
               sourceKind === 'time-context' ||
-              sourceKind === 'skill-catalog'
+              sourceKind === 'skill-catalog' ||
+              sourceKind === 'agent-instructions'
             ) {
               return
             }
@@ -143,7 +144,12 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
                   if (!isPlainObject(m)) continue
                   const src = isPlainObject(m.source) ? m.source : null
                   const sk = typeof src?.kind === 'string' ? src.kind : ''
-                  if (sk === 'runtime-context' || sk === 'time-context' || sk === 'skill-catalog') {
+                  if (
+                    sk === 'runtime-context' ||
+                    sk === 'time-context' ||
+                    sk === 'skill-catalog' ||
+                    sk === 'agent-instructions'
+                  ) {
                     continue
                   }
                   const txt = extractTextBlocks(m.content)
@@ -173,7 +179,7 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
                   (prevStamp === undefined &&
                     binding.updatedAt > 0 &&
                     binding.updatedAt > sysInfo.latestTime) ||
-                  (binding.enabled && sysInfo.nonEmpty >= 2))
+                  (binding.enabled && sysInfo.legacyNonEmpty >= 2))
               ) {
                 needsRebaseline = true
               }

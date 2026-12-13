@@ -51,14 +51,23 @@ export interface ResolvedSessionResources {
 
 const BUILTIN_NON_TAVERN_PRESETS = new Set([
   'standard',
+  'chat',
   'ptc',
   'minimal',
   'cordis',
   'default',
   'preset-standard',
+  'preset-chat',
   'preset-ptc',
   'preset-minimal',
   'preset-cordis',
+])
+
+const SKIPPED_LIVE_USER_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'time-context',
+  'skill-catalog',
+  'agent-instructions',
 ])
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -285,7 +294,7 @@ function readLiveMessagesFromSession(sessionObj: Record<string, unknown> | null)
       if (item.role !== 'user' && item.role !== 'assistant') continue
       if (item.role === 'user' && isPlainObject(item.source)) {
         const sk = typeof item.source.kind === 'string' ? item.source.kind : ''
-        if (sk === 'runtime-context' || sk === 'time-context') continue
+        if (SKIPPED_LIVE_USER_SOURCE_KINDS.has(sk)) continue
       }
       const text = extractTextBlocks(item.content)
       if (text) {

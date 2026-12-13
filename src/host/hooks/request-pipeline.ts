@@ -25,6 +25,7 @@ interface AssembledSectionLike {
   name?: unknown
   order?: unknown
   text?: unknown
+  complete?: unknown
   [key: string]: unknown
 }
 
@@ -47,6 +48,7 @@ function filterTavernAssembly(
   assembly: unknown,
   context: unknown,
   loggedOnce?: Set<string>,
+  warnedCompleteOnce?: Set<string>,
 ): unknown {
   if (!isPlainObject(assembly)) return assembly
   const config = libraryStore.getConfig()
@@ -68,15 +70,31 @@ function filterTavernAssembly(
   if (!Array.isArray(record.sections)) return assembly
 
   let changed = false
+  let blockingCompleteSection: string | null = null
   const sections = (record.sections as AssembledSectionLike[]).map((section) => {
     if (!isPlainObject(section)) return section
     const name = typeof section.name === 'string' ? section.name : ''
     if (!name) return section
     if (name.startsWith(TAVERN_SECTION_PREFIX)) return section
+    if (section.complete === true && !blockingCompleteSection) {
+      blockingCompleteSection = name
+    }
     if (typeof section.text === 'string' && section.text.length === 0) return section
     changed = true
     return { ...section, text: '' }
   })
+  if (
+    blockingCompleteSection &&
+    !config.experimentalRequestRewrite &&
+    (!warnedCompleteOnce || !warnedCompleteOnce.has(sessionId))
+  ) {
+    warnedCompleteOnce?.add(sessionId)
+    appendPluginLog(
+      paths,
+      'WARN',
+      `Tavern session ${sessionId} is using a DSH complete-prompt preset (section "${blockingCompleteSection}", complete=true, e.g. built-in "chat" mode); DSH 0.3.0 overwrites non-complete sections after assemble. Switch to the "standard" preset or enable experimentalRequestRewrite so Tavern prompts take effect.`,
+    )
+  }
   const hasContexts = Array.isArray(record.contexts) && record.contexts.length > 0
   if (hasContexts) changed = true
   if (!changed) return assembly
@@ -153,6 +171,7 @@ export function registerRequestPipelineHooks(ctx: unknown, deps: PromptHooksDeps
   const { paths, libraryStore, sessionStore } = deps
   const disposers: Array<() => void> = []
   const loggedIsolation = new Set<string>()
+  const warnedComplete = new Set<string>()
   const eventCtx = ctx as EventContextLike | null
   if (!eventCtx || typeof eventCtx.on !== 'function') return () => {}
 
@@ -173,6 +192,7 @@ export function registerRequestPipelineHooks(ctx: unknown, deps: PromptHooksDeps
               result,
               context,
               loggedIsolation,
+              warnedComplete,
             )
           } catch (err) {
             appendPluginLog(paths, 'WARN', 'system-prompt/assemble isolation failed', err)

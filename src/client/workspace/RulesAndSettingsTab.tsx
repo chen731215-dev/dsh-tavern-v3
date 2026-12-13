@@ -277,7 +277,7 @@ export function RulesAndSettingsTab() {
             { id: 'regex', label: '正则与宏', count: regexRules.length },
             { id: 'render', label: '渲染与安全' },
             { id: 'summary', label: '记忆总结模型' },
-            { id: 'comfyui', label: '本地生图' },
+            { id: 'comfyui', label: '生图与视频' },
             { id: 'integration', label: 'DSH 集成与迁移' },
           ]}
         />

@@ -34,6 +34,12 @@ export interface IllustrateStudioRequest {
   initialMode?: 'single' | 'batch' | 'grid4' | 'grid9'
 }
 
+export interface MediaPreviewRequest {
+  sessionId: string
+  item: GalleryImageRecord
+  initialPanel?: 'none' | 'edit' | 'video'
+}
+
 export interface TavernStoreState {
   bootstrap: BootstrapPayload | null
   loading: boolean
@@ -45,6 +51,7 @@ export interface TavernStoreState {
   activeSessionId: string | null
   bindingModalSessionId: string | null
   illustrateStudio: IllustrateStudioRequest | null
+  mediaPreview: MediaPreviewRequest | null
   workspaceTab: WorkspaceTabId
   rulesSubTab: RulesSubTabId
   toasts: ToastItem[]
@@ -68,6 +75,7 @@ class TavernStore {
     activeSessionId: null,
     bindingModalSessionId: null,
     illustrateStudio: null,
+    mediaPreview: null,
     workspaceTab: 'cards',
     rulesSubTab: 'regex',
     toasts: [],
@@ -149,6 +157,17 @@ class TavernStore {
   closeIllustrateStudio(): void {
     if (this.state.illustrateStudio !== null) {
       this.emit({ illustrateStudio: null })
+    }
+  }
+
+  openMediaPreview(req: MediaPreviewRequest): void {
+    if (!req.sessionId || !req.item) return
+    this.emit({ mediaPreview: req })
+  }
+
+  closeMediaPreview(): void {
+    if (this.state.mediaPreview !== null) {
+      this.emit({ mediaPreview: null })
     }
   }
 

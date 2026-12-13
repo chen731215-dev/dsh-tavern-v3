@@ -9,12 +9,16 @@ import type {
   CardImportRequest,
   CardImportResponse,
   CharacterCard,
+  ComfyUiEditRequest,
+  ComfyUiEditResponse,
   ComfyUiGenerateRequest,
   ComfyUiGenerateResponse,
   ComfyUiSaveCompositeRequest,
   ComfyUiStatusResponse,
   ComfyUiStoryboardRequest,
   ComfyUiStoryboardResponse,
+  ComfyUiVideoRequest,
+  ComfyUiVideoResponse,
   CompactMemoryRequest,
   CompactMemoryResponse,
   DshProviderInfo,
@@ -72,6 +76,7 @@ function formatHttpError(status: number, serverMsg?: string): string {
 const DEFAULT_TIMEOUT_MS = 18_000
 const LONG_TIMEOUT_MS = 65_000
 const IMAGE_GEN_TIMEOUT_MS = 300_000
+const VIDEO_GEN_TIMEOUT_MS = 600_000
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
@@ -80,13 +85,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.body !== undefined) {
     headers['Content-Type'] = 'application/json'
   }
-  const isImageGen = /\/comfyui\/generate\b/i.test(path)
+  const isVideoGen = /\/comfyui\/video\b/i.test(path)
+  const isImageGen = /\/comfyui\/(?:generate|edit)\b/i.test(path)
   const isLongOp = /\/(?:summarize|compact|import|migrate-legacy|comfyui\/(?:storyboard|save-composite))\b/i.test(path)
-  const timeoutMs = isImageGen
-    ? IMAGE_GEN_TIMEOUT_MS
-    : isLongOp
-      ? LONG_TIMEOUT_MS
-      : DEFAULT_TIMEOUT_MS
+  const timeoutMs = isVideoGen
+    ? VIDEO_GEN_TIMEOUT_MS
+    : isImageGen
+      ? IMAGE_GEN_TIMEOUT_MS
+      : isLongOp
+        ? LONG_TIMEOUT_MS
+        : DEFAULT_TIMEOUT_MS
   const controller = typeof AbortController === 'function' ? new AbortController() : null
   const timer =
     controller && !init?.signal
@@ -462,6 +470,18 @@ export const api = {
   },
   generateComfyUiImage(req: ComfyUiGenerateRequest): Promise<ComfyUiGenerateResponse> {
     return request<ComfyUiGenerateResponse>('/comfyui/generate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  editComfyUiImage(req: ComfyUiEditRequest): Promise<ComfyUiEditResponse> {
+    return request<ComfyUiEditResponse>('/comfyui/edit', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  generateComfyUiVideo(req: ComfyUiVideoRequest): Promise<ComfyUiVideoResponse> {
+    return request<ComfyUiVideoResponse>('/comfyui/video', {
       method: 'POST',
       body: JSON.stringify(req),
     })

@@ -3,11 +3,12 @@
  */
 
 import { useEffect, useState } from 'react'
-import type { ComfyUiConfig, GalleryImageRecord } from '../../core/types'
+import type { ComfyUiConfig, ComfyUiWorkflowMode, GalleryImageRecord } from '../../core/types'
 import { api } from '../api'
 import { IconExternal, IconPlay, IconRefresh, IconTrash } from '../components/Icons'
-import { Badge, Button, EmptyState, Field, Modal } from '../components/ui'
+import { Button, EmptyState, Field } from '../components/ui'
 import { tavernStore, useTavernStore } from '../store'
+import { GalleryMediaPreviewModal, isVideoGalleryItem } from './GalleryMediaPreviewModal'
 
 export interface SidebarGalleryPanelProps {
   sessionId: string
@@ -33,9 +34,19 @@ export function SidebarGalleryPanel({
 
   const [prompt, setPrompt] = useState('')
   const [sizeIdx, setSizeIdx] = useState(0)
+  const [qualityMode, setQualityMode] = useState<'turbo' | 'standard'>(
+    comfy?.workflowMode === 'qwen-image-2.1-standard' ? 'standard' : 'turbo',
+  )
   const [generating, setGenerating] = useState(false)
+  const [generatingVideo, setGeneratingVideo] = useState(false)
   const [loadingList, setLoadingList] = useState(false)
   const [preview, setPreview] = useState<GalleryImageRecord | null>(null)
+  const [previewPanel, setPreviewPanel] = useState<'none' | 'edit' | 'video'>('none')
+
+  const openPreview = (item: GalleryImageRecord, panel: 'none' | 'edit' | 'video' = 'none') => {
+    setPreview(item)
+    setPreviewPanel(panel)
+  }
 
   useEffect(() => {
     setLoadingList(true)
@@ -47,6 +58,13 @@ export function SidebarGalleryPanel({
     height: comfy?.height ?? 1024,
   }
 
+  const resolvedWorkflowMode: ComfyUiWorkflowMode =
+    comfy?.workflowMode === 'custom'
+      ? 'custom'
+      : qualityMode === 'standard'
+        ? 'qwen-image-2.1-standard'
+        : 'qwen-image-2.1-turbo'
+
   const runGenerate = async (mode: 'manual' | 'latest', customPrompt?: string) => {
     if (mode === 'manual' && !(customPrompt ?? prompt).trim()) {
       tavernStore.toast('请输入画面描述，或点击「按最新剧情生图」', 'err')
@@ -57,6 +75,7 @@ export function SidebarGalleryPanel({
       const res = await api.generateComfyUiImage({
         sessionId,
         prompt: mode === 'manual' ? (customPrompt ?? prompt).trim() : undefined,
+        workflowMode: resolvedWorkflowMode,
         width: selectedSize.width,
         height: selectedSize.height,
       })
@@ -66,6 +85,28 @@ export function SidebarGalleryPanel({
       tavernStore.toast(err instanceof Error ? err.message : 'ComfyUI 生图失败', 'err')
     } finally {
       setGenerating(false)
+    }
+  }
+
+  const runTextToVideo = async () => {
+    setGeneratingVideo(true)
+    try {
+      const res = await api.generateComfyUiVideo({
+        sessionId,
+        prompt: prompt.trim() || undefined,
+        width: comfy?.videoWidth ?? 512,
+        height: comfy?.videoHeight ?? 512,
+        frames: comfy?.videoFrames ?? 49,
+        steps: comfy?.videoSteps ?? 16,
+        fps: comfy?.videoFps ?? 24,
+      })
+      tavernStore.prependGalleryImage(sessionId, res.video)
+      setPreview(res.video)
+      tavernStore.toast(`视频已生成（耗时 ${(res.elapsedMs / 1000).toFixed(1)}s）`, 'ok')
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : 'ComfyUI 视频生成失败', 'err')
+    } finally {
+      setGeneratingVideo(false)
     }
   }
 
@@ -103,9 +144,27 @@ export function SidebarGalleryPanel({
       )}
 
       <div className="tv3-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="tv3-row-between">
-          <strong style={{ fontSize: 12.5 }}>本地 ComfyUI 生图</strong>
+        <div className="tv3-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+          <strong style={{ fontSize: 12.5 }}>本地 ComfyUI 生图 / 视频</strong>
           <div className="tv3-row" style={{ gap: 4 }}>
+            {comfy?.workflowMode !== 'custom' && (
+              <>
+                <Button
+                  variant={qualityMode === 'turbo' ? 'primary' : 'ghost'}
+                  size="sm"
+                  onClick={() => setQualityMode('turbo')}
+                >
+                  8步极速
+                </Button>
+                <Button
+                  variant={qualityMode === 'standard' ? 'primary' : 'ghost'}
+                  size="sm"
+                  onClick={() => setQualityMode('standard')}
+                >
+                  25步高精
+                </Button>
+              </>
+            )}
             {QUICK_SIZES.map((s, idx) => (
               <Button
                 key={s.label}
@@ -196,6 +255,15 @@ export function SidebarGalleryPanel({
             <span>九格漫画</span>
           </Button>
           <Button
+            variant="secondary"
+            size="sm"
+            loading={generatingVideo}
+            disabled={generating}
+            onClick={() => void runTextToVideo()}
+          >
+            <span>{generatingVideo ? '生成视频中…' : '文生视频'}</span>
+          </Button>
+          <Button
             variant="ghost"
             size="sm"
             onClick={() => tavernStore.openWorkspaceTab('rules', 'comfyui')}
@@ -231,89 +299,94 @@ export function SidebarGalleryPanel({
         />
       ) : (
         <div className="tv3-comfy-sidebar-grid">
-          {images.map((img) => (
-            <div key={img.id} className="tv3-comfy-thumb">
-              <img
-                src={img.url}
-                alt={img.messageSnippet || '剧情插图'}
-                loading="lazy"
-                className="tv3-comfy-thumb-img"
-                onClick={() => setPreview(img)}
-              />
-              <div className="tv3-comfy-thumb-foot">
-                <span className="tv3-comfy-thumb-meta">
-                  {img.width}×{img.height}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  aria-label="删除插图"
-                  onClick={() => void handleDelete(img)}
-                >
-                  <IconTrash size={12} />
-                </Button>
+          {images.map((img) => {
+            const isVid = isVideoGalleryItem(img)
+            return (
+              <div key={img.id} className="tv3-comfy-thumb">
+                <div className="tv3-comfy-thumb-wrap" onClick={() => openPreview(img, 'none')}>
+                  {isVid ? (
+                    <video
+                      src={img.url}
+                      muted
+                      preload="metadata"
+                      playsInline
+                      className="tv3-comfy-thumb-img"
+                    />
+                  ) : (
+                    <img
+                      src={img.url}
+                      alt={img.messageSnippet || '剧情插图'}
+                      loading="lazy"
+                      className="tv3-comfy-thumb-img"
+                    />
+                  )}
+                  {isVid && <span className="tv3-comfy-video-tag">视频</span>}
+                </div>
+                <div className="tv3-comfy-thumb-foot">
+                  <span className="tv3-comfy-thumb-meta">
+                    {img.width}×{img.height}
+                    {img.durationSec ? ` · ${img.durationSec.toFixed(1)}s` : ''}
+                  </span>
+                  <div className="tv3-row" style={{ gap: 2 }}>
+                    {!isVid && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          title="局部修图（修手修脚/改细节）"
+                          onClick={() => openPreview(img, 'edit')}
+                        >
+                          修图
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          title="Wan 2.2 图生视频"
+                          onClick={() => openPreview(img, 'video')}
+                        >
+                          转视频
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      aria-label="删除"
+                      onClick={() => void handleDelete(img)}
+                    >
+                      <IconTrash size={12} />
+                    </Button>
+                  </div>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
 
-      <Modal
-        open={Boolean(preview)}
-        title="插图详情预览"
-        subtitle={preview ? `${preview.width}×${preview.height} · Seed ${preview.seed}` : undefined}
-        size="lg"
-        onClose={() => setPreview(null)}
-        footer={
-          preview && (
-            <div className="tv3-row-between" style={{ width: '100%' }}>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={() => void handleDelete(preview)}
-              >
-                <IconTrash size={13} />
-                <span>删除</span>
-              </Button>
-              <div className="tv3-row" style={{ gap: 6 }}>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={generating}
-                  onClick={() => {
-                    const text = preview.messageSnippet || preview.prompt
-                    setPreview(null)
-                    void runGenerate('manual', text)
-                  }}
-                >
-                  <span>换种子重画</span>
-                </Button>
-                <Button variant="primary" size="sm" onClick={() => setPreview(null)}>
-                  关闭
-                </Button>
-              </div>
-            </div>
-          )
-        }
-      >
-        {preview && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <img src={preview.url} alt="插图大图" className="tv3-comfy-img" />
-            <div className="tv3-row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <Badge tone="brand">
-                {preview.width}×{preview.height}
-              </Badge>
-              <Badge>Seed {preview.seed}</Badge>
-            </div>
-            <Field label="使用提示词">
-              <div className="tv3-field-hint" style={{ whiteSpace: 'pre-wrap', userSelect: 'text' }}>
-                {preview.prompt}
-              </div>
-            </Field>
-          </div>
-        )}
-      </Modal>
+      <GalleryMediaPreviewModal
+        sessionId={sessionId}
+        item={preview}
+        initialPanel={previewPanel}
+        comfy={comfy}
+        busy={generating}
+        onClose={() => {
+          setPreview(null)
+          setPreviewPanel('none')
+        }}
+        onSelectItem={(next) => {
+          setPreview(next)
+          setPreviewPanel('none')
+        }}
+        onDelete={handleDelete}
+        onReroll={(item) => {
+          const text = item.messageSnippet || item.prompt
+          setPreview(null)
+          setPreviewPanel('none')
+          void runGenerate('manual', text)
+        }}
+      />
     </div>
   )
 }
