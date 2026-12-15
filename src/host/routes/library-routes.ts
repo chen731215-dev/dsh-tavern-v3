@@ -15,6 +15,7 @@ import {
   isPngBytes,
   type CardImportRequest,
   type CardImportResponse,
+  type CardImportUrlRequest,
   type CharacterCard,
   type PlayerPersona,
   type RegexRule,
@@ -25,6 +26,12 @@ import {
   type WorldbookMetaResponse,
   type WritingPreset,
 } from '../../core/index'
+import {
+  RemoteSizeLimitError,
+  RemoteUrlBlockedError,
+  fetchBufferWithSystemProxy,
+  isBlockedPrivateHost,
+} from '../../storage/index'
 import { resolveEffectiveBinding, resolveSessionResources } from '../session-resolver'
 import {
   HttpError,
@@ -39,6 +46,92 @@ import {
   validateIdParam,
   type RouteDeps,
 } from './http-utils'
+
+const MAX_REMOTE_CARD_BYTES = 35 * 1024 * 1024 // 35 MB remote PNG/JSON download cap
+
+async function handleCardImportFromUrl(
+  deps: RouteDeps,
+  body: CardImportUrlRequest,
+): Promise<CardImportResponse> {
+  const rawUrl = String(body.url || '').trim()
+  if (!rawUrl) {
+    throw new HttpError(400, '请输入角色卡下载链接（https://...）')
+  }
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(rawUrl)
+  } catch {
+    throw new HttpError(400, '角色卡链接格式无效，请粘贴完整的 https:// 链接')
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new HttpError(400, '仅支持 http:// 或 https:// 角色卡链接')
+  }
+  if (isBlockedPrivateHost(parsedUrl.hostname)) {
+    throw new HttpError(400, '不允许从本机或内网地址导入角色卡')
+  }
+
+  let fetched
+  try {
+    fetched = await fetchBufferWithSystemProxy(parsedUrl.toString(), {
+      maxBytes: MAX_REMOTE_CARD_BYTES,
+      timeoutMs: 35_000,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) dsh-tavern',
+      accept: 'image/png,application/json,*/*;q=0.8',
+    })
+  } catch (err) {
+    if (err instanceof RemoteSizeLimitError) {
+      throw new HttpError(413, '远程角色卡文件超过 35 MB 上限')
+    }
+    if (err instanceof RemoteUrlBlockedError) {
+      throw new HttpError(400, err.message)
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new HttpError(502, `下载角色卡失败（请确认代理软件已开启或链接未过期，也可在浏览器另存 PNG 后拖入）：${msg}`)
+  }
+
+  if (fetched.status < 200 || fetched.status >= 300) {
+    throw new HttpError(
+      502,
+      fetched.status === 403 || fetched.status === 404 || fetched.status === 410
+        ? `远程角色卡链接已失效或无权访问（HTTP ${fetched.status}，Discord 链接具有时效性，请重新获取）`
+        : `下载角色卡失败（HTTP ${fetched.status}）`,
+    )
+  }
+
+  const contentType = fetched.contentType
+  const buf = fetched.buffer
+  if (buf.length === 0) {
+    throw new HttpError(400, '远程链接返回了空文件')
+  }
+
+  // Detect HTML error/login pages cleanly instead of throwing cryptic JSON parse errors
+  if (
+    !isPngBytes(buf) &&
+    (contentType.includes('text/html') || /^\s*<(?:!doctype|html)\b/i.test(buf.subarray(0, 256).toString('utf8')))
+  ) {
+    throw new HttpError(400, '该链接返回的是网页而非 PNG/JSON 角色卡（可能已过期或需要登录，请下载后拖入）')
+  }
+
+  let finalParsed = parsedUrl
+  try {
+    finalParsed = new URL(fetched.finalUrl)
+  } catch {
+    // keep initial parsedUrl
+  }
+  const pathTail = decodeURIComponent(finalParsed.pathname.split('/').filter(Boolean).pop() || '')
+  const fileName = /\.(?:png|json)$/i.test(pathTail)
+    ? pathTail
+    : isPngBytes(buf)
+      ? 'remote-card.png'
+      : 'remote-card.json'
+
+  return handleCardImport(deps, {
+    fileName,
+    fileBase64: buf.toString('base64'),
+    dryRun: body.dryRun,
+    importEmbeddedWorldbook: body.importEmbeddedWorldbook,
+  })
+}
 
 export function handleCardImport(deps: RouteDeps, body: CardImportRequest): CardImportResponse {
   const fileName = String(body.fileName || 'card').trim()
@@ -80,6 +173,13 @@ export function handleCardImport(deps: RouteDeps, body: CardImportRequest): Card
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : '无效的角色卡 JSON')
     }
+    if (
+      typeof body.avatarDataUrl === 'string' &&
+      /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(body.avatarDataUrl) &&
+      Buffer.byteLength(body.avatarDataUrl, 'utf8') <= MAX_AVATAR_BYTES * 2
+    ) {
+      avatarDataUrl = body.avatarDataUrl
+    }
   } else {
     throw new HttpError(400, '请提供 PNG Base64（fileBase64）或角色卡 JSON（jsonText）')
   }
@@ -119,14 +219,16 @@ async function handleEntityCrud<T>(
     update: (id: string, body: Partial<T>) => T | null
     remove: (id: string) => boolean
     validateCreate?: (body: Partial<T>) => void
+    maxBodyBytes?: number
   },
 ): Promise<boolean> {
+  const limit = opts.maxBodyBytes ?? MAX_BODY_DEFAULT
   if (segments.length === 1 && method === 'GET') {
     sendOk(res, opts.list())
     return true
   }
   if (segments.length === 1 && method === 'POST') {
-    const body = await readJsonBody<Partial<T>>(req, MAX_BODY_DEFAULT)
+    const body = await readJsonBody<Partial<T>>(req, limit)
     opts.validateCreate?.(body)
     sendOk(res, opts.create(body), 201)
     return true
@@ -134,7 +236,7 @@ async function handleEntityCrud<T>(
   if (segments.length === 2) {
     const id = validateIdParam(segments[1]!)
     if (method === 'PUT' || method === 'POST') {
-      const body = await readJsonBody<Partial<T>>(req, MAX_BODY_DEFAULT)
+      const body = await readJsonBody<Partial<T>>(req, limit)
       const updated = opts.update(id, body)
       if (!updated) throw new HttpError(404, `${opts.label}不存在：${id}`)
       sendOk(res, updated)
@@ -168,6 +270,12 @@ export async function handleLibraryRoute(
       sendOk(res, result, result.saved ? 201 : 200)
       return true
     }
+    if (segments.length === 2 && segments[1] === 'import-url' && method === 'POST') {
+      const body = await readJsonBody<CardImportUrlRequest>(req, MAX_BODY_DEFAULT)
+      const result = await handleCardImportFromUrl(deps, body)
+      sendOk(res, result, result.saved ? 201 : 200)
+      return true
+    }
     if (segments.length === 3 && segments[2] === 'export' && method === 'GET') {
       const id = validateIdParam(segments[1]!)
       const card = libraryStore.getCard(id)
@@ -182,6 +290,7 @@ export async function handleLibraryRoute(
     }
     return handleEntityCrud<CharacterCard>(method, segments, req, res, {
       label: '角色卡',
+      maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listCards(),
       create: (b) => libraryStore.createCard(b),
       update: (id, b) => libraryStore.updateCard(id, b),
@@ -253,6 +362,7 @@ export async function handleLibraryRoute(
     }
     return handleEntityCrud<Worldbook>(method, segments, req, res, {
       label: '世界书',
+      maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listWorldbooks(),
       create: (b) => libraryStore.createWorldbook(b),
       update: (id, b) => libraryStore.updateWorldbook(id, b),
@@ -271,6 +381,7 @@ export async function handleLibraryRoute(
     }
     return handleEntityCrud<WritingPreset>(method, segments, req, res, {
       label: '写作预设',
+      maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listPresets(),
       create: (b) => libraryStore.createPreset(b),
       update: (id, b) => libraryStore.updatePreset(id, b),

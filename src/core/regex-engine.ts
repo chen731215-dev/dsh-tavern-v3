@@ -271,28 +271,71 @@ export function applyRegexRules(
     let matched = false
     const ruleArtifacts: RenderedRegexArtifact[] = []
     const ruleHidden: HiddenRegexMatch[] = []
-    const next = text.replace(re, (...args: unknown[]) => {
-      matched = true
-      const fullMatch = String(args[0] ?? '')
-      const lastArg = args[args.length - 1]
-      const hasNamed = lastArg !== null && typeof lastArg === 'object'
-      const captureEnd = hasNamed ? args.length - 3 : args.length - 2
-      const captures: (string | undefined)[] = []
-      for (let i = 1; i < captureEnd; i++) {
-        const cap = args[i]
-        captures.push(typeof cap === 'string' ? cap : undefined)
-      }
-      const named = hasNamed ? (lastArg as Record<string, string | undefined>) : undefined
-      const rep = buildReplacement(
-        String(rule.replaceString ?? ''),
-        fullMatch,
-        captures,
-        named,
-        rule.trimStrings,
-        opts.macros,
-      )
+    const cascadedInsideDocMatches = new Set<string>()
 
+    const runReplace = (
+      source: string,
+      onMatch?: (fullMatch: string, rep: string) => void,
+    ): string => {
+      re.lastIndex = 0
+      return source.replace(re, (...args: unknown[]) => {
+        const fullMatch = String(args[0] ?? '')
+        const lastArg = args[args.length - 1]
+        const hasNamed = lastArg !== null && typeof lastArg === 'object'
+        const captureEnd = hasNamed ? args.length - 3 : args.length - 2
+        const captures: (string | undefined)[] = []
+        for (let i = 1; i < captureEnd; i++) {
+          const cap = args[i]
+          captures.push(typeof cap === 'string' ? cap : undefined)
+        }
+        const named = hasNamed ? (lastArg as Record<string, string | undefined>) : undefined
+        const rep = buildReplacement(
+          String(rule.replaceString ?? ''),
+          fullMatch,
+          captures,
+          named,
+          rule.trimStrings,
+          opts.macros,
+        )
+        onMatch?.(fullMatch, rep)
+        return rep
+      })
+    }
+
+    // Cascade subsequent display rules (e.g. <video> / <img> CG replacers) into previously
+    // captured document/fragment HTML artifacts (e.g. story-wrapper reader templates) so embedded
+    // media tags inside the rendered document get transformed identically to SillyTavern!
+    let updatedExistingArtifact = false
+    if (opts.mode === 'display' && renderedArtifacts.length > 0) {
+      for (const existingArt of renderedArtifacts) {
+        if (existingArt.dialect !== 'document' && existingArt.dialect !== 'fragment') continue
+        const prevHtml = existingArt.html
+        const nextHtml = runReplace(prevHtml, (fullMatch, rep) => {
+          if (rep !== fullMatch) {
+            cascadedInsideDocMatches.add(fullMatch)
+          }
+        })
+        if (nextHtml !== prevHtml) {
+          existingArt.html = nextHtml
+          seenArtifactHtml.delete(prevHtml)
+          seenArtifactHtml.add(nextHtml)
+          if (statusBarHtml === prevHtml) {
+            statusBarHtml = nextHtml
+          }
+          matched = true
+          updatedExistingArtifact = true
+        }
+      }
+    }
+
+    const next = runReplace(text, (fullMatch, rep) => {
+      matched = true
       if (fullMatch.trim().length > 0 && rep !== fullMatch) {
+        if (cascadedInsideDocMatches.has(fullMatch)) {
+          // Already transformed inside an earlier document/fragment artifact; avoid emitting
+          // a duplicate detached media/fragment block at the bottom of the message.
+          return
+        }
         const dialect = detectHtmlDialect(rep)
         if (dialect !== 'text') {
           const unwrapped = unwrapHtmlFence(rep)
@@ -309,11 +352,9 @@ export function applyRegexRules(
           ruleHidden.push({ ruleId: rule.id, matchedText: fullMatch })
         }
       }
-
-      return rep
     })
 
-    if (matched && next !== text) {
+    if (matched && (next !== text || updatedExistingArtifact)) {
       text = next
       appliedCount++
       appliedIds.push(rule.id)
@@ -430,9 +471,71 @@ export function parseSafeMediaElements(html: string): SafeMediaElement[] {
       }
     }
 
+    // Fallback: extract `<source src="https://...">` inside `<video>...</video>` / `<audio>...</audio>`
+    if (!src && (tag === 'video' || tag === 'audio')) {
+      const afterOpen = html.slice(m.index + m[0].length)
+      const closeRe = new RegExp(`<\\/${tag}\\s*>`, 'i')
+      const closeMatch = closeRe.exec(afterOpen)
+      const inner = closeMatch ? afterOpen.slice(0, closeMatch.index) : afterOpen.slice(0, 600)
+      const srcMatch = /<source\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(inner)
+      if (srcMatch) {
+        src = (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '').trim()
+      }
+    }
+
     if (src && ALLOWED_MEDIA_PROTOCOLS.test(src)) {
       out.push({ tag, src, attrs })
     }
   }
   return out
+}
+
+export interface InteractiveGreetingResult {
+  html: string
+  title: string
+  ruleName?: string
+}
+
+/**
+ * Detect whether a card's greeting (`firstMessage` / `alternateGreetings[i]`) expands
+ * into an interactive HTML startup homepage / character-creation form (e.g. `【主页】`
+ * or direct `<!doctype html>` cards).
+ */
+export function resolveInteractiveGreeting(
+  rawGreeting: string,
+  rules: RegexRule[],
+  macros?: MacroContext,
+): InteractiveGreetingResult | null {
+  const raw = String(rawGreeting || '').trim()
+  if (!raw) return null
+
+  const tryRules = (placement: 1 | 2): InteractiveGreetingResult | null => {
+    if (!Array.isArray(rules) || rules.length === 0) return null
+    const res = applyRegexRules(raw, rules, { placement, mode: 'display', depth: 0, macros })
+    const docArt = res.renderedArtifacts.find((a) => a.dialect === 'document' || a.dialect === 'fragment')
+    if (docArt) {
+      return {
+        html: docArt.html,
+        title: docArt.ruleName || '开局交互主页',
+        ruleName: docArt.ruleName,
+      }
+    }
+    return null
+  }
+
+  const fromAiRule = tryRules(2)
+  if (fromAiRule) return fromAiRule
+
+  const fromUserRule = tryRules(1)
+  if (fromUserRule) return fromUserRule
+
+  const directDoc = extractHtmlDocument(raw)
+  if (directDoc) {
+    const dialect = detectHtmlDialect(directDoc)
+    if (dialect === 'document' || dialect === 'fragment') {
+      return { html: directDoc, title: '开局交互主页' }
+    }
+  }
+
+  return null
 }

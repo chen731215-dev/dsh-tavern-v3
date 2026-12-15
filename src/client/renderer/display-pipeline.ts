@@ -24,6 +24,7 @@ import {
 import { extractSemanticTags, type SemanticTagExtraction } from '../../core/semantic-tags'
 import { extractInteractiveOptions, parseStatusFallback } from '../../core/status-fallback'
 import { api } from '../api'
+import { clientExtensionRuntime, runExtensionMessageHooks } from '../extension-bridge'
 import { tavernStore } from '../store'
 import {
   NON_REPLY_SELECTOR,
@@ -155,6 +156,7 @@ export function decorateMessageElement(
     enableFallback ? '1' : '0',
     enableRegex ? '1' : '0',
     enableComfyBtn ? '1' : '0',
+    clientExtensionRuntime.getExtensionSignaturePart(),
     depthKey,
     rulesSig,
     String(rawText.length),
@@ -210,9 +212,28 @@ export function decorateMessageElement(
   }
 
   // 2. Unified ST regex pass (display mode, placement 2, depth-aware)
+  // Keep `minDepth` strictly respected, but relax `maxDepth: 0` on non-status-bar media & story-wrapper
+  // display rules so Turn 1's videos/CG/story beautifier do NOT vanish the instant Turn 2 arrives.
+  const displayRules = detail.activeRegexRules.map((r) => {
+    if (r.disabled || r.promptOnly || r.maxDepth !== 0) return r
+    const sigText = `${r.name || ''}\n${r.findRegex || ''}`
+    if (/StatusPlaceHolderImpl|状态栏/i.test(sigText)) return r
+    const dialect = detectHtmlDialect(r.replaceString || '')
+    if (dialect === 'media') {
+      return { ...r, maxDepth: undefined }
+    }
+    if (
+      /<(?:content|TXT|正文|response|gametext|geme|maincontent|now_plot)\b/i.test(r.findRegex || '') ||
+      /正文美化|阅读器/.test(r.name || '')
+    ) {
+      return { ...r, maxDepth: 10 }
+    }
+    return r
+  })
+
   const applied =
-    enableRegex && detail.activeRegexRules.length > 0
-      ? applyRegexRules(rawText, detail.activeRegexRules, {
+    enableRegex && displayRules.length > 0
+      ? applyRegexRules(rawText, displayRules, {
           placement: 2,
           mode: 'display',
           depth,
@@ -227,8 +248,11 @@ export function decorateMessageElement(
   const renderArtifact = (art: RenderedRegexArtifact): boolean => {
     const targetSlot = art.position === 'top' ? topSlot : bottomSlot
     if ((art.dialect === 'document' || art.dialect === 'fragment') && enableSandbox) {
-      // 所有内嵌 HUD 一律可折叠、默认收起（带记忆），避免挡住其他插件内容；
-      // 用户展开过一次后，同一会话同一标题的 HUD 记住展开状态。
+      // 状态栏类内嵌 HUD 默认收起（带记忆），避免挡住正文和其他插件；
+      // 替换正文的阅读器/主页类卡片（如“正文美化”“主页”）默认展开，避免正文被折叠后一片空白。
+      const isStoryWrapper =
+        /<(?:content|TXT|正文|response|gametext|geme|maincontent|now_plot)\b/i.test(art.matchedText) ||
+        /正文美化|主页|开场/.test(art.ruleName || '')
       const disposeHud = mountHudInline(targetSlot, art.html, {
         title: `${charName} · ${art.ruleName || '界面'}`,
         sessionId: detail.sessionId,
@@ -237,7 +261,8 @@ export function decorateMessageElement(
         initialVars: detail.variables?.state ?? null,
         messageText: rawText,
         collapsible: true,
-        defaultOpen: false,
+        defaultOpen: isStoryWrapper,
+        allowAutoplay: depth === 0,
       })
       disposers.push(disposeHud)
       renderedAnyHud = true
@@ -276,6 +301,7 @@ export function decorateMessageElement(
           messageText: rawText,
           collapsible: true,
           defaultOpen: false,
+          allowAutoplay: depth === 0,
         })
         disposers.push(disposeHud)
         renderedAnyHud = true
@@ -420,6 +446,16 @@ export function decorateMessageElement(
     })
     disposers.push(disposeIllus)
   }
+
+  // 9. Client Extension message actions, DOM decorators & MESSAGE_RENDERED event
+  const disposeExtHooks = runExtensionMessageHooks(el, bottomSlot, {
+    sessionId: detail.sessionId,
+    messageText: rawText,
+    messageSig: `${detail.sessionId}:${msgHash}`,
+    element: el,
+    detail,
+  })
+  disposers.push(disposeExtHooks)
 
   const hasTop = topSlot.childElementCount > 0
   const hasBottom = bottomSlot.childElementCount > 0

@@ -8,6 +8,7 @@ import type {
   BootstrapPayload,
   CardImportRequest,
   CardImportResponse,
+  CardImportUrlRequest,
   CharacterCard,
   ComfyUiEditRequest,
   ComfyUiEditResponse,
@@ -59,6 +60,21 @@ import type {
   WorldbookMetaResponse,
   WritingPreset,
 } from '../core/api-contract'
+import type {
+  ExtAuxLlmRequest,
+  ExtAuxLlmResponse,
+  ExtCapabilitiesResponse,
+  ExtPromptInjectionUpsertRequest,
+  ExtSessionContextResponse,
+  ExtTableRecord,
+  ExtTableRow,
+  ExtTableSummary,
+  ExtVariablesPatchRequest,
+  ExtVariablesPatchResponse,
+  ExtWorldbookFullView,
+  PromptInjectionEntry,
+} from '../core/extension-contract'
+import type { StExtensionPublicView, UserScriptRecord } from '../core/st-compat'
 import type { MemoryItem } from '../core/types'
 
 const API_BASE = '/api/tavern'
@@ -74,7 +90,7 @@ function formatHttpError(status: number, serverMsg?: string): string {
 }
 
 const DEFAULT_TIMEOUT_MS = 18_000
-const LONG_TIMEOUT_MS = 65_000
+const LONG_TIMEOUT_MS = 90_000
 const IMAGE_GEN_TIMEOUT_MS = 300_000
 const VIDEO_GEN_TIMEOUT_MS = 600_000
 
@@ -87,7 +103,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const isVideoGen = /\/comfyui\/video\b/i.test(path)
   const isImageGen = /\/comfyui\/(?:generate|edit)\b/i.test(path)
-  const isLongOp = /\/(?:summarize|compact|import|migrate-legacy|comfyui\/(?:storyboard|save-composite))\b/i.test(path)
+  const isLongOp =
+    /\/(?:summarize|compact|import|migrate-legacy|aux-llm|st-extensions\/(?:install\/|[^/]+\/update)|comfyui\/(?:storyboard|save-composite))\b/i.test(
+      path,
+    )
   const timeoutMs = isVideoGen
     ? VIDEO_GEN_TIMEOUT_MS
     : isImageGen
@@ -201,6 +220,12 @@ export const api = {
   },
   importCard(req: CardImportRequest): Promise<CardImportResponse> {
     return request<CardImportResponse>('/cards/import', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  importCardFromUrl(req: CardImportUrlRequest): Promise<CardImportResponse> {
+    return request<CardImportResponse>('/cards/import-url', {
       method: 'POST',
       body: JSON.stringify(req),
     })
@@ -532,5 +557,302 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(req),
     })
+  },
+
+  // Extension Compatibility API (`/api/tavern/ext/*`)
+  getExtCapabilities(): Promise<ExtCapabilitiesResponse> {
+    return request<ExtCapabilitiesResponse>('/ext/capabilities')
+  },
+  getExtSessionContext(sid: string, maxMessages = 20): Promise<ExtSessionContextResponse> {
+    return request<ExtSessionContextResponse>(
+      `/ext/sessions/${enc(sid)}/context?maxMessages=${encodeURIComponent(String(maxMessages))}`,
+    )
+  },
+  listExtPrompts(sid: string): Promise<{ sessionId: string; injections: PromptInjectionEntry[] }> {
+    return request<{ sessionId: string; injections: PromptInjectionEntry[] }>(
+      `/ext/sessions/${enc(sid)}/prompts`,
+    )
+  },
+  upsertExtPrompt(
+    sid: string,
+    req: ExtPromptInjectionUpsertRequest,
+  ): Promise<{ sessionId: string; injections: PromptInjectionEntry[] }> {
+    return request<{ sessionId: string; injections: PromptInjectionEntry[] }>(
+      `/ext/sessions/${enc(sid)}/prompts`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+    )
+  },
+  deleteExtPrompt(
+    sid: string,
+    key: string,
+  ): Promise<{ sessionId: string; injections: PromptInjectionEntry[] }> {
+    return request<{ sessionId: string; injections: PromptInjectionEntry[] }>(
+      `/ext/sessions/${enc(sid)}/prompts/${enc(key)}`,
+      { method: 'DELETE' },
+    )
+  },
+  clearExtPrompts(
+    sid: string,
+    namespace?: string,
+  ): Promise<{ sessionId: string; injections: PromptInjectionEntry[] }> {
+    const qs = namespace ? `?namespace=${enc(namespace)}` : ''
+    return request<{ sessionId: string; injections: PromptInjectionEntry[] }>(
+      `/ext/sessions/${enc(sid)}/prompts${qs}`,
+      { method: 'DELETE' },
+    )
+  },
+  patchExtVariables(sid: string, req: ExtVariablesPatchRequest): Promise<ExtVariablesPatchResponse> {
+    return request<ExtVariablesPatchResponse>(`/ext/sessions/${enc(sid)}/variables/patch`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  getExtSessionData(sid: string, namespace: string): Promise<{ sessionId: string; namespace: string; data: unknown }> {
+    return request<{ sessionId: string; namespace: string; data: unknown }>(
+      `/ext/sessions/${enc(sid)}/data/${enc(namespace)}`,
+    )
+  },
+  setExtSessionData(
+    sid: string,
+    namespace: string,
+    data: unknown,
+  ): Promise<{ sessionId: string; namespace: string; data: unknown }> {
+    return request<{ sessionId: string; namespace: string; data: unknown }>(
+      `/ext/sessions/${enc(sid)}/data/${enc(namespace)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ data }),
+      },
+    )
+  },
+  deleteExtSessionData(sid: string, namespace: string): Promise<{ sessionId: string; namespace: string; deleted: boolean }> {
+    return request<{ sessionId: string; namespace: string; deleted: boolean }>(
+      `/ext/sessions/${enc(sid)}/data/${enc(namespace)}`,
+      { method: 'DELETE' },
+    )
+  },
+  listExtGlobalNamespaces(): Promise<{ namespaces: string[] }> {
+    return request<{ namespaces: string[] }>('/ext/settings')
+  },
+  getExtGlobalSettings(namespace: string): Promise<{ namespace: string; data: unknown }> {
+    return request<{ namespace: string; data: unknown }>(`/ext/settings/${enc(namespace)}`)
+  },
+  setExtGlobalSettings(namespace: string, data: unknown): Promise<{ namespace: string; data: unknown }> {
+    return request<{ namespace: string; data: unknown }>(`/ext/settings/${enc(namespace)}`, {
+      method: 'POST',
+      body: JSON.stringify({ data }),
+    })
+  },
+  deleteExtGlobalSettings(namespace: string): Promise<{ namespace: string; deleted: boolean }> {
+    return request<{ namespace: string; deleted: boolean }>(`/ext/settings/${enc(namespace)}`, {
+      method: 'DELETE',
+    })
+  },
+  callExtAuxLlm(req: ExtAuxLlmRequest): Promise<ExtAuxLlmResponse> {
+    return request<ExtAuxLlmResponse>('/ext/aux-llm', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  listExtWorldbooks(opts?: { sessionId?: string; includeDisabled?: boolean }): Promise<{ worldbooks: ExtWorldbookFullView[] }> {
+    const params = new URLSearchParams()
+    if (opts?.sessionId) params.set('sessionId', opts.sessionId)
+    if (opts?.includeDisabled) params.set('includeDisabled', '1')
+    const qs = params.toString() ? `?${params.toString()}` : ''
+    return request<{ worldbooks: ExtWorldbookFullView[] }>(`/ext/worldbooks${qs}`)
+  },
+  getExtWorldbookEntries(bookId: string, includeDisabled = false): Promise<ExtWorldbookFullView> {
+    const qs = includeDisabled ? '?includeDisabled=1' : ''
+    return request<ExtWorldbookFullView>(`/ext/worldbooks/${enc(bookId)}/entries${qs}`)
+  },
+  listExtTables(sid: string): Promise<{ sessionId: string; tables: ExtTableSummary[] }> {
+    return request<{ sessionId: string; tables: ExtTableSummary[] }>(`/ext/sessions/${enc(sid)}/tables`)
+  },
+  getExtTable(sid: string, tableId: string): Promise<ExtTableRecord> {
+    return request<ExtTableRecord>(`/ext/sessions/${enc(sid)}/tables/${enc(tableId)}`)
+  },
+  upsertExtTableMeta(
+    sid: string,
+    tableId: string,
+    meta: { title?: string; columns?: string[] },
+  ): Promise<ExtTableRecord> {
+    return request<ExtTableRecord>(`/ext/sessions/${enc(sid)}/tables/${enc(tableId)}`, {
+      method: 'POST',
+      body: JSON.stringify(meta),
+    })
+  },
+  insertExtTableRow(
+    sid: string,
+    tableId: string,
+    data: Record<string, unknown>,
+    opts?: { rowId?: string; title?: string; columns?: string[] },
+  ): Promise<{ table: ExtTableRecord; row: ExtTableRow }> {
+    return request<{ table: ExtTableRecord; row: ExtTableRow }>(
+      `/ext/sessions/${enc(sid)}/tables/${enc(tableId)}/rows`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ data, ...opts }),
+      },
+    )
+  },
+  updateExtTableRow(
+    sid: string,
+    tableId: string,
+    rowId: string,
+    patch: Record<string, unknown>,
+    replace = false,
+  ): Promise<{ table: ExtTableRecord; row: ExtTableRow }> {
+    return request<{ table: ExtTableRecord; row: ExtTableRow }>(
+      `/ext/sessions/${enc(sid)}/tables/${enc(tableId)}/rows/${enc(rowId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ patch, replace }),
+      },
+    )
+  },
+  deleteExtTableRow(
+    sid: string,
+    tableId: string,
+    rowId: string,
+  ): Promise<{ table: ExtTableRecord; deleted: boolean }> {
+    return request<{ table: ExtTableRecord; deleted: boolean }>(
+      `/ext/sessions/${enc(sid)}/tables/${enc(tableId)}/rows/${enc(rowId)}`,
+      { method: 'DELETE' },
+    )
+  },
+  deleteExtTable(sid: string, tableId: string): Promise<{ sessionId: string; tableId: string; deleted: boolean }> {
+    return request<{ sessionId: string; tableId: string; deleted: boolean }>(
+      `/ext/sessions/${enc(sid)}/tables/${enc(tableId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  // Extension Worldbook Write APIs
+  createExtWorldbook(req: { name: string; entries?: Partial<WorldbookEntry>[]; enabled?: boolean }): Promise<ExtWorldbookFullView> {
+    return request<ExtWorldbookFullView>('/ext/worldbooks', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    })
+  },
+  upsertExtWorldbookEntries(
+    bookId: string,
+    entries: Partial<WorldbookEntry>[],
+    replaceAll = false,
+  ): Promise<ExtWorldbookFullView> {
+    return request<ExtWorldbookFullView>(`/ext/worldbooks/${enc(bookId)}/entries`, {
+      method: 'POST',
+      body: JSON.stringify({ entries, replaceAll }),
+    })
+  },
+  updateExtWorldbookEntry(
+    bookId: string,
+    entryId: string,
+    patch: Partial<WorldbookEntry>,
+  ): Promise<ExtWorldbookFullView> {
+    return request<ExtWorldbookFullView>(`/ext/worldbooks/${enc(bookId)}/entries/${enc(entryId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    })
+  },
+  deleteExtWorldbookEntry(bookId: string, entryId: string): Promise<ExtWorldbookFullView> {
+    return request<ExtWorldbookFullView>(`/ext/worldbooks/${enc(bookId)}/entries/${enc(entryId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  // User-Imported JS-Slash-Runner Scripts
+  listUserScripts(): Promise<{ scripts: UserScriptRecord[] }> {
+    return request<{ scripts: UserScriptRecord[] }>('/ext/user-scripts')
+  },
+  importUserScripts(payload: unknown): Promise<{ imported: UserScriptRecord[]; scripts: UserScriptRecord[] }> {
+    return request<{ imported: UserScriptRecord[]; scripts: UserScriptRecord[] }>('/ext/user-scripts/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+  updateUserScript(
+    id: string,
+    patch: { enabled?: boolean; name?: string; data?: Record<string, unknown> },
+  ): Promise<{ script: UserScriptRecord; scripts: UserScriptRecord[] }> {
+    return request<{ script: UserScriptRecord; scripts: UserScriptRecord[] }>(`/ext/user-scripts/${enc(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+  },
+  deleteUserScript(id: string): Promise<{ id: string; deleted: boolean; scripts: UserScriptRecord[] }> {
+    return request<{ id: string; deleted: boolean; scripts: UserScriptRecord[] }>(`/ext/user-scripts/${enc(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  // User-Installed SillyTavern Third-Party Extensions
+  listStExtensions(): Promise<{ extensions: StExtensionPublicView[] }> {
+    return request<{ extensions: StExtensionPublicView[] }>('/ext/st-extensions')
+  },
+  installStExtensionGit(
+    url: string,
+    branch?: string,
+  ): Promise<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }> {
+    return request<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }>(
+      '/ext/st-extensions/install/git',
+      {
+        method: 'POST',
+        body: JSON.stringify({ url, branch }),
+      },
+    )
+  },
+  installStExtensionLocal(
+    localPath: string,
+  ): Promise<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }> {
+    return request<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }>(
+      '/ext/st-extensions/install/local',
+      {
+        method: 'POST',
+        body: JSON.stringify({ path: localPath }),
+      },
+    )
+  },
+  installStExtensionZip(
+    filename: string,
+    base64: string,
+  ): Promise<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }> {
+    return request<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }>(
+      '/ext/st-extensions/install/zip',
+      {
+        method: 'POST',
+        body: JSON.stringify({ filename, base64 }),
+      },
+    )
+  },
+  updateStExtensionGit(
+    id: string,
+  ): Promise<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }> {
+    return request<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }>(
+      `/ext/st-extensions/${enc(id)}/update`,
+      { method: 'POST' },
+    )
+  },
+  setStExtensionEnabled(
+    id: string,
+    enabled: boolean,
+  ): Promise<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }> {
+    return request<{ extension: StExtensionPublicView; extensions: StExtensionPublicView[] }>(
+      `/ext/st-extensions/${enc(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      },
+    )
+  },
+  uninstallStExtension(
+    id: string,
+  ): Promise<{ id: string; deleted: boolean; extensions: StExtensionPublicView[] }> {
+    return request<{ id: string; deleted: boolean; extensions: StExtensionPublicView[] }>(
+      `/ext/st-extensions/${enc(id)}`,
+      { method: 'DELETE' },
+    )
   },
 }

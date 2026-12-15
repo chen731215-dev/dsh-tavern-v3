@@ -81,7 +81,16 @@ export interface CardImportRequest {
   fileName: string
   fileBase64?: string
   jsonText?: string
+  /** Optional pre-extracted compact portrait thumbnail (`data:image/(png|jpeg|webp);base64,...`) */
+  avatarDataUrl?: string
   /** When true, only inspect and return preview without persisting */
+  dryRun?: boolean
+  importEmbeddedWorldbook?: boolean
+}
+
+export interface CardImportUrlRequest {
+  /** Direct HTTPS URL to a SillyTavern PNG or JSON character card (e.g. Discord attachment URL) */
+  url: string
   dryRun?: boolean
   importEmbeddedWorldbook?: boolean
 }

@@ -166,12 +166,13 @@ export function isTavernAgentPresetId(presetId: string | null | undefined): bool
 
 /**
  * Inspect live DSH services (`agentPresets`, `sessionProjections`, `sessions`) and
- * fall back to the read-only session log to detect the session's active DSH Agent Preset ID.
+ * optionally fall back to the read-only session log to detect the session's active DSH Agent Preset ID.
  */
 export function detectSessionAgentPreset(
   ctx: unknown,
   paths: TavernPaths,
   sessionId: string,
+  opts: { allowDiskFallback?: boolean } = {},
 ): string | null {
   if (!sessionId) return null
 
@@ -224,7 +225,10 @@ export function detectSessionAgentPreset(
     // ignore optional service errors
   }
 
-  // 3. Read-only DSH session log fallback
+  // 3. Read-only DSH session log fallback (skipped when caller requests zero-disk mode, e.g. listSessions)
+  if (opts.allowDiskFallback === false) {
+    return null
+  }
   try {
     return readSessionAgentPresetId(paths.sessionsRoot, sessionId)
   } catch {
@@ -602,9 +606,24 @@ export function resolveSessionResources(
   return { card, writingPreset, persona, worldbooks, activeRegexRules }
 }
 
+export function readSessionMessagesFast(
+  ctx: unknown,
+  paths: TavernPaths,
+  sessionId: string,
+): SessionTextMessage[] {
+  const live = getLiveSessionObject(ctx, sessionId)
+  const liveMsgs = readLiveMessagesFromSession(live)
+  if (liveMsgs.length > 0) return liveMsgs
+  return readSessionTextMessages(paths.sessionsRoot, sessionId)
+}
+
 /**
  * List DSH sessions from `ctx.sessionPersistence?.list?.()` (plus live `ctx.sessions`),
  * normalized across DSH versions and enriched with Tavern binding status and card name.
+ *
+ * PERFORMANCE INVARIANT (fixes GitHub #1 & #2):
+ * NEVER decompresses on-disk session logs across the session list! Only checks explicit
+ * `binding.json`, session header `agentPresetId`, and in-memory live DSH services.
  */
 export async function listSessions(
   ctx: unknown,
@@ -639,25 +658,37 @@ export async function listSessions(
   normalized.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
 
   const cardsById = new Map(libraryStore.listCards().map((c) => [c.id, c.name]))
+  const cfg = libraryStore.getConfig()
 
   return normalized.map((entry): DshSessionSummary => {
-    const binding = resolveEffectiveBinding(
-      ctx,
-      paths,
-      sessionStore,
-      libraryStore,
-      entry.id,
-      entry.parentSessionId,
-    )
-    const presetId = entry.agentPresetId ?? detectSessionAgentPreset(ctx, paths, entry.id)
-    const cardName = binding.enabled && binding.cardId ? (cardsById.get(binding.cardId) ?? null) : null
+    const presetId =
+      entry.agentPresetId ?? detectSessionAgentPreset(ctx, paths, entry.id, { allowDiskFallback: false })
+
+    let tavernEnabled = false
+    let cardId: string | null = null
+    if (sessionStore.hasBinding(entry.id)) {
+      const b = sessionStore.getBinding(entry.id)
+      tavernEnabled = b.enabled
+      cardId = b.cardId
+    } else if (isTavernAgentPresetId(presetId)) {
+      tavernEnabled = true
+      cardId = cfg.defaultCardId
+    } else if (entry.parentSessionId && sessionStore.hasBinding(entry.parentSessionId)) {
+      const pb = sessionStore.getBinding(entry.parentSessionId)
+      if (pb.enabled) {
+        tavernEnabled = true
+        cardId = pb.cardId
+      }
+    }
+
+    const cardName = tavernEnabled && cardId ? (cardsById.get(cardId) ?? null) : null
     return {
       id: entry.id,
       title: entry.title,
       cwd: entry.cwd,
       updatedAt: entry.updatedAt,
       agentPresetId: presetId,
-      tavernEnabled: binding.enabled,
+      tavernEnabled,
       cardName,
     }
   })

@@ -33,6 +33,7 @@ import {
   detectSessionAgentPreset,
   isTavernAgentPresetId,
   listSessions,
+  readSessionMessagesFast,
   resolveEffectiveBinding,
   resolveSessionResources,
 } from '../session-resolver'
@@ -54,7 +55,9 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
   const binding = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sessionId)
   const resources = resolveSessionResources(binding, libraryStore)
   const config = libraryStore.getConfig()
-  const messages = readSessionTextMessages(paths.sessionsRoot, sessionId)
+  // PERFORMANCE INVARIANT (fixes GitHub #2): ordinary non-Tavern coding sessions NEVER trigger
+  // multi-MB on-disk zstd log decompression just to render the disabled session header chip!
+  const messages = binding.enabled ? readSessionMessagesFast(ctx, paths, sessionId) : []
   let lastUserMessage = ''
   let lastCharMessage = ''
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -77,8 +80,8 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
   const recentMessages = scanSlice.map((m) => ({ role: m.role, text: m.text }))
   const variables = sessionStore.getVariables(
     sessionId,
-    resources.card?.initvarData ?? null,
-    messages,
+    binding.enabled ? (resources.card?.initvarData ?? null) : null,
+    binding.enabled ? messages : undefined,
   )
   const memory = sessionStore.getMemory(sessionId)
   const greetings = getCardGreetings(resources.card)
@@ -98,7 +101,9 @@ export function buildSessionDetail(deps: RouteDeps, sessionId: string): SessionD
     recentMessages,
     lastUserMessage,
     lastCharMessage,
-    isZeroToolPreset: isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId)),
+    isZeroToolPreset: binding.enabled
+      ? isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId))
+      : false,
   })
 
   return {
@@ -149,7 +154,8 @@ export async function handleSessionRoute(
   // GET/DELETE /api/tavern/sessions/:sid/stream-status
   if (sub === 'stream-status' && segments.length === 3) {
     if (method === 'GET') {
-      const messages = readSessionTextMessages(paths.sessionsRoot, sid)
+      const binding = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sid)
+      const messages = binding.enabled ? readSessionMessagesFast(ctx, paths, sid) : []
       let lastUserMessage = ''
       for (let i = messages.length - 1; i >= 0; i--) {
         if (messages[i]?.role === 'user' && messages[i]?.text.trim()) {

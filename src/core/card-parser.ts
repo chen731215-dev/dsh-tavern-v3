@@ -35,9 +35,24 @@ function decodeUtf8(bytes: Uint8Array): string {
 }
 
 function decodeLatin1(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]!)
-  return out
+  if (bytes.length === 0) return ''
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1')
+  }
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      return new TextDecoder('latin1').decode(bytes)
+    } catch {
+      // Fall through to chunked String.fromCharCode
+    }
+  }
+  const chunks: string[] = []
+  const CHUNK = 32768
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length))
+    chunks.push(String.fromCharCode(...slice))
+  }
+  return chunks.join('')
 }
 
 function decodeBase64Utf8(b64: string): string {

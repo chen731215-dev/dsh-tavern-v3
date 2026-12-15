@@ -22,10 +22,10 @@ import {
   type MacroContext,
   type SessionInspectorResponse,
 } from '../../core/index'
-import { readSessionTextMessages } from '../../storage/index'
 import {
   detectSessionAgentPreset,
   isTavernAgentPresetId,
+  readSessionMessagesFast,
   resolveEffectiveBinding,
   resolveSessionResources,
 } from '../session-resolver'
@@ -36,7 +36,7 @@ export function buildSessionInspector(deps: RouteDeps, sessionId: string): Sessi
   const binding = resolveEffectiveBinding(ctx, paths, sessionStore, libraryStore, sessionId)
   const resources = resolveSessionResources(binding, libraryStore)
   const config = libraryStore.getConfig()
-  const messages = readSessionTextMessages(paths.sessionsRoot, sessionId)
+  const messages = binding.enabled ? readSessionMessagesFast(ctx, paths, sessionId) : []
 
   let lastUserMessage = ''
   let lastCharMessage = ''

@@ -2,6 +2,25 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.6.0 — 性能彻底修复（解决 #1 / #2 启动卡死）、SillyTavern 扩展兼容层、URL 直链导卡与复杂多媒体/ERA 角色卡全面支持（2026-12-15）
+
+- **彻底修复大日志/多会话冷启动阻塞与卡死（Fixes #1, #2）**（[session-log-reader.ts](src/storage/session-log-reader.ts)、[session-resolver.ts](src/host/session-resolver.ts)、[session-routes.ts](src/host/routes/session-routes.ts)、[library-store.ts](src/storage/library-store.ts)、[inspector-routes.ts](src/host/routes/inspector-routes.ts)）：
+  - `readLogText()` 优先采用 Node 原生单次 `zlib.zstdDecompressSync(buf)` 一次性解压多帧拼接 zstd 日志，回退路径改用数组 `push` + `join` 消除 `O(n²)` 字符串拼接。
+  - `readSessionForkProfile` 与 `readSessionAgentPresetId` 新增文件大小上限保护与按 `mtimeMs + size` 内存缓存；`listSessions` 改为零盘扫描轻量列表，未启用酒馆模式的普通会话详情接口零读取会话日志。
+  - `LibraryStore` 与角色卡 PNG `latin1` 解析器重构为内存缓存与 `O(n)` 线性解码，大幅降低导入大卡时的 CPU 耗时与前端超时风险。
+- **角色卡 URL 直链导入 & 宿主自动识别系统代理**（[system-proxy.ts](src/storage/system-proxy.ts)、[library-routes.ts](src/host/routes/library-routes.ts)、[http-utils.ts](src/host/routes/http-utils.ts)、[CardsTab.tsx](src/client/workspace/CardsTab.tsx)、[st-compat-store.ts](src/storage/st-compat-store.ts)）：
+  - 新增 `POST /api/tavern/cards/import-url` 与工作台「URL 导入」入口，支持直接粘贴 PNG/JSON 角色卡直链下载解析（自动提取内嵌世界书、正则与初始变量），并将头像上传上限由 512 KB 提升至 3 MB。
+  - 新增跨平台系统代理自动探测（Windows 注册表 / macOS `scutil` / 环境变量），内置 HTTPS `CONNECT` 隧道与 SSRF 私网地址拦截，同步用于 URL 导卡与第三方扩展 `git clone/pull`。
+- **净室「酒馆扩展兼容 API v1」与 SillyTavern 第三方扩展 / 酒馆助手兼容运行层**（[EXTENSIONS.md](EXTENSIONS.md)、[extension-contract.ts](src/core/extension-contract.ts)、[extension-registry.ts](src/host/extension-registry.ts)、[aux-llm-service.ts](src/host/aux-llm-service.ts)、[st-compat.ts](src/core/st-compat.ts)、[st-compat-modules.ts](src/host/st-compat-modules.ts)、[st-compat-runtime.ts](src/client/st-compat-runtime.ts)、[st-dom-bridge.ts](src/client/st-dom-bridge.ts)、[ExtensionsPanel.tsx](src/client/workspace/ExtensionsPanel.tsx)、[StCompatManagerCards.tsx](src/client/workspace/StCompatManagerCards.tsx)）：
+  - 新增 4 层扩展接口（Cordis 服务、`/api/tavern/ext/*`、带 TTL 衰减的提示词注入、副 LLM 生成、扩展 KV 存储与前端扩展桥接）。
+  - 新增第三方 ST 扩展加载器（支持用户自行安装 Git 仓库 / ZIP / 本地目录，不内置任何第三方源码）、虚拟 ESM 模块映射、`TavernHelper` 脚本运行器与实时 ST 聊天区 DOM 镜像桥（`#chat` / `.mes` / `.mes_text` / `SillyTavern.getContext().chat`）。
+- **复杂多媒体 / ERA 角色卡与开局交互界面全面增强**（[worldbook.ts](src/core/worldbook.ts)、[prompt-builder.ts](src/core/prompt-builder.ts)、[regex-engine.ts](src/core/regex-engine.ts)、[display-pipeline.ts](src/client/renderer/display-pipeline.ts)、[sandbox-hud.ts](src/client/renderer/sandbox-hud.ts)、[storage-and-events.ts](src/client/renderer/shim/storage-and-events.ts)、[st-mvu-api.ts](src/client/renderer/shim/st-mvu-api.ts)、[viewport-and-height.ts](src/client/renderer/shim/viewport-and-height.ts)、[HeroLauncher.tsx](src/client/session/HeroLauncher.tsx)、[SessionHeaderChip.tsx](src/client/session/SessionHeaderChip.tsx)）：
+  - **世界书配额与常驻保护**：蓝灯常驻词条不再被 `maxEntries` 截断，并始终为绿灯词条保留保底槽位；字符预算提升至 96,000 且优先保障角色卡内嵌世界书（`embedded`）先获配额。
+  - **级联媒体正则与多轮保留**：后续 `<video>` / `<img>` 媒体正则自动级联作用于已捕获的正文美化/主页 HTML 产物，原生媒体支持 `<source src>`；对非状态栏类媒体/正文美化规则自动放宽 `maxDepth: 0`，避免第 2 轮到来时第 1 轮渲染消失。
+  - **交互式开局主页 & 顶部快捷入口**：支持带表单/角色展示/视频的交互式开场界面居中弹窗（桥接 `#send_textarea` / `#send_but` 自动回填输入框），并在会话顶栏与右侧边栏提供常驻「主页」按钮。
+  - **写作预设与角色卡自动协同**：当写作预设的正文标签包裹与角色卡内嵌媒体/变量指令并存时自动注入兼容提示，避免预设压制卡片原生 `<video>` / `<img>` / 变量块输出。
+  - **ERA 变量事件协议、HUD 宽度收敛与 BGM 防叠音**：完整支持 `era:getCurrentVars` → `era:queryResult` 与 `era:writeDone`（`statWithoutMeta` / `stat` / `stat_data`）；修复视口耦合型状态栏无限缩小问题；新增历史楼层 `<audio>` 自动播放拦截与跨卡片单音轨互斥，彻底解决多轮回复 BGM 叠音。
+
 ## 3.5.0 — DSH 0.3.0 深度兼容与本地 ComfyUI 多模态扩展（Qwen-Image 修图 + Wan 2.2 视频生成）（2026-12-13）
 
 - **DSH 0.3.0（React 19 / Cordis 4.2 / Session v4）全面兼容适配**（[package.json](package.json)、[session-resolver.ts](src/host/session-resolver.ts)、[session-utils.ts](src/host/hooks/session-utils.ts)、[session-lifecycle.ts](src/host/hooks/session-lifecycle.ts)、[request-pipeline.ts](src/host/hooks/request-pipeline.ts)、[session-log-reader.ts](src/storage/session-log-reader.ts)、[routes.ts](src/host/routes.ts)）：

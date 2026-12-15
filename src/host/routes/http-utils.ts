@@ -3,19 +3,23 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { sanitizeId, type LibraryStore, type SessionStore, type TavernPaths } from '../../storage/index'
+import { sanitizeId, type ExtStore, type LibraryStore, type SessionStore, type StCompatStore, type TavernPaths } from '../../storage/index'
+import type { TavernExtensionRegistry } from '../extension-registry'
 import type { RequestTraceStore } from '../request-trace'
 
 export const MAX_BODY_DEFAULT = 2 * 1024 * 1024 // 2 MB
-export const MAX_BODY_CARD_IMPORT = 16 * 1024 * 1024 // 16 MB
-export const MAX_BODY_BUNDLE_IMPORT = 32 * 1024 * 1024 // 32 MB
-export const MAX_AVATAR_BYTES = 512 * 1024 // 512 KB cap for inline data URL avatar
+export const MAX_BODY_CARD_IMPORT = 48 * 1024 * 1024 // 48 MB (supports up to ~35 MB base64 PNG cards)
+export const MAX_BODY_BUNDLE_IMPORT = 64 * 1024 * 1024 // 64 MB
+export const MAX_AVATAR_BYTES = 3 * 1024 * 1024 // 3 MB cap for inline data URL avatar (covers typical Discord PNG cards)
 
 export interface RouteDeps {
   ctx: unknown
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  extStore?: ExtStore
+  stCompatStore?: StCompatStore
+  extensionRegistry?: TavernExtensionRegistry
   requestTraceStore?: RequestTraceStore
 }
 
@@ -47,6 +51,7 @@ export function sendErr(res: ServerResponse, status: number, error: string): voi
 }
 
 const BODY_READ_TIMEOUT_MS = 12_000
+const BODY_READ_LARGE_TIMEOUT_MS = 60_000
 
 function isStreamLikeObject(val: unknown): boolean {
   if (!val || typeof val !== 'object') return false
@@ -173,6 +178,7 @@ export function readJsonBody<T = Record<string, unknown>>(
   req: IncomingMessage,
   maxBytes: number,
 ): Promise<T> {
+  const timeoutMs = maxBytes > MAX_BODY_DEFAULT ? BODY_READ_LARGE_TIMEOUT_MS : BODY_READ_TIMEOUT_MS
   const anyReq = req as IncomingMessage & {
     body?: unknown
     rawBody?: unknown
@@ -225,7 +231,7 @@ export function readJsonBody<T = Record<string, unknown>>(
 
   // 2. Prefer standard async-iterator consumption (matches DSH Desktop webServer & Node streams)
   if (typeof anyReq[Symbol.asyncIterator] === 'function') {
-    return raceTimeout(readAsyncIterableBody<T>(anyReq as AsyncIterable<unknown>, maxBytes), BODY_READ_TIMEOUT_MS)
+    return raceTimeout(readAsyncIterableBody<T>(anyReq as AsyncIterable<unknown>, maxBytes), timeoutMs)
   }
 
   // 3. Support Web Fetch Request-like objects (`req.text()` or `req.body.getReader()`)
@@ -237,7 +243,7 @@ export function readJsonBody<T = Record<string, unknown>>(
         }
         return parseJsonObjectString<T>(raw)
       }),
-      BODY_READ_TIMEOUT_MS,
+      timeoutMs,
     )
   }
   if (
@@ -252,7 +258,7 @@ export function readJsonBody<T = Record<string, unknown>>(
         },
         maxBytes,
       ),
-      BODY_READ_TIMEOUT_MS,
+      timeoutMs,
     )
   }
 
@@ -281,7 +287,7 @@ export function readJsonBody<T = Record<string, unknown>>(
 
     const timer = setTimeout(() => {
       fail(new HttpError(408, '读取请求体超时，请重试'))
-    }, BODY_READ_TIMEOUT_MS)
+    }, timeoutMs)
 
     const cleanup = () => {
       clearTimeout(timer)

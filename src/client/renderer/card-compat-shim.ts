@@ -21,6 +21,8 @@ export interface CardSandboxOptions {
   initialVars?: Record<string, unknown> | null
   kvSeed?: Record<string, string>
   messageText?: string
+  /** Whether `<audio>` autoplay is permitted (true for latest message, false for historical messages). */
+  allowAutoplay?: boolean
 }
 
 function safeJsonForScript(value: unknown): string {
@@ -140,6 +142,7 @@ function buildShimScript(opts: CardSandboxOptions): string {
     statData: mvuInit.stat_data,
     kvSeed: opts.kvSeed ?? {},
     messageText: (opts.messageText || '').slice(0, 20000),
+    allowAutoplay: opts.allowAutoplay !== false,
   }
 
   return `<script>(function(){

@@ -3,12 +3,14 @@
  */
 
 import type { SessionBinding, TavernConfig } from '../../core/index'
+import type { TavernExtensionRegistry } from '../extension-registry'
 import type { RequestTraceStore } from '../request-trace'
 import {
   appendPluginLog,
   extractTextBlocks,
   getCtxService,
   readSessionTextMessages,
+  type ExtStore,
   type LibraryStore,
   type SessionStore,
   type SessionTextMessage,
@@ -40,6 +42,8 @@ export interface PromptHooksDeps {
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  extStore?: ExtStore
+  extensionRegistry?: TavernExtensionRegistry
   requestTraceStore?: RequestTraceStore
 }
 

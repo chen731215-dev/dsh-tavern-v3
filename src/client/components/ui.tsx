@@ -394,6 +394,7 @@ export function DropZone({
   multiple = false,
   onFile,
   onFiles,
+  onError,
 }: {
   accept: string
   label: string
@@ -402,6 +403,7 @@ export function DropZone({
   multiple?: boolean
   onFile: (payload: DroppedFilePayload) => void | Promise<void>
   onFiles?: (payloads: DroppedFilePayload[]) => void | Promise<void>
+  onError?: (err: Error) => void
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [over, setOver] = useState(false)
@@ -422,8 +424,8 @@ export function DropZone({
       if (!file) return
       const payload = await readFilePayload(file)
       await onFile(payload)
-    } catch {
-      // Caller handles error toasts
+    } catch (err) {
+      onError?.(err instanceof Error ? err : new Error(String(err)))
     }
   }
 

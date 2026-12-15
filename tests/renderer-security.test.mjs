@@ -477,10 +477,15 @@ test('Sandbox Shim: supports lodash (_), jQuery ($), getAllVariables, waitGlobal
   assert.equal(sysDateEl.textContent, '2025年04月10日')
   assert.equal(gridEl.childNodes[0].textContent, '卡面')
 
-  // Virtual #send_textarea + #send_but bridge (Meowssiah pattern)
+  // Virtual #send_textarea + #send_but bridge (Meowssiah getElementById + startup homepage querySelector)
   const vTa = sandbox.document.getElementById('send_textarea')
   const vBtn = sandbox.document.getElementById('send_but')
   assert.ok(vTa && vBtn)
+  if (typeof sandbox.document.querySelector === 'function') {
+    assert.equal(sandbox.document.querySelector('#send_textarea'), vTa)
+    assert.equal(sandbox.document.querySelector('textarea#send_textarea'), vTa)
+    assert.equal(sandbox.document.querySelector('#send_but'), vBtn)
+  }
   vTa.value = '选择行动A'
   vBtn.click()
   assert.ok(posted.some((m) => m && m.op === 'send' && m.text === '选择行动A' && m.replace === true))
@@ -488,6 +493,17 @@ test('Sandbox Shim: supports lodash (_), jQuery ($), getAllVariables, waitGlobal
   // resizeIframe message bridge
   for (const fn of msgListeners) fn({ data: { type: 'resizeIframe', height: 480 } })
   assert.ok(posted.some((m) => m && m.op === 'height' && m.h === 480))
+
+  // ERA PC/mobile status bar event protocol: era:getCurrentVars -> era:queryResult & era:forceSync -> era:writeDone
+  let eraQueryGot = null
+  let eraWriteGot = null
+  sandbox.window.eventOn('era:queryResult', (detail) => { eraQueryGot = detail })
+  sandbox.window.eventOn('era:writeDone', (detail) => { eraWriteGot = detail })
+  sandbox.window.eventEmit('era:getCurrentVars')
+  assert.ok(eraQueryGot && eraQueryGot.queryType === 'getCurrentVars', 'era:getCurrentVars must emit era:queryResult')
+  assert.equal(eraQueryGot.result?.statWithoutMeta?.系统?.日期?.[0], '2025年04月10日')
+  sandbox.window.eventEmit('era:forceSync', { mode: 'latest' })
+  assert.equal(eraWriteGot?.statWithoutMeta?.昔涟?.好感度?.[0], 30)
 })
 
 test('Multi-node DOM Span Folding: strips bare DSH HTML Text nodes & multi-paragraph CoT/options/summary while keeping story prose intact', async () => {
@@ -914,4 +930,286 @@ test('Sandbox Shim & HUD (v3.3.0): rewriteViewportHeights keeps height:auto AND 
   assert.equal(unscaled.widthCss, '100%')
   assert.equal(unscaled.transformCss, '')
   assert.equal(unscaled.marginBottomCss, '')
+
+  // Viewport-coupled width overflow feedback loop (e.g. 100% + margin/padding):
+  // widening the iframe causes scrollWidth to grow again -> must lock & snap back to 100%
+  const fluidRec = {
+    isFloat: false,
+    naturalWidth: 0,
+    appliedScaledWidth: 0,
+    lastScaleAppliedAt: 0,
+    widthFeedbackHits: 0,
+    widthScaleLocked: false,
+  }
+  const avail = 760
+  let now = 1000
+  // Tick 1: initial report at 760px iframe -> 776px (+16px margin/padding overflow)
+  hudMod.applyConvergentNaturalWidth(fluidRec, 776, avail, now)
+  assert.equal(fluidRec.widthScaleLocked, false)
+  assert.equal(fluidRec.naturalWidth, 776)
+  fluidRec.appliedScaledWidth = 776
+  fluidRec.lastScaleAppliedAt = now
+  // Tick 2 (+50ms): iframe widened to 776 -> card grows again to 792 (+16px)
+  now += 50
+  hudMod.applyConvergentNaturalWidth(fluidRec, 792, avail, now)
+  assert.equal(fluidRec.widthScaleLocked, false)
+  assert.equal(fluidRec.widthFeedbackHits, 1)
+  fluidRec.appliedScaledWidth = 792
+  fluidRec.lastScaleAppliedAt = now
+  // Tick 3 (+50ms): iframe widened to 792 -> card grows again to 808 -> feedback loop locked!
+  now += 50
+  hudMod.applyConvergentNaturalWidth(fluidRec, 808, avail, now)
+  assert.equal(fluidRec.widthScaleLocked, true, 'Repeating post-scale width growth must lock scaling off')
+  assert.equal(fluidRec.naturalWidth, 0, 'Locked fluid HUD must reset naturalWidth to 0 (100% width)')
+  assert.equal(fluidRec.appliedScaledWidth, 0)
+  // Subsequent reports stay locked at 100%
+  hudMod.applyConvergentNaturalWidth(fluidRec, 2400, avail, now + 50)
+  assert.equal(fluidRec.naturalWidth, 0)
+
+  // Genuine fixed-width card (900px inside 400px mobile container): converges without locking
+  const fixedRec = {
+    isFloat: false,
+    naturalWidth: 0,
+    appliedScaledWidth: 0,
+    lastScaleAppliedAt: 0,
+    widthFeedbackHits: 0,
+    widthScaleLocked: false,
+  }
+  hudMod.applyConvergentNaturalWidth(fixedRec, 900, 400, 2000)
+  assert.equal(fixedRec.naturalWidth, 900)
+  fixedRec.appliedScaledWidth = 900
+  fixedRec.lastScaleAppliedAt = 2000
+  // After widening iframe to 900px, card stays 900px (does NOT grow further)
+  hudMod.applyConvergentNaturalWidth(fixedRec, 900, 400, 2060)
+  assert.equal(fixedRec.widthScaleLocked, false)
+  assert.equal(fixedRec.widthFeedbackHits, 0)
+  assert.equal(fixedRec.naturalWidth, 900)
+  // One-time async font expansion to 940px then stable 940px must NOT falsely lock
+  hudMod.applyConvergentNaturalWidth(fixedRec, 940, 400, 2180)
+  assert.equal(fixedRec.widthScaleLocked, false)
+  assert.equal(fixedRec.naturalWidth, 940)
+  fixedRec.appliedScaledWidth = 940
+  fixedRec.lastScaleAppliedAt = 2180
+  hudMod.applyConvergentNaturalWidth(fixedRec, 940, 400, 2240)
+  assert.equal(fixedRec.widthScaleLocked, false)
+  assert.equal(fixedRec.widthFeedbackHits, 0)
+})
+
+test('Live ST Chat DOM Bridge: mirrors #chat/#sheld/.mes[mesid][is_user]/.mes_text & live chat[] and cleanly restores on leave', async () => {
+  const code = await bundleToString(path.join(rootDir, 'src/client/st-dom-bridge.ts'), {
+    format: 'es',
+    external: (id) => id === 'react' || id === 'react-dom' || id.startsWith('node:'),
+  })
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(code, 'utf8').toString('base64'))
+
+  const makeMockEl = (tag, attrs = {}, text = '') => {
+    const attrMap = new Map(Object.entries(attrs))
+    const classes = new Set()
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      children: [],
+      parentElement: null,
+      isConnected: true,
+      dataset: {},
+      innerText: text,
+      textContent: text,
+      get id() { return attrMap.get('id') || '' },
+      set id(v) { if (v) attrMap.set('id', String(v)); else attrMap.delete('id') },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+      },
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+      setAttribute: (k, v) => attrMap.set(k, String(v)),
+      removeAttribute: (k) => attrMap.delete(k),
+      appendChild(ch) {
+        ch.parentElement = this
+        this.children.push(ch)
+        return ch
+      },
+      contains(other) {
+        let cur = other
+        while (cur) {
+          if (cur === this) return true
+          cur = cur.parentElement
+        }
+        return false
+      },
+      closest(sel) {
+        if (sel.includes('data-chat-flow-kind="user"') && attrMap.get('data-chat-flow-kind') === 'user') return this
+        if (sel.includes('data-chat-flow-kind="assistant-step"') && attrMap.get('data-chat-flow-kind') === 'assistant-step') return this
+        return this.parentElement ? this.parentElement.closest(sel) : null
+      },
+      cloneNode() {
+        return { innerText: this.innerText, textContent: this.textContent, querySelectorAll: () => [] }
+      },
+      compareDocumentPosition(other) {
+        const order = [userRow, asstRow]
+        const ia = order.indexOf(this)
+        const ib = order.indexOf(other)
+        if (ia < ib) return 4 // DOCUMENT_POSITION_FOLLOWING
+        if (ia > ib) return 2 // DOCUMENT_POSITION_PRECEDING
+        return 0
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('data-chat-flow-kind="user"')) return [userRow]
+        return []
+      },
+    }
+    return el
+  }
+
+  const body = makeMockEl('body')
+  const sheldWrap = makeMockEl('div')
+  const chatFlow = makeMockEl('div')
+  const userRow = makeMockEl('div', { 'data-chat-flow-kind': 'user' }, '你好，老板娘')
+  const asstRow = makeMockEl('div', { 'data-chat-flow-kind': 'assistant-step' })
+  const asstResp = makeMockEl('div', { 'data-chat-group-part': 'response' }, '欢迎来到银月酒馆。')
+  asstRow.appendChild(asstResp)
+  chatFlow.appendChild(userRow)
+  chatFlow.appendChild(asstRow)
+  sheldWrap.appendChild(chatFlow)
+  body.appendChild(sheldWrap)
+
+  const prevDoc = globalThis.document
+  const prevNode = globalThis.Node
+  globalThis.Node = { DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4 }
+  globalThis.document = {
+    body,
+    documentElement: body,
+    getElementById: (id) => [sheldWrap, chatFlow, userRow, asstRow].find((e) => e.id === id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('data-chat-flow-kind="user"') ? [userRow] : []),
+  }
+
+  try {
+    const events = []
+    const detail = {
+      sessionId: 'sess-st-dom',
+      binding: { enabled: true },
+      card: { id: 'c1', name: '赛琳' },
+      persona: { id: 'p1', name: '旅人' },
+    }
+    mod.stChatDomBridge.sync([asstResp], detail, (ev, p) => events.push([ev, p]), globalThis.document)
+
+    assert.equal(chatFlow.id, 'chat', 'chat container should get #chat')
+    assert.equal(sheldWrap.id, 'sheld', 'outer scroll wrapper should get #sheld')
+    assert.equal(userRow.classList.contains('mes'), true)
+    assert.equal(userRow.getAttribute('mesid'), '0')
+    assert.equal(userRow.getAttribute('is_user'), 'true')
+    assert.equal(userRow.getAttribute('ch_name'), '旅人')
+    assert.equal(asstRow.classList.contains('mes'), true)
+    assert.equal(asstRow.getAttribute('mesid'), '1')
+    assert.equal(asstRow.getAttribute('is_user'), 'false')
+    assert.equal(asstRow.getAttribute('ch_name'), '赛琳')
+    assert.equal(asstResp.classList.contains('mes_text'), true)
+
+    const liveChat = mod.stChatDomBridge.getLiveChat()
+    assert.equal(liveChat.length, 2)
+    assert.equal(liveChat[0].mes, '你好，老板娘')
+    assert.equal(liveChat[1].mes, '欢迎来到银月酒馆。')
+    assert.equal(events[0][0], 'chat_id_changed')
+
+    // Leaving Tavern session cleanly strips every ST marker
+    mod.stChatDomBridge.clear()
+    assert.equal(chatFlow.id, '')
+    assert.equal(sheldWrap.id, '')
+    assert.equal(userRow.classList.contains('mes'), false)
+    assert.equal(userRow.getAttribute('mesid'), null)
+    assert.equal(asstResp.classList.contains('mes_text'), false)
+    assert.equal(mod.stChatDomBridge.getLiveChat().length, 0)
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.Node = prevNode
+  }
+})
+
+test('Sandbox Shim: audio autoplay guard blocks historical turns, permits user gesture, and honors pause-audio', async () => {
+  const doc = shimMod.buildCardSandboxDocument('<!doctype html><html><head></head><body></body></html>', {
+    uid: 'hud-bgm-hist',
+    charName: '角色A',
+    userName: '玩家',
+    sessionId: 's-bgm',
+    allowAutoplay: false,
+  })
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(doc)
+  assert.ok(scriptMatch?.[1])
+
+  const posted = []
+  const winListeners = {}
+  const docListeners = {}
+  let nativePlayCalls = 0
+  let pauseCalls = 0
+  let removedAutoplay = false
+
+  function FakeMedia() {}
+  FakeMedia.prototype.play = function () {
+    nativePlayCalls += 1
+    return Promise.resolve()
+  }
+
+  const fakeAudio = Object.create(FakeMedia.prototype)
+  fakeAudio.tagName = 'AUDIO'
+  fakeAudio.pause = () => { pauseCalls += 1 }
+  fakeAudio.removeAttribute = (k) => { if (k === 'autoplay') removedAutoplay = true }
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    RegExp,
+    Error,
+    setTimeout,
+    clearTimeout,
+    HTMLMediaElement: FakeMedia,
+    document: {
+      readyState: 'complete',
+      documentElement: { style: {}, scrollWidth: 320, scrollHeight: 120, getBoundingClientRect: () => ({ width: 320, height: 120 }) },
+      body: { style: {}, scrollWidth: 320, scrollHeight: 120, getBoundingClientRect: () => ({ width: 320, height: 120 }) },
+      head: { appendChild() {} },
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'audio' ? [fakeAudio] : []),
+      createElement: () => ({ style: {}, setAttribute() {}, appendChild() {} }),
+      addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn) },
+    },
+    window: null,
+    parent: {
+      postMessage: (msg) => { posted.push(msg) },
+    },
+    addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn) },
+  }
+  sandbox.window = sandbox
+  sandbox.self = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(scriptMatch[1], sandbox)
+
+  // 1. Historical turn: non-gesture autoplay is blocked cleanly without notifying audio-play
+  await fakeAudio.play()
+  assert.equal(nativePlayCalls, 0, 'Historical turn must block non-gesture audio.play()')
+  assert.equal(removedAutoplay, true, 'Historical turn must strip autoplay attribute')
+  assert.equal(pauseCalls, 1, 'Blocked autoplay must pause audio')
+  assert.equal(posted.some((m) => m.op === 'audio-play'), false)
+
+  // 2. User click gesture inside the historical turn permits manual play and notifies host
+  ;(docListeners.click || []).forEach((fn) => fn({ type: 'click' }))
+  await fakeAudio.play()
+  assert.equal(nativePlayCalls, 1, 'Manual click gesture must allow audio.play()')
+  assert.equal(posted.some((m) => m.op === 'audio-play'), true, 'Manual play must notify host op:audio-play')
+
+  // 3. Host pause-audio command pauses local audio cleanly
+  const beforePause = pauseCalls
+  ;(winListeners.message || []).forEach((fn) =>
+    fn({ data: { __tvHudHost: 'hud-bgm-hist', op: 'pause-audio' } }),
+  )
+  assert.equal(pauseCalls > beforePause, true, 'Host pause-audio must pause active audio')
 })

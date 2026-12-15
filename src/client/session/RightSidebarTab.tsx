@@ -7,6 +7,8 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { resolveInteractiveGreeting } from '../../core/regex-engine'
+import { openHudFloat } from '../renderer/sandbox-hud'
 import type { AuthorNotePosition, AuthorNoteRole, VariableDiff } from '../../core/types'
 import { deepClone, parsePathSegments, setAtPath } from '../../core/var-engine'
 import { api } from '../api'
@@ -21,6 +23,12 @@ import {
   IconUpload,
 } from '../components/Icons'
 import { Badge, Button, DirtyBar, EmptyState, Field, PillTabs } from '../components/ui'
+import {
+  clientExtensionRuntime,
+  useClientExtensionsSnapshot,
+  type ClientSidebarSectionDef,
+} from '../extension-bridge'
+import { stCompatRuntime, useStCompatSnapshot } from '../st-compat-runtime'
 import { pushVarsToSessionHuds } from '../renderer/sandbox-hud'
 import { tavernStore, useBootstrap, useSessionDetail } from '../store'
 import { SidebarAuthorNotePanel } from './SidebarAuthorNotePanel'
@@ -36,9 +44,51 @@ export interface RightSidebarTabProps {
 
 type InspectorTabId = 'vars' | 'note' | 'memory' | 'gallery' | 'diag'
 
+function ExtensionSidebarSectionCard({
+  section,
+  sessionId,
+  detail,
+}: {
+  section: ClientSidebarSectionDef
+  sessionId: string
+  detail: NonNullable<ReturnType<typeof useSessionDetail>['detail']>
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = hostRef.current
+    if (!el) return
+    el.innerHTML = ''
+    let dispose: (() => void) | void
+    try {
+      dispose = section.render(el, { sessionId, detail })
+    } catch (err) {
+      el.textContent = `扩展面板渲染失败：${err instanceof Error ? err.message : String(err)}`
+    }
+    return () => {
+      try {
+        if (typeof dispose === 'function') dispose()
+      } catch {
+        // ignore
+      }
+      el.innerHTML = ''
+    }
+  }, [section, sessionId, detail])
+
+  return (
+    <div className="tv3-card" style={{ padding: 10 }}>
+      <div className="tv3-section-label" style={{ marginTop: 0, marginBottom: 6 }}>
+        {section.title}
+      </div>
+      <div ref={hostRef} />
+    </div>
+  )
+}
+
 export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
   const { bootstrap } = useBootstrap()
   const { detail, loading, error, refresh } = useSessionDetail(sessionId)
+  const extSnap = useClientExtensionsSnapshot()
+  const stSnap = useStCompatSnapshot()
 
   const [tab, setTab] = useState<InspectorTabId>('vars')
   const [enabling, setEnabling] = useState(false)
@@ -84,6 +134,25 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
   const displayedDiffs: VariableDiff[] = viewingSnapshot
     ? viewingSnapshot.diffs
     : detail?.variables?.lastDiffs ?? []
+
+  const greetings = detail?.greetings ?? []
+  const safeGIdx = greetings.length > 0 ? ((greetingIdx % greetings.length) + greetings.length) % greetings.length : 0
+  const currentGreetingRaw = greetings[safeGIdx] ?? ''
+  const interactiveGreeting = useMemo(() => {
+    if (!detail?.binding.enabled || !currentGreetingRaw) return null
+    return resolveInteractiveGreeting(currentGreetingRaw, detail.activeRegexRules, {
+      char: detail.card?.name || '角色',
+      user: detail.persona?.name || '用户',
+      persona: detail.persona?.description || '',
+    })
+  }, [
+    detail?.binding.enabled,
+    detail?.activeRegexRules,
+    detail?.card?.name,
+    detail?.persona?.name,
+    detail?.persona?.description,
+    currentGreetingRaw,
+  ])
 
   if (!sessionId) {
     return (
@@ -375,8 +444,32 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
     }
   }
 
-  const greetings = detail.greetings || []
-  const safeGIdx = greetings.length > 0 ? ((greetingIdx % greetings.length) + greetings.length) % greetings.length : 0
+  const handleOpenInteractiveGreeting = async () => {
+    if (!interactiveGreeting) return
+    try {
+      await api.prepareGreeting(sessionId, { index: safeGIdx, replace: false }).catch(() => null)
+      const latestDetail = (await tavernStore.loadSession(sessionId, true).catch(() => null)) || detail
+      let closeModal: (() => void) | null = null
+      closeModal = openHudFloat(
+        `${detail.card?.name || '角色'} · ${interactiveGreeting.title}`,
+        interactiveGreeting.html,
+        {
+          sessionId,
+          charName: detail.card?.name || '角色',
+          userName: detail.persona?.name || '用户',
+          initialVars: latestDetail?.variables?.state ?? detail.variables?.state ?? null,
+          messageText: currentGreetingRaw,
+          modal: true,
+          subtitle: '填写开局设定并点击确认后，将自动填入下方输入框',
+          onDelivered: () => {
+            closeModal?.()
+          },
+        },
+      )
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '打开交互主页失败', 'err')
+    }
+  }
 
   const handleInsertGreeting = async () => {
     try {
@@ -567,6 +660,8 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
           <SidebarMemoryPanel
             greetings={greetings}
             safeGreetingIndex={safeGIdx}
+            hasInteractiveGreeting={Boolean(interactiveGreeting)}
+            onOpenInteractiveGreeting={() => void handleOpenInteractiveGreeting()}
             onChangeGreetingIndex={(idx) => void handleSelectGreetingIndex(idx)}
             onInsertGreeting={() => void handleInsertGreeting()}
             memoryItems={detail.memory.items}
@@ -693,6 +788,45 @@ export function RightSidebarTab({ sessionId }: RightSidebarTabProps) {
               </div>
             </Field>
           </>
+        )}
+
+        {(stSnap.stExtensions.some((e) => e.enabled) || stSnap.scriptButtons.length > 0) && (
+          <div className="tv3-card" style={{ marginTop: 10 }}>
+            <div className="tv3-card-head">
+              <span className="tv3-card-title">ST 扩展与脚本快捷栏</span>
+              <Button variant="secondary" size="sm" onClick={() => stCompatRuntime.openDrawer()}>
+                打开扩展面板
+              </Button>
+            </div>
+            {stSnap.scriptButtons.length > 0 && (
+              <div className="tv3-card-body" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {stSnap.scriptButtons.map((btn) => (
+                  <Button
+                    key={`${btn.scriptId}:${btn.name}`}
+                    variant="secondary"
+                    size="sm"
+                    title={`脚本：${btn.scriptName}`}
+                    onClick={() => stCompatRuntime.triggerScriptButton(btn.scriptId, btn.name)}
+                  >
+                    {btn.name}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {extSnap.sidebarSections.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+            {clientExtensionRuntime.getOrderedSidebarSections().map((sec) => (
+              <ExtensionSidebarSectionCard
+                key={sec.id}
+                section={sec}
+                sessionId={sessionId}
+                detail={detail}
+              />
+            ))}
+          </div>
         )}
       </div>
     </div>

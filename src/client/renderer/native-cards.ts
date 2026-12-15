@@ -15,10 +15,16 @@ export function renderSafeMedia(container: HTMLElement, html: string): boolean {
   for (const item of items) {
     const el = document.createElement(item.tag)
     el.className = 'tv3-media-el'
-    el.src = item.src
+    if (item.tag === 'img') {
+      ;(el as HTMLImageElement).referrerPolicy = 'no-referrer'
+    }
     if (item.tag === 'video' || item.tag === 'audio') {
       ;(el as HTMLMediaElement).controls = true
+      if (item.tag === 'video') {
+        ;(el as HTMLVideoElement).playsInline = true
+      }
     }
+    el.src = item.src
     for (const [k, v] of Object.entries(item.attrs)) {
       if (typeof v === 'boolean') {
         if (v) el.setAttribute(k, '')

@@ -24,6 +24,7 @@ import { Badge, Button, DirtyBar, EmptyState, Field, PillTabs, Toggle } from '..
 import { tavernStore, useBootstrap, useTavernStore, type RulesSubTabId } from '../store'
 import { BundleSyncCard } from './BundleSyncCard'
 import { ComfyUiSettingsPanel } from './ComfyUiSettingsPanel'
+import { ExtensionsPanel } from './ExtensionsPanel'
 
 export function RulesAndSettingsTab() {
   const { bootstrap } = useBootstrap()
@@ -278,6 +279,7 @@ export function RulesAndSettingsTab() {
             { id: 'render', label: '渲染与安全' },
             { id: 'summary', label: '记忆总结模型' },
             { id: 'comfyui', label: '生图与视频' },
+            { id: 'extensions', label: '扩展接口' },
             { id: 'integration', label: 'DSH 集成与迁移' },
           ]}
         />
@@ -624,6 +626,9 @@ export function RulesAndSettingsTab() {
           onSaveNow={handleSaveCfg}
         />
       )}
+
+      {/* 4b. Extension Compatibility Interface */}
+      {subTab === 'extensions' && <ExtensionsPanel />}
 
       {/* 5. DSH Integration & Migration */}
       {subTab === 'integration' && (

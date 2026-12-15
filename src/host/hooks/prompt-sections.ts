@@ -77,6 +77,17 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
               )
               const memory = sessionStore.getMemory(sessionId)
               const isZeroToolPreset = isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId))
+              const extensionInjections = deps.extensionRegistry
+                ? deps.extensionRegistry.collectEffectiveInjections(sessionId, {
+                    sessionId,
+                    cardId: binding.cardId,
+                    writingPresetId: binding.writingPresetId,
+                    variables,
+                    recentMessages: messages.slice(-12),
+                  })
+                : deps.extStore
+                  ? deps.extStore.listPromptInjections(sessionId)
+                  : undefined
 
               const assembled = buildSystemPrompt({
                 card: resources.card,
@@ -92,6 +103,7 @@ export function registerPromptHooks(ctx: unknown, deps: PromptHooksDeps): () => 
                 lastUserMessage,
                 lastCharMessage,
                 isZeroToolPreset,
+                extensionInjections,
               })
               return assembled.cardSection
             } catch (err) {

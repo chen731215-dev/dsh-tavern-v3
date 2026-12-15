@@ -22,6 +22,7 @@ import type {
   Worldbook,
   WritingPreset,
 } from './types'
+import { sortPromptInjections, type PromptInjectionEntry } from './extension-contract'
 import { expandMacros, sanitizeModelOutput, sanitizePromptText, type MacroContext } from './macro-engine'
 import { evaluateEjsTemplate, type EjsEvalContext } from './ejs-template'
 import {
@@ -71,6 +72,8 @@ export interface PromptBuildInput {
   lastCharMessage?: string
   /** True when the active DSH Agent Preset is already a zero-tool Tavern preset (omits redundant coding-tool restraint note) */
   isZeroToolPreset?: boolean
+  /** Optional dynamic prompt injections registered by extensions (e.g. event director, dice, RPG state) */
+  extensionInjections?: readonly PromptInjectionEntry[]
 }
 
 function createSeededRng(seedStr: string): () => number {
@@ -319,6 +322,65 @@ function buildMemoryBlock(memory: SessionMemory | null): string {
 }
 
 /**
+ * Automatically resolves tag/format clashes when a user pairs an opinionated writing preset
+ * (e.g. Meowssiah `<game>...</game>`) with a multimedia/ERA character card whose worldbook
+ * instructs the model to insert `<img>` / `<video>` / `<audio>` tags inside `<now_plot>`.
+ *
+ * Returns an empty string when there is no conflict (zero overhead on normal cards/presets).
+ */
+function buildPresetCardHarmonyNote(
+  presetModules: EvaluatedModule[],
+  cardAndLoreText: string,
+  card: CharacterCard | null,
+): string {
+  if (presetModules.length === 0 || !cardAndLoreText.trim()) return ''
+
+  const presetText = presetModules.map((m) => m.body).join('\n')
+  const presetTagMatch = /<(game|story|content|maintext|txt|body)>(?:[\s\S]{0,16})<\/\1>/i.exec(presetText)
+  const cardPlotTagMatch = /<(now_plot|response)\b/i.exec(cardAndLoreText)
+
+  const regexList = card?.regexScripts ?? []
+  const hasActiveMediaRegex = (tag: string) =>
+    regexList.some((r) => !r.disabled && !r.promptOnly && new RegExp(`<${tag}\\b`, 'i').test(r.findRegex || ''))
+
+  const wantsVideo = /<video>[\s\S]{0,120}<\/video>|视频mp4输出规则/i.test(cardAndLoreText)
+  const wantsImg = /<img>[\s\S]{0,120}<\/img>|插图插入任务规则/i.test(cardAndLoreText)
+  const wantsAudio = /<audio>[\s\S]{0,120}<\/audio>|音频输出规则/i.test(cardAndLoreText)
+
+  // Only emit when the card/worldbook actually has media tags AND there is a preset envelope or plot-tag clash
+  if (!wantsVideo && !wantsImg && !wantsAudio) return ''
+  if (!presetTagMatch && !cardPlotTagMatch) return ''
+
+  const mediaTags: string[] = []
+  if (wantsImg) mediaTags.push('<img>...</img>')
+  if (wantsVideo) mediaTags.push('<video>...</video>')
+  // Only push <audio> when card has a standalone <audio> regex OR no preset envelope overrides <now_plot>
+  if (wantsAudio && (hasActiveMediaRegex('audio') || !presetTagMatch)) {
+    mediaTags.push('<audio>...</audio>')
+  }
+  if (mediaTags.length === 0) return ''
+
+  const presetTag = presetTagMatch?.[1]
+  const cardPlotTag = cardPlotTagMatch?.[1]
+  const lines = [
+    '【角色卡与写作预设协同规则（兼容共存）】',
+    '当前同时启用了写作预设与角色卡内置媒体/变量规则，二者必须同时满足，不得因正文标签名不同而省略角色卡规则：',
+  ]
+  if (presetTag) {
+    lines.push(
+      `- 正文继续按写作预设要求包裹在 <${presetTag}>...</${presetTag}> 中，同时将 <${presetTag}> 视同角色卡要求的正文区${cardPlotTag ? `（替代 <${cardPlotTag}>）` : ''}；`,
+    )
+  }
+  lines.push(
+    `- 严格遵守角色卡世界书中的媒体规则与路径池，将 ${mediaTags.join('、')} 直接插入正文段落之间（不可编造路径，不可因为正文外壳标签改变而跳过）；`,
+  )
+  if (/<Variable(?:Edit|Insert|Delete|Think)\b|<UpdateVariable\b/i.test(cardAndLoreText)) {
+    lines.push('- 若角色卡要求输出变量更新块（如 <VariableEdit> / <UpdateVariable>），照常保留在回复末尾。')
+  }
+  return lines.join('\n')
+}
+
+/**
  * Assemble the complete system prompt sections + stats for a Tavern session.
  *
  * Aligns cleanly with SillyTavern prompt structure:
@@ -354,7 +416,17 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     assistantChars: input.config.worldbookScanAssistantChars,
     maxEntries: input.config.worldbookMaxEntries,
   }
-  const scanText =
+  const activeExtInjections = Array.isArray(input.extensionInjections)
+    ? sortPromptInjections(
+        input.extensionInjections.filter((e) => e && e.enabled !== false && typeof e.text === 'string' && e.text.trim().length > 0),
+      )
+    : []
+  const extScanExtras = activeExtInjections
+    .filter((e) => e.scan)
+    .map((e) => e.text.trim())
+    .filter(Boolean)
+    .join('\n\n')
+  const baseScanText =
     input.recentMessages && input.recentMessages.length > 0
       ? buildWorldbookHaystack(input.recentMessages, scanOptions)
       : buildWorldbookHaystack([{ role: 'user', text: input.recentText }], {
@@ -362,11 +434,12 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
           userOnly: false,
           assistantChars: 0,
         })
+  const scanText = extScanExtras ? `${baseScanText}\n\n${extScanExtras}` : baseScanText
   const wbResult = selectWorldbookEntries(
     input.worldbooks,
     scanText,
     input.binding.worldbookMode,
-    48000,
+    96000,
     scanOptions,
   )
   const ejsCtx: EjsEvalContext = {
@@ -454,6 +527,25 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
       content: sanitizePromptText(authorNoteText),
       injectionDepth: authorNoteDepth,
     })
+  }
+  const extBeforeBlocks: Array<{ role: PromptRoleSegment['role']; text: string }> = []
+  const extAfterBlocks: Array<{ role: PromptRoleSegment['role']; text: string }> = []
+  const extInChatFlatTexts: string[] = []
+  for (const ext of activeExtInjections) {
+    const rendered = renderCardOrLore(ext.text)
+    if (!rendered) continue
+    if (ext.position === 'before-prompt') {
+      extBeforeBlocks.push({ role: ext.role, text: rendered })
+    } else if (ext.position === 'in-chat') {
+      inChatInjections.push({
+        role: ext.role,
+        content: sanitizePromptText(rendered),
+        injectionDepth: ext.depth,
+      })
+      extInChatFlatTexts.push(rendered)
+    } else {
+      extAfterBlocks.push({ role: ext.role, text: rendered })
+    }
   }
   const pushPre = (text: string, role: PromptRoleSegment['role'] = 'system', layoutText?: string) => {
     if (!text) return
@@ -630,6 +722,31 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     segments.unshift(authorNoteText)
     preSegments.unshift(authorNoteText)
     preRoleSegments.unshift({ role: authorNoteRole, content: authorNoteText })
+  }
+  if (extBeforeBlocks.length > 0) {
+    for (let i = extBeforeBlocks.length - 1; i >= 0; i--) {
+      const blk = extBeforeBlocks[i]!
+      segments.unshift(blk.text)
+      preSegments.unshift(blk.text)
+      preRoleSegments.unshift({ role: blk.role, content: blk.text })
+    }
+  }
+  for (const blk of extAfterBlocks) {
+    pushPostBeforeAssistantPrefill(blk.text, blk.role)
+  }
+  for (const flatTxt of extInChatFlatTexts) {
+    // In non-rewrite DSH mode, still surface in-chat extension injections at tail of system prompt.
+    segments.push(flatTxt)
+  }
+
+  // Harmonize writing-preset story envelope (e.g. <game>) with card media rules (<img>/<video>/<audio>)
+  const harmonyNote = buildPresetCardHarmonyNote(
+    allEvaluated,
+    [cardText, wbBeforeText, wbAfterText].filter(Boolean).join('\n'),
+    input.card,
+  )
+  if (harmonyNote) {
+    pushPostBeforeAssistantPrefill(harmonyNote, 'system')
   }
 
   if (personaText && input.persona?.position === 'depth') {

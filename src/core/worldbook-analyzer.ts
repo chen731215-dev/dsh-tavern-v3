@@ -118,7 +118,7 @@ export function analyzeWorldbookHealth(
     risks.push({
       kind: 'constant-quota',
       severity: 'warn',
-      message: `常驻蓝灯词条（${constantList.length} 条）已超过单次上限（${maxEntries} 条），所有绿灯关键词词条都将被挤出窗口。`,
+      message: `常驻蓝灯词条（${constantList.length} 条）超过默认单次上限（${maxEntries} 条）；插件会自动全量保留蓝灯词条并额外保底 ${Math.min(maxEntries, 6)} 条绿灯槽位，若需更多绿灯可调大世界书单次上限。`,
       entryIds: constantList.map((e) => e.id),
     })
   } else if (constantList.length >= Math.ceil(maxEntries * 0.75) && keywordList.length > 0) {
@@ -167,7 +167,7 @@ export function analyzeWorldbookHealth(
     [virtualBook],
     testText,
     'inherit',
-    48000,
+    96000,
     { maxEntries, depth: 2, userOnly: false },
   )
   const traceById = new Map(trace.items.map((item) => [item.entryId, item]))

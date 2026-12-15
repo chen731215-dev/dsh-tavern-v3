@@ -7,6 +7,9 @@
  * and Tavern UI containers. Disposes cleanly inside `ctx.effect`.
  */
 
+import { clientExtensionRuntime } from '../extension-bridge'
+import { stCompatRuntime } from '../st-compat-runtime'
+import { stChatDomBridge } from '../st-dom-bridge'
 import { tavernStore } from '../store'
 import {
   decorateMessageElement,
@@ -120,6 +123,7 @@ export function startTavernObserver(): () => void {
         lastSessionKey = ''
         disposeAllMessageDecorations()
       }
+      stChatDomBridge.clear()
       return
     }
     const snap = tavernStore.getSnapshot()
@@ -132,6 +136,13 @@ export function startTavernObserver(): () => void {
     for (let i = 0; i < targets.length; i++) {
       const depth = (targets.length - 1 - i) * 2
       decorateMessageElement(targets[i]!, detail, depth)
+    }
+    if (stCompatRuntime.hasActiveCompat()) {
+      stChatDomBridge.sync(targets, detail, (ev, payload) =>
+        clientExtensionRuntime.publicApi.eventSource.emit(ev, payload),
+      )
+    } else {
+      stChatDomBridge.clear()
     }
   }
 
@@ -150,6 +161,7 @@ export function startTavernObserver(): () => void {
         lastSessionKey = ''
         disposeAllMessageDecorations()
       }
+      stChatDomBridge.clear()
       return
     }
     const snap = tavernStore.getSnapshot()
@@ -200,6 +212,9 @@ export function startTavernObserver(): () => void {
   const unsubStore = tavernStore.subscribe(() => {
     syncWithStore()
   })
+  const unsubStCompat = stCompatRuntime.subscribe(() => {
+    scheduleSweep()
+  })
 
   // Initial pass if already on an enabled session
   syncWithStore()
@@ -228,6 +243,8 @@ export function startTavernObserver(): () => void {
     }
     observer.disconnect()
     unsubStore()
+    unsubStCompat()
+    stChatDomBridge.clear()
     disposeAllMessageDecorations()
     disposeAllHuds()
   }

@@ -5,11 +5,13 @@
  * Also registers DSH `inputActions` into `tavernStore` for clean Lexical text delivery.
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { stripGreetingEnvelopes } from '../../core/macro-engine'
+import { resolveInteractiveGreeting } from '../../core/regex-engine'
 import { api } from '../api'
-import { IconChevron, IconPlay, IconX } from '../components/Icons'
+import { IconChevron, IconPlay, IconSparkles, IconX } from '../components/Icons'
 import { Badge, Button, monogramGradient } from '../components/ui'
+import { openHudFloat } from '../renderer/sandbox-hud'
 import { tavernStore, useBootstrap, useSessionDetail, type DshInputActionsLike } from '../store'
 import { StreamStatusBanner } from './StreamStatusBanner'
 
@@ -115,6 +117,28 @@ export function HeroLauncher({
     }
   }, [sessionId, detail?.card?.id, detail?.binding.greetingIndex, detail?.defaultGreetingIndex])
 
+  const greetingsList = detail?.greetings ?? []
+  const safeGreetingIdx =
+    greetingsList.length > 0
+      ? ((greetingIdx % greetingsList.length) + greetingsList.length) % greetingsList.length
+      : 0
+  const currentGreetingRaw = greetingsList[safeGreetingIdx] ?? ''
+  const interactiveGreeting = useMemo(() => {
+    if (!detail?.binding.enabled || !currentGreetingRaw) return null
+    return resolveInteractiveGreeting(currentGreetingRaw, detail.activeRegexRules, {
+      char: detail.card?.name || '角色',
+      user: detail.persona?.name || '用户',
+      persona: detail.persona?.description || '',
+    })
+  }, [
+    detail?.binding.enabled,
+    detail?.activeRegexRules,
+    detail?.card?.name,
+    detail?.persona?.name,
+    detail?.persona?.description,
+    currentGreetingRaw,
+  ])
+
   if (!sessionId) {
     return null
   }
@@ -184,12 +208,44 @@ export function HeroLauncher({
     )
   }
 
-  const greetings = detail.greetings
+  const greetings = greetingsList
   if (!greetings || greetings.length === 0) return streamBanner
 
-  const safeIdx = ((greetingIdx % greetings.length) + greetings.length) % greetings.length
-  const currentRaw = greetings[safeIdx] ?? ''
+  const safeIdx = safeGreetingIdx
+  const currentRaw = currentGreetingRaw
   const snippet = stripGreetingEnvelopes(currentRaw).replace(/\s+/g, ' ').slice(0, 140)
+
+  const handleOpenInteractiveGreeting = async () => {
+    if (!interactiveGreeting) return
+    setPreparing(true)
+    try {
+      // Seed initial <VariableInsert> / <initvar> from greeting into session variables first
+      await api.prepareGreeting(sessionId, { index: safeIdx, replace: false }).catch(() => null)
+      const latestDetail = (await tavernStore.loadSession(sessionId, true).catch(() => null)) || detail
+      let closeModal: (() => void) | null = null
+      closeModal = openHudFloat(
+        `${detail.card?.name || '角色'} · ${interactiveGreeting.title}`,
+        interactiveGreeting.html,
+        {
+          sessionId,
+          charName: detail.card?.name || '角色',
+          userName: detail.persona?.name || '用户',
+          initialVars: latestDetail?.variables?.state ?? detail.variables?.state ?? null,
+          messageText: currentRaw,
+          modal: true,
+          subtitle: '填写开局设定并点击确认后，将自动填入下方输入框',
+          onDelivered: () => {
+            closeModal?.()
+            setDismissed(true)
+          },
+        },
+      )
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '打开开局界面失败', 'err')
+    } finally {
+      setPreparing(false)
+    }
+  }
 
   const handleInsertGreeting = async () => {
     setPreparing(true)
@@ -265,8 +321,13 @@ export function HeroLauncher({
                     开场白 {safeIdx + 1} / {greetings.length}
                   </Badge>
                 )}
+                {interactiveGreeting && <Badge tone="success">交互开局页</Badge>}
               </div>
-              <div className="tv3-hero-snippet">{snippet || '（空白开场白）'}</div>
+              <div className="tv3-hero-snippet">
+                {interactiveGreeting
+                  ? `检测到开局交互界面（${interactiveGreeting.title}），点击右侧「打开开局界面」可先填写设定/预览视频再开局`
+                  : snippet || '（空白开场白）'}
+              </div>
             </div>
 
             <div className="tv3-hero-actions">
@@ -292,15 +353,37 @@ export function HeroLauncher({
                   </Button>
                 </>
               )}
-              <Button
-                variant="primary"
-                size="sm"
-                loading={preparing}
-                onClick={() => void handleInsertGreeting()}
-              >
-                <IconPlay size={12} />
-                <span>填充开场白</span>
-              </Button>
+              {interactiveGreeting ? (
+                <>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    loading={preparing}
+                    onClick={() => void handleOpenInteractiveGreeting()}
+                  >
+                    <IconSparkles size={12} />
+                    <span>打开开局界面</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={preparing}
+                    onClick={() => void handleInsertGreeting()}
+                  >
+                    <span>填充原文</span>
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={preparing}
+                  onClick={() => void handleInsertGreeting()}
+                >
+                  <IconPlay size={12} />
+                  <span>填充开场白</span>
+                </Button>
+              )}
               <Button
                 variant="secondary"
                 size="sm"

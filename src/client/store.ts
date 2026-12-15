@@ -18,7 +18,7 @@ export type WorkspaceTabId =
   | 'rules'
   | 'inspector'
   | 'guide'
-export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'comfyui' | 'integration'
+export type RulesSubTabId = 'regex' | 'render' | 'summary' | 'comfyui' | 'extensions' | 'integration'
 
 export interface DshInputActionsLike {
   setDraft?: (text: string) => void
@@ -394,7 +394,8 @@ class TavernStore {
     await this.loadBootstrap(true)
     const sid = this.state.activeSessionId
     if (sid) {
-      await this.loadSession(sid, true)
+      // Refresh active session in background so workspace saves/imports never stall on heavy sessions
+      void this.loadSession(sid, true)
     }
   }
 

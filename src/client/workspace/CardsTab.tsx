@@ -3,7 +3,8 @@
  */
 
 import { useEffect, useMemo, useState } from 'react'
-import type { CardImportResponse } from '../../core/api-contract'
+import type { CardImportRequest, CardImportResponse } from '../../core/api-contract'
+import { extractPngCardJson } from '../../core/card-parser'
 import type { CharacterCard } from '../../core/types'
 import { serializeInitvar } from '../../core/var-engine'
 import { api } from '../api'
@@ -32,9 +33,82 @@ import {
 import { tavernStore, useBootstrap } from '../store'
 
 interface PendingImport {
-  payload: DroppedFilePayload
+  request: CardImportRequest
+  sourceUrl?: string
   preview: CardImportResponse
   importEmbeddedWorldbook: boolean
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+/** Downsample a PNG data URL into a compact portrait thumbnail (<= ~60 KB) for fast upload & storage. */
+async function buildCompactAvatarThumbnail(pngBase64: string): Promise<string | undefined> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return undefined
+  return await new Promise<string | undefined>((resolve) => {
+    const img = new Image()
+    const timer = window.setTimeout(() => resolve(undefined), 3000)
+    img.onload = () => {
+      window.clearTimeout(timer)
+      try {
+        const maxSide = 360
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1))
+        const w = Math.max(1, Math.round((img.naturalWidth || maxSide) * scale))
+        const h = Math.max(1, Math.round((img.naturalHeight || maxSide) * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return resolve(undefined)
+        ctx.drawImage(img, 0, 0, w, h)
+        const webp = canvas.toDataURL('image/webp', 0.82)
+        if (webp.startsWith('data:image/webp;base64,') && webp.length < 320_000) {
+          return resolve(webp)
+        }
+        const jpeg = canvas.toDataURL('image/jpeg', 0.82)
+        return resolve(jpeg.length < 320_000 ? jpeg : undefined)
+      } catch {
+        resolve(undefined)
+      }
+    }
+    img.onerror = () => {
+      window.clearTimeout(timer)
+      resolve(undefined)
+    }
+    img.src = `data:image/png;base64,${pngBase64}`
+  })
+}
+
+/**
+ * Fast-path client-side PNG metadata extraction:
+ * For standard uncompressed `tEXt`/`iTXt` SillyTavern PNG cards (the vast majority),
+ * extracts compact JSON + downsampled portrait thumbnail locally so we upload ~150 KB
+ * instead of 15–30 MB base64 pixels twice. Falls back to full `fileBase64` for compressed `zTXt`.
+ */
+async function prepareCardImportRequest(payload: DroppedFilePayload): Promise<CardImportRequest> {
+  if (payload.isPng && payload.fileBase64) {
+    try {
+      const bytes = decodeBase64ToBytes(payload.fileBase64)
+      const parsed = extractPngCardJson(bytes)
+      const avatarDataUrl = await buildCompactAvatarThumbnail(payload.fileBase64)
+      return {
+        fileName: payload.fileName,
+        jsonText: JSON.stringify(parsed),
+        ...(avatarDataUrl ? { avatarDataUrl } : {}),
+      }
+    } catch {
+      // Compressed zTXt / iTXt chunk or non-standard PNG: fall back to Host inflateSync
+    }
+  }
+  return {
+    fileName: payload.fileName,
+    fileBase64: payload.fileBase64,
+    jsonText: payload.jsonText,
+  }
 }
 
 const GREETING_TEMPLATES: Array<{ label: string; text: string }> = [
@@ -68,6 +142,8 @@ export function CardsTab() {
   const [saving, setSaving] = useState(false)
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null)
   const [importing, setImporting] = useState(false)
+  const [urlImportOpen, setUrlImportOpen] = useState(false)
+  const [importUrlText, setImportUrlText] = useState('')
   const [batchMode, setBatchMode] = useState(false)
   const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([])
 
@@ -105,14 +181,13 @@ export function CardsTab() {
   const handleInspectFile = async (payload: DroppedFilePayload) => {
     setImporting(true)
     try {
+      const prepared = await prepareCardImportRequest(payload)
       const preview = await api.importCard({
-        fileName: payload.fileName,
-        fileBase64: payload.fileBase64,
-        jsonText: payload.jsonText,
+        ...prepared,
         dryRun: true,
       })
       setPendingImport({
-        payload,
+        request: prepared,
         preview,
         importEmbeddedWorldbook: Boolean(preview.inspection.embeddedWorldbook),
       })
@@ -130,10 +205,9 @@ export function CardsTab() {
     try {
       for (const payload of payloads) {
         try {
+          const prepared = await prepareCardImportRequest(payload)
           await api.importCard({
-            fileName: payload.fileName,
-            fileBase64: payload.fileBase64,
-            jsonText: payload.jsonText,
+            ...prepared,
             dryRun: false,
             importEmbeddedWorldbook: true,
           })
@@ -196,18 +270,64 @@ export function CardsTab() {
     )
   }
 
+  const handleImportFromUrl = async (directSave: boolean) => {
+    const cleanUrl = importUrlText.trim()
+    if (!cleanUrl) {
+      tavernStore.toast('请粘贴角色卡下载链接（支持 Discord / SillyTavern 快速导入 URL）', 'info')
+      return
+    }
+    setImporting(true)
+    try {
+      const res = await api.importCardFromUrl({
+        url: cleanUrl,
+        dryRun: !directSave,
+        importEmbeddedWorldbook: true,
+      })
+      if (directSave) {
+        setImportUrlText('')
+        setUrlImportOpen(false)
+        await tavernStore.refreshAll()
+        tavernStore.toast(`已从链接导入角色卡「${res.card?.name || res.inspection.card.name}」`, 'ok')
+        if (res.card?.id) setSelectedId(res.card.id)
+      } else {
+        setPendingImport({
+          request: {
+            fileName: cleanUrl.split('?')[0]?.split('/').pop() || 'remote-card.png',
+            jsonText: undefined,
+            fileBase64: undefined,
+          },
+          sourceUrl: cleanUrl,
+          preview: res,
+          importEmbeddedWorldbook: Boolean(res.inspection.embeddedWorldbook),
+        })
+      }
+    } catch (err) {
+      tavernStore.toast(err instanceof Error ? err.message : '从链接导入角色卡失败', 'err')
+    } finally {
+      setImporting(false)
+    }
+  }
+
   const handleConfirmImport = async () => {
     if (!pendingImport) return
     setImporting(true)
     try {
-      const res = await api.importCard({
-        fileName: pendingImport.payload.fileName,
-        fileBase64: pendingImport.payload.fileBase64,
-        jsonText: pendingImport.payload.jsonText,
-        dryRun: false,
-        importEmbeddedWorldbook: pendingImport.importEmbeddedWorldbook,
-      })
+      const res = pendingImport.sourceUrl
+        ? await api.importCardFromUrl({
+            url: pendingImport.sourceUrl,
+            dryRun: false,
+            importEmbeddedWorldbook: pendingImport.importEmbeddedWorldbook,
+          })
+        : await api.importCard({
+            ...pendingImport.request,
+            dryRun: false,
+            importEmbeddedWorldbook: pendingImport.importEmbeddedWorldbook,
+          })
       setPendingImport(null)
+      if (pendingImport.sourceUrl) {
+        setImportUrlText('')
+        setUrlImportOpen(false)
+      }
       await tavernStore.refreshAll()
       tavernStore.toast(`已导入角色卡「${res.card?.name || res.inspection.card.name}」`, 'ok')
       if (res.card?.id) setSelectedId(res.card.id)
@@ -599,7 +719,17 @@ export function CardsTab() {
             disabled={importing}
             onFile={handleInspectFile}
             onFiles={handleBatchImport}
+            onError={(err) => tavernStore.toast(err.message, 'err')}
           />
+          <Button
+            variant={urlImportOpen ? 'primary' : 'secondary'}
+            size="sm"
+            disabled={importing}
+            onClick={() => setUrlImportOpen((v) => !v)}
+          >
+            <IconDownload size={14} />
+            <span>URL 导入</span>
+          </Button>
           {cards.length > 0 && (
             <Button
               variant={batchMode ? 'primary' : 'secondary'}
@@ -618,6 +748,53 @@ export function CardsTab() {
           </Button>
         </div>
       </div>
+
+      {urlImportOpen && (
+        <div
+          className="tv3-card"
+          style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}
+        >
+          <div className="tv3-row-between">
+            <strong style={{ fontSize: 13 }}>通过 SillyTavern 快速导入 URL 导入角色卡</strong>
+            <Button variant="ghost" size="sm" onClick={() => setUrlImportOpen(false)}>
+              收起
+            </Button>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--tv3-text-2)' }}>
+            支持直接粘贴 Discord 附件链接（<code>cdn.discordapp.com/attachments/.../*.png?...</code>）或任意
+            PNG/JSON 角色卡直链，自动下载并解析内嵌世界书、正则与初始变量。
+          </div>
+          <div className="tv3-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <input
+              className="tv3-input"
+              style={{ flex: '1 1 320px' }}
+              value={importUrlText}
+              onChange={(e) => setImportUrlText(e.target.value)}
+              placeholder="粘贴角色卡 URL（例如 https://cdn.discordapp.com/attachments/.../xxx.png?...）"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !importing) void handleImportFromUrl(true)
+              }}
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={importing}
+              onClick={() => void handleImportFromUrl(false)}
+            >
+              预检
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={importing}
+              onClick={() => void handleImportFromUrl(true)}
+            >
+              <IconDownload size={13} />
+              <span>直接导入</span>
+            </Button>
+          </div>
+        </div>
+      )}
 
       {batchMode && (
         <div className="tv3-batch-bar">
@@ -667,6 +844,7 @@ export function CardsTab() {
                   label={importing ? '正在解析…' : '导入角色卡 (PNG/JSON)'}
                   disabled={importing}
                   onFile={handleInspectFile}
+                  onError={(err) => tavernStore.toast(err.message, 'err')}
                 />
                 <Button variant="primary" size="sm" onClick={() => void handleCreateBlank()}>
                   <IconPlus size={14} />
@@ -772,7 +950,7 @@ export function CardsTab() {
                   {pendingImport.preview.inspection.card.name}
                 </div>
                 <div className="tv3-field-hint" style={{ marginTop: 4 }}>
-                  文件：{pendingImport.payload.fileName}
+                  文件：{pendingImport.request.fileName}
                 </div>
                 <div className="tv3-row" style={{ marginTop: 8 }}>
                   <Badge>开场白 × {pendingImport.preview.inspection.summary.greetingCount}</Badge>

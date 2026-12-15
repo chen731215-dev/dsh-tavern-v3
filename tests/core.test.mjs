@@ -1870,3 +1870,222 @@ test('v3.4.0 Stream Diagnostics: classifies max-tokens, content-filter, timeout,
   assert.equal(ok.kind, 'ok')
   assert.equal(ok.isAbnormal, false)
 })
+
+test('Worldbook >maxEntries constant preservation + cascading ST video/img regex + <source src> media parser', () => {
+  // 1. A card worldbook with 20 constant entries + 8 keyword hits under maxEntries=12
+  //    must keep ALL 20 constant entries (e.g. ⚙️格式 / ⚙️视频 / ⚙️插图 / ERA规则) AND reserve keyword slots!
+  const wb = {
+    id: 'wb-large-const',
+    name: '大世界多媒体卡',
+    enabled: true,
+    triggerMode: 'keyword',
+    source: 'embedded',
+    updatedAt: 1,
+    entries: [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `const-${i}`,
+        name: i === 17 ? '⚙️视频' : i === 19 ? 'ERA操作规则' : `常驻_${i}`,
+        keys: [],
+        content: `常驻规则_${i}`,
+        enabled: true,
+        constant: true,
+        order: 1990 + i,
+        position: i >= 13 ? 'after' : 'before',
+      })),
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `kw-${i}`,
+        name: `角色档案_${i}`,
+        keys: ['糖糖'],
+        content: `糖糖设定_${i}`,
+        enabled: true,
+        constant: false,
+        order: 100 + i,
+        position: 'before',
+      })),
+    ],
+  }
+  const sel = core.selectWorldbookEntries([wb], '糖糖在直播间', 'keyword', 48000, { maxEntries: 12 })
+  assert.ok(sel.matchedNames.includes('⚙️视频'), 'Constant entry #17 (⚙️视频) must NEVER be truncated by maxEntries=12')
+  assert.ok(sel.matchedNames.includes('ERA操作规则'), 'Constant entry #19 (ERA操作规则) must NEVER be truncated')
+  assert.equal(sel.matchedNames.filter((n) => n.startsWith('常驻_') || n === '⚙️视频' || n === 'ERA操作规则').length, 20)
+  assert.equal(sel.matchedNames.filter((n) => n.startsWith('角色档案_')).length, 6, 'Must reserve 6 keyword slots when constant >= maxEntries')
+
+  // 1b. Huge global full-mode worldbook with low order (0..5) must NEVER crowd out embedded card rules (order 9999)
+  const hugeGlobal = {
+    id: 'wb-global-huge',
+    name: '超大全局全量世界书',
+    enabled: true,
+    triggerMode: 'full',
+    source: 'global',
+    updatedAt: 1,
+    entries: Array.from({ length: 6 }, (_, i) => ({
+      id: `g-${i}`,
+      name: `全局大条目_${i}`,
+      keys: [],
+      content: '全'.repeat(10000),
+      enabled: true,
+      constant: false,
+      order: i,
+      position: 'before',
+    })),
+  }
+  const budgetSel = core.selectWorldbookEntries([hugeGlobal, wb], '糖糖在直播间', 'inherit', 35000, { maxEntries: 12 })
+  assert.ok(budgetSel.matchedNames.includes('⚙️视频'), 'Embedded card ⚙️视频 must take priority over global full-mode entries under tight char budget')
+  assert.ok(budgetSel.matchedNames.includes('ERA操作规则'), 'Embedded card ERA rules must take priority over global full-mode entries')
+
+  // 2. Cascading ST display regex: story-wrapper <!DOCTYPE html> rule followed by <video> & <img> rules
+  //    must transform media tags INSIDE the captured document artifact without emitting duplicate detached cards.
+  const rules = [
+    {
+      id: 'r-reader',
+      name: '正文美化',
+      findRegex: '/<now_plot>([\\s\\S]*?)<\\/now_plot>/is',
+      replaceString: '<!DOCTYPE html><html><body><div id="readingContent">$1</div></body></html>',
+      placement: [2],
+      markdownOnly: true,
+      promptOnly: false,
+    },
+    {
+      id: 'r-video',
+      name: '视频',
+      findRegex: '/<video>([\\s\\S]*?)<\\/video>/g',
+      replaceString: '<div style="width:100%"><video controls src="https://cdn.example.com/v/$1.mp4"></video></div>',
+      placement: [2],
+      markdownOnly: true,
+      promptOnly: false,
+    },
+    {
+      id: 'r-img',
+      name: 'CG插图',
+      findRegex: '/<img>(.*?)<\\/img>/gi',
+      replaceString: '<img src="https://cdn.example.com/i/$1.webp" alt="$1" />',
+      placement: [2],
+      markdownOnly: true,
+      promptOnly: false,
+    },
+  ]
+  const sample = '<now_plot>剧情正文\n<img>SFW/糖糖/开心1</img>\n<video>NSFW/糖糖/足交1</video></now_plot>'
+  const cascaded = core.applyRegexRules(sample, rules, { placement: 2, mode: 'display', depth: 0 })
+  assert.equal(cascaded.renderedArtifacts.length, 1, 'Media inside story-wrapper must cascade in-place without duplicating detached media blocks')
+  assert.equal(cascaded.renderedArtifacts[0].dialect, 'document')
+  assert.ok(cascaded.renderedArtifacts[0].html.includes('https://cdn.example.com/v/NSFW/糖糖/足交1.mp4'))
+  assert.ok(cascaded.renderedArtifacts[0].html.includes('https://cdn.example.com/i/SFW/糖糖/开心1.webp'))
+  assert.ok(!cascaded.renderedArtifacts[0].html.includes('<video>NSFW/'))
+
+  // 3. Without story-wrapper, standalone video/img emit native 'media' artifacts, and <source src> works too
+  const standalone = core.applyRegexRules(sample, rules.slice(1), { placement: 2, mode: 'display', depth: 0 })
+  assert.equal(standalone.renderedArtifacts.length, 2)
+  assert.equal(standalone.renderedArtifacts[0].dialect, 'media')
+  assert.equal(standalone.renderedArtifacts[1].dialect, 'media')
+
+  const nestedSourceMedia = core.parseSafeMediaElements(
+    '<div><video controls muted><source src="https://cdn.example.com/clip.mp4" type="video/mp4"></video><audio controls><source src="https://cdn.example.com/bgm.mp3" type="audio/mpeg"></audio></div>',
+  )
+  assert.equal(nestedSourceMedia.length, 2)
+  assert.equal(nestedSourceMedia[0].tag, 'video')
+  assert.equal(nestedSourceMedia[0].src, 'https://cdn.example.com/clip.mp4')
+  assert.equal(nestedSourceMedia[1].tag, 'audio')
+  assert.equal(nestedSourceMedia[1].src, 'https://cdn.example.com/bgm.mp3')
+
+  // 4. Interactive startup greeting detection (e.g. 【主页】 setup form + direct HTML greeting)
+  const startupRules = [
+    {
+      id: 'r-home',
+      name: '主页',
+      findRegex: '【主页】',
+      replaceString: '```html\n<!DOCTYPE html><html><body><form id="setup">选择开局模式</form></body></html>\n```',
+      placement: [1, 2],
+      markdownOnly: true,
+      promptOnly: false,
+    },
+  ]
+  const interactive = core.resolveInteractiveGreeting('【主页】\n\n<VariableInsert>{"mode":"A"}</VariableInsert>', startupRules)
+  assert.ok(interactive, 'Greeting triggering a document/fragment homepage rule must be detected')
+  assert.equal(interactive.title, '主页')
+  assert.ok(interactive.html.includes('<form id="setup">'))
+  assert.equal(core.resolveInteractiveGreeting('普通的纯文本开场白。', startupRules), null)
+
+  // 5. Preset-Card auto-harmony: when a <game> writing preset coexists with a <now_plot> video/img card,
+  //    prompt-builder emits a post-history compatibility bridge before any assistant prefill
+  const harmonyPrompt = core.buildSystemPrompt({
+    card: {
+      id: 'c-mm',
+      name: '多媒体卡',
+      description: '设定',
+      personality: '',
+      scenario: '',
+      firstMessage: '',
+      alternateGreetings: [],
+      tags: [],
+      regexScripts: [
+        { id: 'rv', name: '视频', findRegex: '/<video>(.*?)<\\/video>/g', replaceString: '<video src="https://x/$1.mp4"></video>', placement: [2], markdownOnly: true },
+        { id: 'ri', name: '插图', findRegex: '/<img>(.*?)<\\/img>/g', replaceString: '<img src="https://x/$1.webp"/>', placement: [2], markdownOnly: true },
+      ],
+      helperScripts: [],
+      initvarData: null,
+      compatSummary: {},
+      updatedAt: 1,
+    },
+    persona: null,
+    worldbooks: [
+      {
+        id: 'wb-mm',
+        name: '卡内书',
+        enabled: true,
+        triggerMode: 'keyword',
+        source: 'embedded',
+        updatedAt: 1,
+        entries: [
+          { id: 'e1', name: '⚙️视频', keys: [], content: '插入到<now_plot>：<video>NSFW/a/1</video>', enabled: true, constant: true, order: 1, position: 'after' },
+          { id: 'e2', name: '⚙️插图', keys: [], content: '插入到<now_plot>：<img>SFW/a/1</img>', enabled: true, constant: true, order: 2, position: 'after' },
+        ],
+      },
+    ],
+    writingPreset: {
+      id: 'wp-meow',
+      name: '猫神',
+      slotOrder: ['@slot:worldInfoBefore', '@slot:charDescription', '@slot:worldInfoAfter', '@slot:chatHistory', 'jailbreak', 'prefill'],
+      modules: [
+        { id: 'jailbreak', name: '格式', role: 'user', content: '正文要用<game></game>标签包上', enabled: true },
+        { id: 'prefill', name: '预填', role: 'assistant', content: '<think_nya>', enabled: true },
+      ],
+      updatedAt: 1,
+    },
+    binding: {
+      sessionId: 's-h',
+      enabled: true,
+      cardId: 'c-mm',
+      writingPresetId: 'wp-meow',
+      personaId: null,
+      worldbookIds: ['wb-mm'],
+      worldbookMode: 'inherit',
+      greetingIndex: 0,
+      authorNote: '',
+      updatedAt: 1,
+    },
+    config: {
+      defaultCardId: null, defaultWritingPresetId: null, defaultPersonaId: null,
+      defaultWorldbookMode: 'keyword', extraPrompt: '', antiClicheEnabled: false,
+      bannedWords: [], restrictCodingTools: false, allowWebSearchHint: false,
+      injectVariablesToPrompt: false, nsfwEnabled: false, nsfwPrompt: '',
+      enableCardHtmlSandbox: true, enableStatusFallback: true, enableDisplayRegex: true,
+      greetingRotation: 0,
+      summaryLlm: { mode: 'dsh', providerId: '', baseUrl: '', apiKey: '', model: '', autoSummary: false, autoSummaryInterval: 10 },
+      worldbookScanDepth: 2, worldbookScanUserOnly: true, worldbookScanAssistantChars: 400, worldbookMaxEntries: 12,
+      presetSamplingEnabled: true, tavernPromptIsolation: true, experimentalRequestRewrite: true,
+      requestRewriteStripCot: true, requestRewritePromptOnly: true, requestRewriteSplitHistory: true,
+      requestRewriteSuppressReasoning: false, spresetAutoCompat: true, requestRewriteAllowPrefill: false, pseudoReplyTool: '',
+    },
+    memory: null,
+    variables: null,
+    recentText: '',
+  })
+  const postSegs = harmonyPrompt.stLayout.postHistorySegments
+  const harmonyIdx = postSegs.findIndex((s) => s.content.includes('角色卡与写作预设协同规则'))
+  const prefillIdx = postSegs.findIndex((s) => s.role === 'assistant')
+  assert.ok(harmonyIdx >= 0, 'Harmony note must be appended to postHistorySegments when <game> preset clashes with <now_plot> media card')
+  assert.ok(harmonyIdx < prefillIdx, 'Harmony note must be inserted BEFORE trailing assistant prefill')
+  assert.ok(postSegs[harmonyIdx].content.includes('<img>...</img>'))
+  assert.ok(postSegs[harmonyIdx].content.includes('<video>...</video>'))
+  assert.ok(postSegs[harmonyIdx].content.includes('<game>'))
+})

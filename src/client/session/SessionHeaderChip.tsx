@@ -15,9 +15,11 @@ import type {
   WorldbookTriggerMode,
   WritingPreset,
 } from '../../core/types'
+import { resolveInteractiveGreeting } from '../../core/regex-engine'
 import { api } from '../api'
-import { IconExternal, IconTable, IconTavern } from '../components/Icons'
+import { IconExternal, IconSparkles, IconTable, IconTavern } from '../components/Icons'
 import { Badge, Button, Field, Modal, Toggle } from '../components/ui'
+import { openHudFloat } from '../renderer/sandbox-hud'
 import { tavernStore, useBootstrap, useSessionDetail } from '../store'
 import { SessionContextDiagnostics } from './SessionContextDiagnostics'
 import { PresetModulePickerCard, WorldbookPickerSection } from './SessionResourcePickers'
@@ -144,11 +146,52 @@ function buildDraftFromDetail(
 export function SessionHeaderChip({ sessionId }: SessionHeaderChipProps) {
   const { detail } = useSessionDetail(sessionId)
 
+  const greetingIdx = detail?.binding.greetingIndex ?? detail?.defaultGreetingIndex ?? 0
+  const greetings = detail?.greetings ?? []
+  const safeIdx = greetings.length > 0 ? ((greetingIdx % greetings.length) + greetings.length) % greetings.length : 0
+  const currentGreetingRaw = greetings[safeIdx] ?? ''
+  const interactiveGreeting = useMemo(() => {
+    if (!detail?.binding.enabled || !currentGreetingRaw) return null
+    return resolveInteractiveGreeting(currentGreetingRaw, detail.activeRegexRules, {
+      char: detail.card?.name || '角色',
+      user: detail.persona?.name || '用户',
+      persona: detail.persona?.description || '',
+    })
+  }, [
+    detail?.binding.enabled,
+    detail?.activeRegexRules,
+    detail?.card?.name,
+    detail?.persona?.name,
+    detail?.persona?.description,
+    currentGreetingRaw,
+  ])
+
   if (!sessionId) return null
   if (typeof window !== 'undefined' && window.self !== window.top) return null
 
   const enabled = Boolean(detail?.binding.enabled)
   const activeCardName = detail?.card?.name || (enabled ? '酒馆已开启' : '酒馆')
+
+  const handleOpenHomepage = () => {
+    if (!interactiveGreeting || !detail) return
+    let closeModal: (() => void) | null = null
+    closeModal = openHudFloat(
+      `${detail.card?.name || '角色'} · ${interactiveGreeting.title}`,
+      interactiveGreeting.html,
+      {
+        sessionId,
+        charName: detail.card?.name || '角色',
+        userName: detail.persona?.name || '用户',
+        initialVars: detail.variables?.state ?? null,
+        messageText: currentGreetingRaw,
+        modal: true,
+        subtitle: '角色名册 / 视频展示 / 开局设定（提交后将自动填入聊天输入框）',
+        onDelivered: () => {
+          closeModal?.()
+        },
+      },
+    )
+  }
 
   return (
     <div className="tv3-chip-wrap">
@@ -161,6 +204,18 @@ export function SessionHeaderChip({ sessionId }: SessionHeaderChipProps) {
         <IconTavern size={14} />
         <span className="tv3-header-chip-name">{activeCardName}</span>
       </button>
+
+      {enabled && interactiveGreeting && (
+        <Button
+          variant="ghost"
+          size="sm"
+          title={`打开「${interactiveGreeting.title}」交互界面 / 角色视频名册`}
+          onClick={handleOpenHomepage}
+        >
+          <IconSparkles size={13} />
+          <span>主页</span>
+        </Button>
+      )}
 
       {enabled && (
         <Button

@@ -12,6 +12,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { appendPluginLog, getCtxService } from '../storage/index'
 import { HttpError, describeRequestShape, sendErr, type RouteDeps } from './routes/http-utils'
 import { handleComfyUiRoute } from './routes/comfyui-routes'
+import { handleExtRoute } from './routes/ext-routes'
+import { handleStCompatModuleRoute } from './routes/st-compat-routes'
 import { handleInspectorLabRoute } from './routes/inspector-routes'
 import { handleLibraryRoute } from './routes/library-routes'
 import { handleSessionRoute } from './routes/session-routes'
@@ -21,7 +23,7 @@ export { type RouteDeps } from './routes/http-utils'
 
 /** Long-running inference/media endpoints where >2s response time is normal and expected. */
 const LONG_RUNNING_MUTATION_RE =
-  /^\/api\/tavern\/(?:comfyui\/(?:generate|edit|video|storyboard)|sessions\/[^/]+\/summarize)\/?$/
+  /^\/api\/tavern\/(?:cards\/import-url|comfyui\/(?:generate|edit|video|storyboard)|sessions\/[^/]+\/summarize|ext\/aux-llm|ext\/st-extensions\/(?:install\/[^/]+|[^/]+\/update))\/?$/
 
 /**
  * Create the standalone Node HTTP request handler for `/api/tavern/*`.
@@ -45,6 +47,10 @@ export function createTavernRequestHandler(
       let handled = false
       if (head === 'sessions') {
         handled = await handleSessionRoute(deps, method, segments, url, req, res)
+      } else if (head === 'st-compat') {
+        handled = await handleStCompatModuleRoute(method, segments, res)
+      } else if (head === 'ext') {
+        handled = await handleExtRoute(deps, method, segments, url, req, res)
       } else if (head === 'comfyui') {
         handled = await handleComfyUiRoute(deps, method, segments, url, req, res)
       } else if (head === 'inspector') {

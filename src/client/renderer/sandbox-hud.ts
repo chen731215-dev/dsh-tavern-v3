@@ -10,11 +10,13 @@
 
 import { toMvuCompatPayload } from '../../core/var-engine'
 import { api } from '../api'
+import { clientExtensionRuntime } from '../extension-bridge'
 import { tavernStore } from '../store'
 import { applyConvergentHeight, buildCardSandboxDocument } from './card-compat-shim'
 
 export interface HudMountOptions {
   title?: string
+  subtitle?: string
   sessionId: string
   charName: string
   userName: string
@@ -22,6 +24,14 @@ export interface HudMountOptions {
   messageText?: string
   collapsible?: boolean
   defaultOpen?: boolean
+  /** Allow `<audio>` autoplay inside this HUD (set false on historical turns so old BGMs don't overlap). */
+  allowAutoplay?: boolean
+  /** Open float as a spacious centered modal (ideal for interactive startup homepages / character-creation forms). */
+  modal?: boolean
+  width?: number
+  height?: number
+  /** Optional callback fired after the HUD fills or sends text into the host chat composer. */
+  onDelivered?: (mode: 'fill' | 'send') => void
 }
 
 interface HudRecord {
@@ -30,12 +40,21 @@ interface HudRecord {
   frame: HTMLIFrameElement
   curHeight: number
   naturalWidth: number
+  /** Explicit pixel width most recently applied to frame.style.width while scaled, or 0 when 100%. */
+  appliedScaledWidth: number
+  /** Timestamp when appliedScaledWidth was last raised; distinguishes rapid feedback loops from later tab switches. */
+  lastScaleAppliedAt: number
+  /** Consecutive times reported width grew strictly past appliedScaledWidth right after host widened the frame. */
+  widthFeedbackHits: number
+  /** Permanently disables host transform-scaling for this HUD once a viewport-coupled width feedback loop is detected. */
+  widthScaleLocked: boolean
   lastSmallDelta: number
   steadyHits: number
   locked: boolean
   isFloat: boolean
   /** Host-side transform scale when the card's natural width exceeds the iframe. */
   scale?: number
+  onDelivered?: (mode: 'fill' | 'send') => void
   dispose: () => void
 }
 
@@ -159,25 +178,98 @@ export function computeHudScaleLayout(
   }
 }
 
+export interface ConvergentWidthState {
+  isFloat: boolean
+  naturalWidth: number
+  appliedScaledWidth: number
+  lastScaleAppliedAt: number
+  widthFeedbackHits: number
+  widthScaleLocked: boolean
+}
+
+/**
+ * Pure convergence guard for host-side HUD width scaling.
+ *
+ * When an embedded card's width is coupled to the iframe viewport (e.g. `100%` +
+ * margin/padding/border/shadow or `100vw` + scrollbar), widening `frame.style.width`
+ * to `scrollWidth` triggers `resize` and increases `scrollWidth` again on every tick,
+ * causing `transform: scale(avail / naturalWidth)` to shrink the HUD infinitely.
+ *
+ * Detecting consecutive post-scale growth within 2s breaks the feedback loop and
+ * snaps the HUD back to crisp `100%` width while preserving scaling for genuinely
+ * fixed-width cards (whose `scrollWidth` stops growing once the iframe reaches it).
+ */
+export function applyConvergentNaturalWidth(
+  rec: ConvergentWidthState,
+  rawW: number,
+  availWidth: number,
+  now = Date.now(),
+): void {
+  if (rec.isFloat) return
+  if (!Number.isFinite(rawW) || rawW <= 0) return
+  if (rec.widthScaleLocked) {
+    rec.naturalWidth = 0
+    return
+  }
+
+  const wantW = Math.ceil(rawW)
+
+  // Already scaled: check whether widening the iframe caused the card to overflow AGAIN
+  if (rec.appliedScaledWidth > 0) {
+    if (wantW > rec.appliedScaledWidth + 2) {
+      if (now - rec.lastScaleAppliedAt < 2000) {
+        rec.widthFeedbackHits += 1
+        if (rec.widthFeedbackHits >= 2) {
+          rec.widthScaleLocked = true
+          rec.naturalWidth = 0
+          rec.appliedScaledWidth = 0
+          return
+        }
+      } else {
+        rec.widthFeedbackHits = 1
+      }
+      rec.naturalWidth = wantW
+      return
+    }
+    // Width stabilized at or below appliedScaledWidth: genuinely fixed-width card converged
+    rec.widthFeedbackHits = 0
+    if (availWidth > 0 && wantW <= availWidth + 2) {
+      rec.naturalWidth = wantW
+    }
+    return
+  }
+
+  rec.widthFeedbackHits = 0
+  rec.naturalWidth = wantW
+}
+
 /**
  * Synchronize iframe width, transform scale, and visual bottom-margin collapse
  * using the latest `naturalWidth` and `curHeight`.
  */
-function syncHudLayout(rec: HudRecord): void {
+function syncHudLayout(rec: HudRecord, now = Date.now()): void {
   if (rec.isFloat) return
   const frame = rec.frame
   if (frame.hidden || frame.style.display === 'none') return
   const avail = frame.parentElement?.clientWidth || frame.clientWidth
   if (!avail) return
-  const layout = computeHudScaleLayout(rec.naturalWidth, avail, rec.curHeight)
+  const layout = rec.widthScaleLocked
+    ? computeHudScaleLayout(0, avail, rec.curHeight)
+    : computeHudScaleLayout(rec.naturalWidth, avail, rec.curHeight)
   if (layout.scaled) {
     rec.scale = layout.scale
+    const nextWidth = Math.ceil(rec.naturalWidth)
+    if (rec.appliedScaledWidth !== nextWidth) {
+      rec.appliedScaledWidth = nextWidth
+      rec.lastScaleAppliedAt = now
+    }
     frame.style.width = layout.widthCss
     frame.style.transformOrigin = 'top left'
     frame.style.transform = layout.transformCss
     frame.style.marginBottom = layout.marginBottomCss
-  } else if (rec.scale) {
+  } else if (rec.scale || rec.appliedScaledWidth) {
     rec.scale = undefined
+    rec.appliedScaledWidth = 0
     frame.style.width = layout.widthCss
     frame.style.transform = layout.transformCss
     frame.style.marginBottom = layout.marginBottomCss
@@ -218,10 +310,27 @@ function onWindowMessage(e: MessageEvent): void {
     return
   }
 
+  if (op === 'audio-play') {
+    // Coordinate single active BGM across all mounted HUD iframes so multiple turns never overlap.
+    for (const other of registry.values()) {
+      if (other.uid === rec.uid) continue
+      try {
+        other.frame.contentWindow?.postMessage(
+          { __tvHudHost: other.uid, op: 'pause-audio' },
+          '*',
+        )
+      } catch {
+        // Ignore detached iframe
+      }
+    }
+    return
+  }
+
   if (op === 'height') {
     const rawW = Number(data.w)
+    const avail = rec.frame.parentElement?.clientWidth || rec.frame.clientWidth || 0
     if (Number.isFinite(rawW) && rawW > 0) {
-      rec.naturalWidth = rawW
+      applyConvergentNaturalWidth(rec, rawW, avail)
     }
     applyConvergentHeight(rec, Number(data.h))
     syncHudLayout(rec)
@@ -238,9 +347,41 @@ function onWindowMessage(e: MessageEvent): void {
     return
   }
 
+  if (op === 'fill') {
+    const text = typeof data.text === 'string' ? data.text.trim() : ''
+    if (text) {
+      const ok = tavernStore.deliverTextToComposer(text, rec.sessionId, data.replace !== false)
+      tavernStore.toast(
+        ok ? '已将开局设定填入下方输入框，检查后点击发送即可开始' : '未能写入输入框，请检查聊天界面',
+        ok ? 'ok' : 'err',
+      )
+      if (ok) rec.onDelivered?.('fill')
+    }
+    return
+  }
+
   if (op === 'send') {
     const text = typeof data.text === 'string' ? data.text.trim() : ''
     if (text) {
+      if (text.startsWith('/')) {
+        void clientExtensionRuntime.executeSlashCommand(text).then((res) => {
+          if (res.ok) {
+            rec.onDelivered?.('send')
+            return
+          }
+          const result = tavernStore.deliverTextAndSend(text, rec.sessionId)
+          tavernStore.toast(
+            result === 'sent'
+              ? '已发送角色卡指令'
+              : result === 'filled'
+                ? '已将角色卡指令填入输入框，请点发送'
+                : '未能写入输入框，请手动输入',
+            result === 'failed' ? 'err' : result === 'sent' ? 'ok' : 'info',
+          )
+          if (result !== 'failed') rec.onDelivered?.('send')
+        })
+        return
+      }
       // 卡内指令（sendMessageAsUser / triggerSlash）语义是「发送」，直接推进剧情；
       // 宿主不支持 submit 时退回填入输入框。
       const result = tavernStore.deliverTextAndSend(text, rec.sessionId)
@@ -252,6 +393,7 @@ function onWindowMessage(e: MessageEvent): void {
             : '未能写入输入框，请手动输入',
         result === 'failed' ? 'err' : result === 'sent' ? 'ok' : 'info',
       )
+      if (result !== 'failed') rec.onDelivered?.('send')
     }
     return
   }
@@ -330,6 +472,7 @@ function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: bool
     initialVars: opts.initialVars,
     kvSeed: readKvSeed(opts.sessionId),
     messageText: opts.messageText,
+    allowAutoplay: opts.allowAutoplay,
   })
   frame.srcdoc = srcdoc
 
@@ -339,10 +482,15 @@ function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: bool
     frame,
     curHeight: 120,
     naturalWidth: 0,
+    appliedScaledWidth: 0,
+    lastScaleAppliedAt: 0,
+    widthFeedbackHits: 0,
+    widthScaleLocked: false,
     lastSmallDelta: 0,
     steadyHits: 0,
     locked: false,
     isFloat,
+    onDelivered: opts.onDelivered,
     dispose: () => {
       registry.delete(uid)
       frame.remove()
@@ -356,25 +504,60 @@ function createSandboxedFrame(html: string, opts: HudMountOptions, isFloat: bool
  * Open a draggable, resizable floating HUD window.
  */
 export function openHudFloat(title: string, html: string, opts: HudMountOptions): () => void {
+  const isModal = opts.modal === true
+  let backdrop: HTMLDivElement | null = null
+
   const host = document.createElement('div')
   host.className = 'tv3-hud-float'
-  host.style.width = '460px'
-  host.style.height = '540px'
-  host.style.right = '28px'
-  host.style.bottom = '28px'
+  if (isModal) {
+    backdrop = document.createElement('div')
+    backdrop.className = 'tv3-modal-backdrop'
+    backdrop.style.zIndex = '9990'
+    host.style.position = 'relative'
+    host.style.width = `${opts.width ?? 960}px`
+    host.style.height = `${opts.height ?? 740}px`
+    host.style.maxWidth = '92vw'
+    host.style.maxHeight = '86vh'
+    host.style.right = 'auto'
+    host.style.bottom = 'auto'
+  } else {
+    host.style.width = `${opts.width ?? 460}px`
+    host.style.height = `${opts.height ?? 540}px`
+    host.style.right = '28px'
+    host.style.bottom = '28px'
+  }
 
   const header = document.createElement('div')
   header.className = 'tv3-hud-float-hd'
+  if (isModal) {
+    header.style.cursor = 'default'
+  }
+
+  const labelWrap = document.createElement('div')
+  labelWrap.style.display = 'flex'
+  labelWrap.style.alignItems = 'center'
+  labelWrap.style.gap = '10px'
+  labelWrap.style.minWidth = '0'
 
   const label = document.createElement('span')
   label.textContent = title || `${opts.charName || '角色'} 状态浮窗`
+  labelWrap.appendChild(label)
+
+  if (opts.subtitle) {
+    const sub = document.createElement('span')
+    sub.style.fontSize = '11.5px'
+    sub.style.fontWeight = '400'
+    sub.style.opacity = '0.72'
+    sub.textContent = opts.subtitle
+    labelWrap.appendChild(sub)
+  }
 
   const closeBtn = document.createElement('button')
   closeBtn.type = 'button'
   closeBtn.className = 'tv3-btn tv3-btn-ghost tv3-btn-sm'
   closeBtn.textContent = '关闭'
 
-  header.appendChild(label)
+  header.appendChild(labelWrap)
   header.appendChild(closeBtn)
 
   const body = document.createElement('div')
@@ -384,9 +567,14 @@ export function openHudFloat(title: string, html: string, opts: HudMountOptions)
 
   host.appendChild(header)
   host.appendChild(body)
-  document.body.appendChild(host)
+  if (backdrop) {
+    backdrop.appendChild(host)
+    document.body.appendChild(backdrop)
+  } else {
+    document.body.appendChild(host)
+  }
 
-  // Dragging support on title bar
+  // Dragging support on title bar (floating mode only)
   let dragStartX = 0
   let dragStartY = 0
   let origLeft = 0
@@ -409,17 +597,19 @@ export function openHudFloat(title: string, html: string, opts: HudMountOptions)
     window.removeEventListener('pointerup', onUp)
   }
 
-  header.addEventListener('pointerdown', (ev) => {
-    if ((ev.target as HTMLElement)?.closest('button')) return
-    const rect = host.getBoundingClientRect()
-    dragStartX = ev.clientX
-    dragStartY = ev.clientY
-    origLeft = rect.left
-    origTop = rect.top
-    dragging = true
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-  })
+  if (!isModal) {
+    header.addEventListener('pointerdown', (ev) => {
+      if ((ev.target as HTMLElement)?.closest('button')) return
+      const rect = host.getBoundingClientRect()
+      dragStartX = ev.clientX
+      dragStartY = ev.clientY
+      origLeft = rect.left
+      origTop = rect.top
+      dragging = true
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+    })
+  }
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === 'Escape') cleanup()
@@ -436,10 +626,16 @@ export function openHudFloat(title: string, html: string, opts: HudMountOptions)
     window.removeEventListener('pointerup', onUp)
     window.removeEventListener('keydown', onKeyDown)
     baseDispose()
-    host.remove()
+    if (backdrop) backdrop.remove()
+    else host.remove()
   }
   record.dispose = cleanup
 
+  if (backdrop) {
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) cleanup()
+    })
+  }
   closeBtn.addEventListener('click', cleanup)
   return cleanup
 }

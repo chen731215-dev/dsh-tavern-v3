@@ -2,7 +2,72 @@
  * Sandboxed card runtime — host message handler, vh rewrite & convergent height observer.
  */
 
-export const SHIM_VIEWPORT_AND_HEIGHT = `// Receive host live variable pushes & card-internal resizeIframe messages
+export const SHIM_VIEWPORT_AND_HEIGHT = `// 5b. Audio autoplay guard (historical turns) + single-active-BGM coordination
+var lastUserGestureAt = 0;
+var trackedAudios = [];
+function markUserGesture(){ lastUserGestureAt = Date.now(); }
+try {
+  document.addEventListener("pointerdown", markUserGesture, true);
+  document.addEventListener("click", markUserGesture, true);
+  document.addEventListener("keydown", markUserGesture, true);
+  document.addEventListener("touchstart", markUserGesture, true);
+} catch (_) {}
+
+function trackAudioEl(el){
+  if (!el) return;
+  if (trackedAudios.indexOf(el) === -1) {
+    trackedAudios.push(el);
+    if (trackedAudios.length > 24) trackedAudios.shift();
+  }
+}
+
+function isAudioAutoplayBlocked(){
+  return BOOT.allowAutoplay === false && (Date.now() - lastUserGestureAt > 1200);
+}
+
+function pauseAllLocalAudio(){
+  try {
+    var list = document.querySelectorAll("audio");
+    for (var i = 0; i < list.length; i++) {
+      try { list[i].pause(); } catch (_) {}
+    }
+  } catch (_) {}
+  for (var j = 0; j < trackedAudios.length; j++) {
+    try { trackedAudios[j].pause(); } catch (_) {}
+  }
+}
+
+try {
+  if (typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === "function") {
+    var origMediaPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function(){
+      if (this && this.tagName === "AUDIO") {
+        trackAudioEl(this);
+        if (isAudioAutoplayBlocked()) {
+          try { this.removeAttribute("autoplay"); this.pause(); } catch (_) {}
+          return Promise.resolve();
+        }
+        postHost({ op: "audio-play" });
+      }
+      return origMediaPlay.apply(this, arguments);
+    };
+  }
+} catch (_) {}
+
+try {
+  document.addEventListener("play", function(ev){
+    var t = ev && ev.target;
+    if (!t || t.tagName !== "AUDIO") return;
+    trackAudioEl(t);
+    if (isAudioAutoplayBlocked()) {
+      try { t.removeAttribute("autoplay"); t.pause(); } catch (_) {}
+      return;
+    }
+    postHost({ op: "audio-play" });
+  }, true);
+} catch (_) {}
+
+// Receive host live variable pushes & card-internal resizeIframe messages
 window.addEventListener("message", function(ev){
   var d = ev && ev.data;
   if (!d || typeof d !== "object") return;
@@ -11,11 +76,15 @@ window.addEventListener("message", function(ev){
     return;
   }
   if (d.__tvHudHost !== BOOT.uid) return;
+  if (d.op === "pause-audio") {
+    pauseAllLocalAudio();
+    return;
+  }
   if (d.op === "vars" && isObj(d.vars)) {
     stateStore.stat_data = isObj(d.vars.stat_data) ? clone(d.vars.stat_data) : clone(d.vars);
     chatMessages[0].variables = [clone(stateStore)];
     eventEmit(mvuEvents.VARIABLE_UPDATE_ENDED, clone(stateStore));
-    eventEmit("era:writeDone", clone(stateStore.stat_data));
+    eventEmit("era:writeDone", buildEraWriteDoneDetail());
     eventEmit(tavernEvents.MESSAGE_UPDATED, 0);
     return;
   }
@@ -136,6 +205,7 @@ window.addEventListener("load", function(){
   rewriteViewportHeights();
   reportHeight();
   eventEmit(mvuEvents.VARIABLE_INITIALIZED, clone(stateStore));
+  eventEmit("era:writeDone", buildEraWriteDoneDetail());
 });
 window.addEventListener("resize", function(){
   scheduleMeasure();

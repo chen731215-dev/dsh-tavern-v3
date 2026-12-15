@@ -149,13 +149,19 @@ function sendUserMessage(text, replace){
 }
 window.sendUserMessage = sendUserMessage;
 
-// Virtual #send_textarea / #send_but bridge for ST option cards (e.g. Meowssiah)
+function fillUserMessage(text, replace){
+  var cleaned = String(text || "").trim();
+  if (cleaned) postHost({ op: "fill", text: cleaned, replace: replace !== false });
+}
+
+// Virtual #send_textarea / #send_but bridge for ST option cards & interactive startup homepages
 (function installVirtualComposerBridge(){
   if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
   var origGetById = document.getElementById.bind(document);
+  var origQuerySelector = typeof document.querySelector === "function" ? document.querySelector.bind(document) : null;
   var virtualInput = null;
   var virtualSendBtn = null;
-  var pendingSendTimer = 0;
+  var pendingFillTimer = 0;
 
   function ensureVirtualInput(){
     if (virtualInput) return virtualInput;
@@ -165,6 +171,7 @@ window.sendUserMessage = sendUserMessage;
       virtualInput.style.display = "none";
     } catch (_) {
       virtualInput = {
+        tagName: "TEXTAREA",
         value: "",
         focus: function(){},
         setSelectionRange: function(){},
@@ -173,12 +180,12 @@ window.sendUserMessage = sendUserMessage;
       };
     }
     var scheduleFill = function(){
-      if (pendingSendTimer) clearTimeout(pendingSendTimer);
-      pendingSendTimer = setTimeout(function(){
-        pendingSendTimer = 0;
+      if (pendingFillTimer) clearTimeout(pendingFillTimer);
+      pendingFillTimer = setTimeout(function(){
+        pendingFillTimer = 0;
         var val = String(virtualInput.value || "").trim();
-        if (val) sendUserMessage(val, true);
-      }, 0);
+        if (val) fillUserMessage(val, true);
+      }, 60);
     };
     if (typeof virtualInput.addEventListener === "function") {
       virtualInput.addEventListener("input", scheduleFill);
@@ -190,8 +197,9 @@ window.sendUserMessage = sendUserMessage;
   function ensureVirtualSendBtn(){
     if (virtualSendBtn) return virtualSendBtn;
     virtualSendBtn = {
+      tagName: "BUTTON",
       click: function(){
-        if (pendingSendTimer) { clearTimeout(pendingSendTimer); pendingSendTimer = 0; }
+        if (pendingFillTimer) { clearTimeout(pendingFillTimer); pendingFillTimer = 0; }
         var val = virtualInput ? String(virtualInput.value || "").trim() : "";
         if (val) sendUserMessage(val, true);
       }
@@ -204,10 +212,36 @@ window.sendUserMessage = sendUserMessage;
       var real = origGetById(id);
       if (real) return real;
       if (id === "send_textarea") return ensureVirtualInput();
-      if (id === "send_but") return ensureVirtualSendBtn();
+      if (id === "send_but" || id === "send_button") return ensureVirtualSendBtn();
       return null;
     };
   } catch (_) {}
+
+  if (origQuerySelector) {
+    try {
+      document.querySelector = function(sel){
+        var real = origQuerySelector(sel);
+        if (real) return real;
+        var s = String(sel || "").trim();
+        if (
+          s === "#send_textarea" ||
+          s === "textarea#send_textarea" ||
+          s === "textarea.mdHotkeys"
+        ) {
+          return ensureVirtualInput();
+        }
+        if (
+          s === "#send_but" ||
+          s === "#send_button" ||
+          s === "div#send_but" ||
+          s === "button#send_but"
+        ) {
+          return ensureVirtualSendBtn();
+        }
+        return null;
+      };
+    } catch (_) {}
+  }
 })();
 
 function triggerSlash(cmd){

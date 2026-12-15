@@ -73,6 +73,11 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
                 `Inherited Tavern binding/state onto forked session ${sid} (card=${inherited.cardId ?? 'none'})`,
               )
             }
+            deps.extensionRegistry?.emit('session:created', {
+              sessionId: sid,
+              isSeeded,
+              inherited: Boolean(inherited),
+            })
           } catch (err) {
             appendPluginLog(paths, 'WARN', 'session/created fork inheritance check failed', err)
           }
@@ -185,6 +190,13 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
               }
 
               runtime.lastAppliedPromptStamp.set(sessionId, stamp)
+              if (binding.enabled) {
+                deps.extensionRegistry?.emit('turn:before', {
+                  sessionId,
+                  cardId: binding.cardId,
+                  writingPresetId: binding.writingPresetId,
+                })
+              }
             }
           } catch (err) {
             appendPluginLog(paths, 'WARN', 'agent/pre-step prompt-stamp check failed', err)
@@ -334,6 +346,27 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
             }
 
             if (!isSummarizableTurnEndReason(rawReason)) return
+
+            // Decay TTL-bounded extension prompt injections (e.g. one-shot director events) & notify extensions
+            if (binding.enabled) {
+              try {
+                const decayed = deps.extStore?.decaySessionPromptInjections(sessionId)
+                if (decayed && decayed.removedKeys.length > 0) {
+                  deps.extensionRegistry?.emit('prompt:injections-changed', {
+                    sessionId,
+                    injections: decayed.remaining,
+                    removedKeys: decayed.removedKeys,
+                  })
+                }
+                deps.extensionRegistry?.emit('turn:after', {
+                  sessionId,
+                  reason: rawReason,
+                })
+              } catch {
+                // Non-fatal extension lifecycle hook
+              }
+            }
+
             if (inFlightSummaries.has(sessionId)) return
 
             const lastFailureAt = failureCooldowns.get(sessionId)

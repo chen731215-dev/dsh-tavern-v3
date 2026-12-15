@@ -10,6 +10,8 @@ import { Badge, Button } from '../components/ui'
 export interface SidebarMemoryPanelProps {
   greetings: string[]
   safeGreetingIndex: number
+  hasInteractiveGreeting?: boolean
+  onOpenInteractiveGreeting?: () => void
   onChangeGreetingIndex: (nextIndex: number) => void
   onInsertGreeting: () => void
   memoryItems: MemoryItem[]
@@ -26,6 +28,8 @@ export interface SidebarMemoryPanelProps {
 export function SidebarMemoryPanel({
   greetings,
   safeGreetingIndex,
+  hasInteractiveGreeting,
+  onOpenInteractiveGreeting,
   onChangeGreetingIndex,
   onInsertGreeting,
   memoryItems,
@@ -73,7 +77,13 @@ export function SidebarMemoryPanel({
                   </Button>
                 </>
               )}
-              <Button variant="primary" size="sm" onClick={onInsertGreeting}>
+              {hasInteractiveGreeting && onOpenInteractiveGreeting && (
+                <Button variant="primary" size="sm" onClick={onOpenInteractiveGreeting}>
+                  <IconSparkles size={12} />
+                  <span>交互主页</span>
+                </Button>
+              )}
+              <Button variant={hasInteractiveGreeting ? 'secondary' : 'primary'} size="sm" onClick={onInsertGreeting}>
                 <IconPlay size={12} />
                 <span>填入</span>
               </Button>

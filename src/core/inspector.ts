@@ -169,7 +169,7 @@ export function traceWorldbookSelection(
   books: Worldbook[],
   recentText: string,
   overrideMode: 'inherit' | WorldbookTriggerMode = 'inherit',
-  maxChars = 48_000,
+  maxChars = 96_000,
   options: WorldbookScanOptions = {},
   ejsCtx?: EjsEvalContext,
 ): WorldbookTraceReport {
@@ -275,9 +275,11 @@ export function traceWorldbookSelection(
   let kept: Candidate[]
   const evictedMax: Candidate[] = []
   if (maxEntries > 0) {
-    const keptConst = constantCandidates.slice(0, maxEntries)
-    evictedMax.push(...constantCandidates.slice(maxEntries))
-    const remaining = Math.max(0, maxEntries - keptConst.length)
+    const keptConst = constantCandidates
+    const remaining =
+      constantCandidates.length < maxEntries
+        ? maxEntries - constantCandidates.length
+        : Math.min(maxEntries, 6)
     const keptKw = remaining > 0 ? keywordCandidates.slice(0, remaining) : []
     evictedMax.push(...keywordCandidates.slice(remaining))
     kept = [...keptConst, ...keptKw].sort((a, b) => a.entry.order - b.entry.order)
@@ -285,18 +287,22 @@ export function traceWorldbookSelection(
     kept = [...constantCandidates, ...keywordCandidates].sort((a, b) => a.entry.order - b.entry.order)
   }
 
+  // Allocate `maxChars` budget to embedded card worldbooks first, mirroring `selectWorldbookEntries()`
+  const budgetQueue = [
+    ...kept.filter((c) => c.book.source === 'embedded').sort((a, b) => a.entry.order - b.entry.order),
+    ...kept.filter((c) => c.book.source !== 'embedded').sort((a, b) => a.entry.order - b.entry.order),
+  ]
+
   const finalItems: WorldbookTraceItem[] = []
   let usedChars = 0
   let includedCount = 0
-  let budgetExhausted = false
 
-  for (const cand of kept) {
-    if (!budgetExhausted && (usedChars + cand.entry.content.length <= maxChars || includedCount === 0)) {
+  for (const cand of budgetQueue) {
+    if (usedChars + cand.entry.content.length <= maxChars || includedCount === 0) {
       usedChars += cand.entry.content.length
       includedCount++
       finalItems.push(makeItem(cand.book, cand.entry, cand.kind, cand.matchedKeys))
     } else {
-      budgetExhausted = true
       finalItems.push(makeItem(cand.book, cand.entry, 'evicted-chars', cand.matchedKeys))
     }
   }

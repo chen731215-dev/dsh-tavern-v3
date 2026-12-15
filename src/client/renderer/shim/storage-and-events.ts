@@ -123,11 +123,31 @@ function eventOff(ev, fn){
   if (!fn) { delete listeners[ev]; return; }
   listeners[ev] = arr.filter(function(item){ return item.fn !== fn; });
 }
+function buildEraWriteDoneDetail(){
+  var raw = (typeof stateStore !== "undefined" && isObj(stateStore.stat_data))
+    ? stateStore.stat_data
+    : (isObj(BOOT.statData) ? BOOT.statData : {});
+  var clean = clone(raw);
+  var detail = isObj(clean) ? clone(clean) : {};
+  detail.statWithoutMeta = clone(clean);
+  detail.stat = clone(clean);
+  detail.stat_data = clone(clean);
+  return detail;
+}
 function eventEmit(ev){
   var args = Array.prototype.slice.call(arguments, 1);
-  if (ev === "era:requestWriteDone") {
+  if (ev === "era:requestWriteDone" || ev === "era:forceSync") {
     postHost({ op: "ready" });
-    eventEmit("era:writeDone", { statWithoutMeta: clone(stateStore.stat_data) });
+    eventEmit("era:writeDone", buildEraWriteDoneDetail());
+    return;
+  }
+  if (ev === "era:getCurrentVars") {
+    postHost({ op: "ready" });
+    var snap = buildEraWriteDoneDetail();
+    eventEmit("era:queryResult", {
+      queryType: "getCurrentVars",
+      result: { statWithoutMeta: snap.statWithoutMeta, stat: snap.stat }
+    });
     return;
   }
   var arr = listeners[ev];

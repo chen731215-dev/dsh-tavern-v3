@@ -35,6 +35,7 @@ import {
 import {
   appendPluginLog,
   extractTextBlocks,
+  type ExtStore,
   type LibraryStore,
   type SessionStore,
   type TavernPaths,
@@ -45,12 +46,15 @@ import {
   resolveEffectiveBinding,
   resolveSessionResources,
 } from './session-resolver'
+import type { TavernExtensionRegistry } from './extension-registry'
 import type { RequestTraceStore } from './request-trace'
 
 export interface LlmInterceptorDeps {
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  extStore?: ExtStore
+  extensionRegistry?: TavernExtensionRegistry
   requestTraceStore?: RequestTraceStore
 }
 
@@ -316,10 +320,18 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
               }
               const passthrough = takeNext()
               if (passthrough) {
+                const extWrapped =
+                  passthroughMeta && deps.extensionRegistry?.hasStreamTransformers()
+                    ? deps.extensionRegistry.wrapStreamTransformers(passthrough, {
+                        sessionId: passthroughMeta.sessionId,
+                        provider: passthroughMeta.provider,
+                        model: passthroughMeta.model,
+                      })
+                    : passthrough
                 if (passthroughMeta && deps.requestTraceStore) {
-                  yield* observeStreamForDiagnostics(passthrough, passthroughMeta, deps.requestTraceStore)
+                  yield* observeStreamForDiagnostics(extWrapped, passthroughMeta, deps.requestTraceStore)
                 } else {
-                  yield* passthrough
+                  yield* extWrapped
                 }
               }
               return
@@ -348,10 +360,18 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
                   stop: _stop,
                   ...baseOptions
                 } = options as Record<string, unknown>
-                const request = {
+                let request: Record<string, unknown> = {
                   ...baseOptions,
                   ...(call.config ?? {}),
                   ...plan.overrides,
+                }
+                if (deps.extensionRegistry?.hasRequestTransformers()) {
+                  request = await deps.extensionRegistry.applyRequestTransformers(request, {
+                    sessionId: plan.traceMeta.sessionId,
+                    provider: plan.traceMeta.provider,
+                    model: plan.traceMeta.model,
+                    modeLabel: plan.traceMeta.modeLabel,
+                  })
                 }
                 if (deps.requestTraceStore) {
                   try {
@@ -426,9 +446,16 @@ export function registerLlmInterceptors(ctx: unknown, deps: LlmInterceptorDeps):
               return
             }
 
-            const outputStream = plan.pseudoToolName
+            const foldedStream = plan.pseudoToolName
               ? convertPseudoToolStream(dispatched, plan.pseudoToolName)
               : dispatched
+            const outputStream = deps.extensionRegistry?.hasStreamTransformers()
+              ? deps.extensionRegistry.wrapStreamTransformers(foldedStream, {
+                  sessionId: observeMeta.sessionId,
+                  provider: observeMeta.provider,
+                  model: observeMeta.model,
+                })
+              : foldedStream
             yield* observeStreamForDiagnostics(outputStream, observeMeta, deps.requestTraceStore)
           },
           { prepend: true },
@@ -549,12 +576,18 @@ function buildPlan(
   const overrides: Record<string, unknown> = {}
 
   // 2. Build ST prompt layout when session has RP assets (needed for SPreset mode or ST history split).
+  const persistedExtInjections = deps.extStore?.listPromptInjections(sessionId) ?? []
+  const hasDynamicPromptProviders = Boolean(
+    deps.extensionRegistry && deps.extensionRegistry.getCapabilities().middlewareCounts.promptProviders > 0,
+  )
   const hasRpAssets = Boolean(
     resources.card ||
       resources.writingPreset ||
       resources.worldbooks.length > 0 ||
       binding.authorNote.trim() ||
-      (config.nsfwEnabled && config.nsfwPrompt.trim()),
+      (config.nsfwEnabled && config.nsfwPrompt.trim()) ||
+      persistedExtInjections.length > 0 ||
+      hasDynamicPromptProviders,
   )
   let stLayout: ReturnType<typeof buildSystemPrompt>['stLayout'] = undefined
   if (hasRpAssets) {
@@ -578,6 +611,19 @@ function buildPlan(
     const variables = sessionStore.getVariables(sessionId, resources.card?.initvarData ?? null).state
     const memory = sessionStore.getMemory(sessionId)
     const isZeroToolPreset = isTavernAgentPresetId(detectSessionAgentPreset(ctx, paths, sessionId))
+    const extensionInjections = deps.extensionRegistry
+      ? deps.extensionRegistry.collectEffectiveInjections(sessionId, {
+          sessionId,
+          cardId: binding.cardId,
+          writingPresetId: binding.writingPresetId,
+          variables,
+          recentMessages: chatMessages.slice(-12).map((m, i) => ({
+            role: m.role,
+            text: m.text,
+            floor: i + 1,
+          })),
+        })
+      : persistedExtInjections
 
     stLayout = buildSystemPrompt({
       card: resources.card,
@@ -593,6 +639,7 @@ function buildPlan(
       lastUserMessage,
       lastCharMessage,
       isZeroToolPreset,
+      extensionInjections,
     }).stLayout
   }
 

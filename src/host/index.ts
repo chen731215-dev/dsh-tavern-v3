@@ -7,8 +7,10 @@
  */
 
 import {
+  ExtStore,
   LibraryStore,
   SessionStore,
+  StCompatStore,
   appendPluginLog,
   resolvePaths,
   type TavernPaths,
@@ -20,10 +22,22 @@ import {
 } from './prompt-hooks'
 import { createTavernRequestHandler, registerRoutes } from './routes'
 import { registerDshGo } from './dshgo'
+import { TavernExtensionRegistry, type TavernHostExtensionApi } from './extension-registry'
 import { registerLlmInterceptors } from './llm-interceptor'
 import { RequestTraceStore } from './request-trace'
 
 export { registerDshGo } from './dshgo'
+export { detectSystemProxyUrl, fetchBufferWithSystemProxy, parseWindowsProxyServer } from '../storage/index'
+export type {
+  TavernHostExtEvent,
+  TavernHostExtensionApi,
+  TavernPromptProviderContext,
+  TavernPromptProviderFn,
+  TavernRequestTransformMeta,
+  TavernRequestTransformerFn,
+  TavernStreamTransformMeta,
+  TavernStreamTransformerFn,
+} from './extension-registry'
 // Pure dsh-go view builders, exported for unit tests (no runtime side effects).
 export {
   buildAuthorNoteTabView,
@@ -61,6 +75,10 @@ export interface CordisLikeContext {
   effect?: (callback: () => (() => void) | void, label?: string) => (() => void) | void
   inject?: (deps: string[], callback: (subCtx: CordisLikeContext) => void) => unknown
   get?: (name: string) => unknown
+  provide?: (name: string, value: unknown) => (() => void) | void
+  reflect?: {
+    provide?: (name: string, value: unknown) => (() => void) | void
+  }
   [key: string]: unknown
 }
 
@@ -68,6 +86,9 @@ export interface TavernHostInstance {
   paths: TavernPaths
   libraryStore: LibraryStore
   sessionStore: SessionStore
+  extStore: ExtStore
+  stCompatStore: StCompatStore
+  extensionApi: TavernHostExtensionApi
   requestHandler: ReturnType<typeof createTavernRequestHandler>
   dispose: () => void
 }
@@ -83,16 +104,63 @@ export function createTavernHost(
   const paths = resolvePaths(ctx, config.dshHome)
   const libraryStore = new LibraryStore(paths)
   const sessionStore = new SessionStore(paths)
+  const extStore = new ExtStore(paths)
+  const stCompatStore = new StCompatStore(paths)
   const requestTraceStore = new RequestTraceStore()
-  const deps = { ctx, paths, libraryStore, sessionStore, requestTraceStore }
+  const extensionRegistry = new TavernExtensionRegistry({
+    ctx,
+    paths,
+    libraryStore,
+    sessionStore,
+    extStore,
+  })
+  const deps = {
+    ctx,
+    paths,
+    libraryStore,
+    sessionStore,
+    extStore,
+    stCompatStore,
+    extensionRegistry,
+    requestTraceStore,
+  }
   const requestHandler = createTavernRequestHandler(deps)
 
-  const disposers: Array<() => void> = []
+  const disposers: Array<() => void> = [() => extensionRegistry.dispose()]
+
+  // 0. Expose Cordis `tavern` service so sibling DSH plugins can consume `ctx.inject(['tavern'], ...)`
+  try {
+    const provideService = () => {
+      if (typeof ctx.reflect?.provide === 'function') {
+        const off = ctx.reflect.provide('tavern', extensionRegistry.publicApi)
+        return typeof off === 'function' ? off : () => {}
+      }
+      if (typeof ctx.provide === 'function') {
+        const off = ctx.provide('tavern', extensionRegistry.publicApi)
+        return typeof off === 'function' ? off : () => {}
+      }
+      return () => {}
+    }
+    if (typeof ctx.effect === 'function') {
+      const offSvc = ctx.effect(provideService, 'tavern.extension-service')
+      if (typeof offSvc === 'function') disposers.push(offSvc)
+    } else {
+      disposers.push(provideService())
+    }
+  } catch (err) {
+    appendPluginLog(paths, 'WARN', 'Optional Cordis tavern service provide skipped', err)
+  }
 
   // 1. Prompt sections inside resilient shell (never blocks route registration)
   const mountPromptHooks = (targetCtx: CordisLikeContext) => {
     try {
-      const disposeHooks = registerPromptHooks(targetCtx, { paths, libraryStore, sessionStore })
+      const disposeHooks = registerPromptHooks(targetCtx, {
+        paths,
+        libraryStore,
+        sessionStore,
+        extStore,
+        extensionRegistry,
+      })
       if (typeof targetCtx.effect === 'function') {
         try {
           const offHooks = targetCtx.effect(() => disposeHooks, 'tavern.prompt-hooks')
@@ -147,6 +215,8 @@ export function createTavernHost(
       paths,
       libraryStore,
       sessionStore,
+      extStore,
+      extensionRegistry,
       requestTraceStore,
     })
     if (typeof ctx.effect === 'function') {
@@ -171,6 +241,8 @@ export function createTavernHost(
       paths,
       libraryStore,
       sessionStore,
+      extStore,
+      extensionRegistry,
       requestTraceStore,
     })
     if (typeof ctx.effect === 'function') {
@@ -220,7 +292,16 @@ export function createTavernHost(
     }
   }
 
-  return { paths, libraryStore, sessionStore, requestHandler, dispose }
+  return {
+    paths,
+    libraryStore,
+    sessionStore,
+    extStore,
+    stCompatStore,
+    extensionApi: extensionRegistry.publicApi,
+    requestHandler,
+    dispose,
+  }
 }
 
 /** Standard Cordis Host plugin entrypoint. */

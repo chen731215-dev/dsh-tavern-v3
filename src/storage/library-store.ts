@@ -43,9 +43,26 @@ export {
 export class LibraryStore {
   private readonly paths: TavernPaths
   private readonly listeners = new Set<() => void>()
+  private readonly jsonCache = new Map<string, { mtimeMs: number; size: number; value: unknown }>()
 
   constructor(paths: TavernPaths) {
     this.paths = paths
+  }
+
+  private readCachedJson<T>(filePath: string, fallback: T): T {
+    try {
+      const st = fs.statSync(filePath)
+      const hit = this.jsonCache.get(filePath)
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        return hit.value as T
+      }
+      const parsed = readJsonSafe<T>(filePath, fallback)
+      this.jsonCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: parsed })
+      return parsed
+    } catch {
+      this.jsonCache.delete(filePath)
+      return fallback
+    }
   }
 
   /** Subscribe to library mutations (cards, worldbooks, presets, personas, regex, config). */
@@ -74,8 +91,8 @@ export class LibraryStore {
   // ── Character Cards ────────────────────────────────────────────────────────
 
   listCards(): CharacterCard[] {
-    const raw = readJsonSafe<unknown>(this.file('cards.json'), [])
-    return Array.isArray(raw) ? (raw as CharacterCard[]) : []
+    const raw = this.readCachedJson<unknown>(this.file('cards.json'), [])
+    return Array.isArray(raw) ? (raw as CharacterCard[]).slice() : []
   }
 
   getCard(id: string | null | undefined): CharacterCard | null {
@@ -164,8 +181,8 @@ export class LibraryStore {
   // ── Worldbooks ─────────────────────────────────────────────────────────────
 
   listWorldbooks(): Worldbook[] {
-    const raw = readJsonSafe<unknown>(this.file('worldbooks.json'), [])
-    return Array.isArray(raw) ? (raw as Worldbook[]) : []
+    const raw = this.readCachedJson<unknown>(this.file('worldbooks.json'), [])
+    return Array.isArray(raw) ? (raw as Worldbook[]).slice() : []
   }
 
   getWorldbook(id: string | null | undefined): Worldbook | null {
@@ -251,8 +268,8 @@ export class LibraryStore {
   // ── Writing Presets ────────────────────────────────────────────────────────
 
   listPresets(): WritingPreset[] {
-    const raw = readJsonSafe<unknown>(this.file('presets.json'), [])
-    return Array.isArray(raw) ? (raw as WritingPreset[]) : []
+    const raw = this.readCachedJson<unknown>(this.file('presets.json'), [])
+    return Array.isArray(raw) ? (raw as WritingPreset[]).slice() : []
   }
 
   getPreset(id: string | null | undefined): WritingPreset | null {
@@ -315,8 +332,8 @@ export class LibraryStore {
   // ── Player Personas ────────────────────────────────────────────────────────
 
   listPersonas(): PlayerPersona[] {
-    const raw = readJsonSafe<unknown>(this.file('personas.json'), [])
-    return Array.isArray(raw) ? (raw as PlayerPersona[]) : []
+    const raw = this.readCachedJson<unknown>(this.file('personas.json'), [])
+    return Array.isArray(raw) ? (raw as PlayerPersona[]).slice() : []
   }
 
   getPersona(id: string | null | undefined): PlayerPersona | null {
@@ -371,8 +388,8 @@ export class LibraryStore {
       }
       return seeded
     }
-    const raw = readJsonSafe<unknown>(target, [])
-    return Array.isArray(raw) ? (raw as RegexRule[]) : []
+    const raw = this.readCachedJson<unknown>(target, [])
+    return Array.isArray(raw) ? (raw as RegexRule[]).slice() : []
   }
 
   getRegexRule(id: string | null | undefined): RegexRule | null {
@@ -413,7 +430,7 @@ export class LibraryStore {
   // ── Global Config & Backup ─────────────────────────────────────────────────
 
   getConfig(): TavernConfig {
-    const raw = readJsonSafe<Partial<TavernConfig> | null>(this.file('config.json'), null)
+    const raw = this.readCachedJson<Partial<TavernConfig> | null>(this.file('config.json'), null)
     return normalizeConfig(raw)
   }
 

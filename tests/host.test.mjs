@@ -7,7 +7,12 @@ import http from 'node:http'
 import zlib from 'node:zlib'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { createTavernHost, apply } from '../lib/index.js'
+import {
+  createTavernHost,
+  apply,
+  parseWindowsProxyServer,
+  fetchBufferWithSystemProxy,
+} from '../lib/index.js'
 
 function makeTmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tavern-v3-host-'))
@@ -2846,5 +2851,694 @@ test('DSH 0.3.0 compatibility: chat preset non-tavern, section-tracked system no
     host.dispose()
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Tavern Extension Compatibility API v1: Cordis service, /api/tavern/ext/*, ST prompt injections + TTL decay, KV store, Aux LLM & stream middleware', async () => {
+  const home = makeTmpHome()
+  let auxServer = null
+  try {
+    auxServer = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: `【导演事件】根据请求(${body.model})生成：窗外忽然飘起细雨。`,
+                },
+              },
+            ],
+          }),
+        )
+      })
+    })
+    await new Promise((resolve) => auxServer.listen(0, '127.0.0.1', resolve))
+    const auxPort = auxServer.address().port
+
+    let providedTavernApi = null
+    let llmListener = null
+    const fakeLlmSub = {
+      on(event, fn) {
+        if (event === 'llm/stream') llmListener = fn
+        return () => {}
+      },
+      llm: {
+        async prepareCall(config) {
+          return {
+            config,
+            stream: (opts) =>
+              (async function* () {
+                const injectedTag = opts.__extTag || ''
+                yield { type: 'text-delta', index: 0, text: `hello${injectedTag}` }
+                yield { type: 'finish', reason: 'stop' }
+              })(),
+          }
+        },
+      },
+    }
+
+    const mock = makeMockCtx({ llmSub: fakeLlmSub })
+    const origInject = mock.ctx.inject
+    mock.ctx.inject = (names, cb) => {
+      if (Array.isArray(names) && names.includes('systemPrompt')) cb(mock.ctx)
+      return origInject(names, cb)
+    }
+    mock.ctx.reflect = {
+      provide(name, value) {
+        if (name === 'tavern') providedTavernApi = value
+        return () => {
+          if (name === 'tavern') providedTavernApi = null
+        }
+      },
+    }
+
+    const host = createTavernHost(mock.ctx, { dshHome: home })
+    assert.ok(providedTavernApi, 'Cordis tavern service should be provided')
+    assert.equal(providedTavernApi.apiVersion, 1)
+
+    const offExt = providedTavernApi.registerExtension({
+      id: 'demo-director',
+      name: 'Demo Event Director',
+      version: '1.0.0',
+    })
+    const offProvider = providedTavernApi.registerPromptProvider('demo-provider', () => ({
+      key: 'demo-director:dynamic',
+      position: 'after-prompt',
+      text: '【动态导演指令】保持悬疑气氛。',
+    }))
+    const offReqMw = providedTavernApi.registerRequestTransformer('demo-req', (request) => ({
+      ...request,
+      __extTag: '-mw',
+    }))
+    const offStreamMw = providedTavernApi.registerStreamTransformer('demo-stream', async function* (source) {
+      for await (const chunk of source) {
+        if (chunk.type === 'text-delta') {
+          yield { ...chunk, text: `${chunk.text}!` }
+        } else {
+          yield chunk
+        }
+      }
+    })
+
+    // 1. Capabilities endpoint reflects registered extensions & middleware counts
+    const capsRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/capabilities')
+    assert.equal(capsRes.statusCode, 200)
+    assert.equal(capsRes.json.data.apiVersion, 1)
+    assert.equal(capsRes.json.data.hostExtensions.length, 1)
+    assert.equal(capsRes.json.data.middlewareCounts.promptProviders, 1)
+    assert.equal(capsRes.json.data.middlewareCounts.requestTransformers, 1)
+    assert.equal(capsRes.json.data.middlewareCounts.streamTransformers, 1)
+
+    // 2. Setup worldbook + card + enabled session + disabled coding session
+    const wb = host.libraryStore.createWorldbook({
+      name: 'Event Lore',
+      source: 'global',
+      triggerMode: 'keyword',
+      entries: [{ name: '银月秘密', keys: ['银月征兆'], content: '银月出现时潮汐逆流。', enabled: true, constant: false, order: 1 }],
+    })
+    const card = host.libraryStore.createCard({ name: '赛琳', description: '旅馆老板娘' })
+    host.sessionStore.saveBinding('sess-ext-on', {
+      enabled: true,
+      cardId: card.id,
+      worldbookIds: [wb.id],
+    })
+    host.sessionStore.saveBinding('sess-ext-off', { enabled: false })
+
+    // 3. Upsert ST-style one-shot prompt injection (numeric position=1 IN_CHAT, scan=true, ttlTurns=1)
+    const upsertRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/sessions/sess-ext-on/prompts', {
+      key: 'director:event',
+      text: '【偶发事件】天边亮起银月征兆。',
+      position: 1,
+      depth: 1,
+      role: 0,
+      scan: true,
+      ttlTurns: 1,
+    })
+    assert.equal(upsertRes.statusCode, 200)
+    assert.equal(upsertRes.json.data.injections.length, 1)
+    assert.equal(upsertRes.json.data.injections[0].position, 'in-chat')
+    assert.equal(upsertRes.json.data.injections[0].ttlTurns, 1)
+
+    // Also add an injection to disabled session — must remain ZERO intervention!
+    await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/sessions/sess-ext-off/prompts', {
+      key: 'director:ignored',
+      text: 'SHOULD NEVER APPEAR',
+    })
+
+    const coreSec = mock.sections.find((s) => s.name === 'tavern:core')
+    assert.ok(coreSec)
+    const promptOn = coreSec.text({ sessionId: 'sess-ext-on' })
+    assert.ok(promptOn.includes('【偶发事件】天边亮起银月征兆。'))
+    assert.ok(promptOn.includes('【动态导演指令】保持悬疑气氛。'))
+    assert.ok(promptOn.includes('银月出现时潮汐逆流。'), 'scan:true injection should trigger keyword worldbook')
+
+    const promptOff = coreSec.text({ sessionId: 'sess-ext-off' })
+    assert.equal(promptOff, '', 'disabled session must stay strictly zero-intervention')
+
+    // 4. Turn completion auto-decays ttlTurns=1 injection & emits turn:after
+    const turnAfterEvents = []
+    const offTurnAfter = providedTavernApi.on('turn:after', (p) => turnAfterEvents.push(p))
+    for (const fn of mock.sessionEventListeners) {
+      fn({ id: 'sess-ext-on' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    }
+    assert.equal(turnAfterEvents.length, 1)
+    const afterList = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/sessions/sess-ext-on/prompts')
+    assert.equal(afterList.json.data.injections.length, 0, 'one-shot ttlTurns=1 injection should auto-clear after turn/end')
+
+    // 5. Session context, variable patch, per-session KV & global settings + path-traversal rejection
+    const varPatchRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/sessions/sess-ext-on/variables/patch', {
+      patch: { affinity: 42, weather: '雨夜' },
+    })
+    assert.equal(varPatchRes.statusCode, 200)
+    assert.equal(varPatchRes.json.data.state.affinity, 42)
+
+    const setDataRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/sessions/sess-ext-on/data/director', {
+      data: { pool: ['A', 'B'], cooldown: 2 },
+    })
+    assert.equal(setDataRes.statusCode, 200)
+    const getDataRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/sessions/sess-ext-on/data/director')
+    assert.deepEqual(getDataRes.json.data.data, { pool: ['A', 'B'], cooldown: 2 })
+
+    const setGlobalRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/settings/my-reader', {
+      data: { fontSize: 18, indent: true },
+    })
+    assert.equal(setGlobalRes.statusCode, 200)
+    const getGlobalRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/settings/my-reader')
+    assert.deepEqual(getGlobalRes.json.data.data, { fontSize: 18, indent: true })
+
+    const badNsRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/settings/..%2Fevil')
+    assert.equal(badNsRes.statusCode, 400)
+
+    const ctxRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/sessions/sess-ext-on/context')
+    assert.equal(ctxRes.statusCode, 200)
+    assert.equal(ctxRes.json.data.card.name, '赛琳')
+    assert.equal(ctxRes.json.data.variables.affinity, 42)
+
+    // 6. Aux LLM proxy uses configured summaryLlm without exposing API key
+    host.libraryStore.updateConfig({
+      summaryLlm: {
+        mode: 'custom',
+        providerId: '',
+        baseUrl: `http://127.0.0.1:${auxPort}`,
+        apiKey: 'sk-local-test-secret',
+        model: 'aux-test-model',
+        autoSummary: false,
+        autoSummaryInterval: 20,
+      },
+    })
+    const auxRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/aux-llm', {
+      userPrompt: '生成一个随机事件',
+      maxTokens: 128,
+    })
+    assert.equal(auxRes.statusCode, 200)
+    assert.ok(auxRes.json.data.text.includes('窗外忽然飘起细雨'))
+    assert.equal(auxRes.json.data.model, 'aux-test-model')
+
+    // 7. Request & stream transformers execute inside llm/stream for enabled sessions
+    assert.ok(llmListener)
+    const streamOut = []
+    for await (const chunk of llmListener(
+      {
+        sessionId: 'sess-ext-on',
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: [{ type: 'text', text: '推开门' }] }],
+      },
+      () => (async function* () {})(),
+    )) {
+      streamOut.push(chunk)
+    }
+    const textOut = streamOut.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    assert.equal(textOut, 'hello-mw!')
+
+    // 8. Worldbook full entries (including disabled) & Row-level Structured Tables CRUD
+    const wbDisabledEntryBook = host.libraryStore.createWorldbook({
+      name: 'Phone Lore',
+      source: 'global',
+      triggerMode: 'keyword',
+      entries: [
+        { name: '公开设定', keys: ['公开'], content: '公开内容', enabled: true, constant: false, order: 1 },
+        { name: '隐藏日程', keys: ['隐藏'], content: '2026-12-14 秘密约会', enabled: false, constant: false, order: 2 },
+      ],
+    })
+    const wbEntriesActive = await invokeApi(
+      host.requestHandler,
+      'GET',
+      `/api/tavern/ext/worldbooks/${wbDisabledEntryBook.id}/entries`,
+    )
+    assert.equal(wbEntriesActive.statusCode, 200)
+    assert.equal(wbEntriesActive.json.data.entries.length, 1)
+
+    const wbEntriesAll = await invokeApi(
+      host.requestHandler,
+      'GET',
+      `/api/tavern/ext/worldbooks/${wbDisabledEntryBook.id}/entries?includeDisabled=1`,
+    )
+    assert.equal(wbEntriesAll.statusCode, 200)
+    assert.equal(wbEntriesAll.json.data.entries.length, 2)
+    assert.equal(wbEntriesAll.json.data.entries[1].content, '2026-12-14 秘密约会')
+
+    const insRow = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/sessions/sess-ext-on/tables/contacts/rows', {
+      title: '联系人表',
+      columns: ['name', 'unread'],
+      data: { name: '赛琳', unread: 2 },
+    })
+    assert.equal(insRow.statusCode, 201)
+    const rowId = insRow.json.data.row.rowId
+    assert.ok(rowId)
+
+    const updRow = await invokeApi(
+      host.requestHandler,
+      'POST',
+      `/api/tavern/ext/sessions/sess-ext-on/tables/contacts/rows/${rowId}`,
+      { patch: { unread: 0, note: '已读' } },
+    )
+    assert.equal(updRow.statusCode, 200)
+    assert.equal(updRow.json.data.row.data.name, '赛琳')
+    assert.equal(updRow.json.data.row.data.unread, 0)
+    assert.equal(updRow.json.data.row.data.note, '已读')
+
+    const listTablesRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/sessions/sess-ext-on/tables')
+    assert.equal(listTablesRes.statusCode, 200)
+    assert.equal(listTablesRes.json.data.tables.length, 1)
+    assert.equal(listTablesRes.json.data.tables[0].rowCount, 1)
+
+    const delRow = await invokeApi(
+      host.requestHandler,
+      'DELETE',
+      `/api/tavern/ext/sessions/sess-ext-on/tables/contacts/rows/${rowId}`,
+    )
+    assert.equal(delRow.statusCode, 200)
+    assert.equal(delRow.json.data.deleted, true)
+    assert.equal(delRow.json.data.table.rows.length, 0)
+
+    const delTable = await invokeApi(host.requestHandler, 'DELETE', '/api/tavern/ext/sessions/sess-ext-on/tables/contacts')
+    assert.equal(delTable.statusCode, 200)
+    assert.equal(delTable.json.data.deleted, true)
+
+    offTurnAfter()
+    offStreamMw()
+    offReqMw()
+    offProvider()
+    offExt()
+    host.dispose()
+    assert.equal(providedTavernApi, null, 'Cordis tavern service should unregister on dispose')
+  } finally {
+    if (auxServer) auxServer.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// Minimal pure-Node Store ZIP builder for ST extension ZIP install test
+function buildTestZipBuffer(files) {
+  const crcTable = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    crcTable[n] = c >>> 0
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+
+  for (const { name, content } of files) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8')
+    const crc = crc32(dataBuf)
+
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0)
+    lh.writeUInt16LE(20, 4)
+    lh.writeUInt16LE(0, 6)
+    lh.writeUInt16LE(0, 8) // Store
+    lh.writeUInt32LE(crc, 14)
+    lh.writeUInt32LE(dataBuf.length, 18)
+    lh.writeUInt32LE(dataBuf.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    lh.writeUInt16LE(0, 28)
+    localParts.push(lh, nameBuf, dataBuf)
+
+    const cd = Buffer.alloc(46)
+    cd.writeUInt32LE(0x02014b50, 0)
+    cd.writeUInt16LE(20, 4)
+    cd.writeUInt16LE(20, 6)
+    cd.writeUInt16LE(0, 8)
+    cd.writeUInt16LE(0, 10) // Store
+    cd.writeUInt32LE(crc, 16)
+    cd.writeUInt32LE(dataBuf.length, 20)
+    cd.writeUInt32LE(dataBuf.length, 24)
+    cd.writeUInt16LE(nameBuf.length, 28)
+    cd.writeUInt16LE(0, 30)
+    cd.writeUInt16LE(0, 32)
+    cd.writeUInt32LE(offset, 42)
+    centralParts.push(cd, nameBuf)
+
+    offset += lh.length + nameBuf.length + dataBuf.length
+  }
+
+  const cdBuf = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(files.length, 8)
+  eocd.writeUInt16LE(files.length, 10)
+  eocd.writeUInt32LE(cdBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+
+  return Buffer.concat([...localParts, cdBuf, eocd])
+}
+
+test('SillyTavern Third-Party Extension Loader, Virtual ESM Shims, User Scripts & Worldbook Write API', async () => {
+  const home = makeTmpHome()
+  const localExtDir = path.join(home, 'external-st-ext')
+  fs.mkdirSync(localExtDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(localExtDir, 'manifest.json'),
+    JSON.stringify({
+      display_name: 'Mock ST Extension',
+      author: 'tester',
+      version: '1.2.3',
+      js: 'index.js',
+      css: 'style.css',
+      loading_order: 42,
+    }),
+  )
+  const originalJs = [
+    "import { eventSource, saveSettingsDebounced } from '../../../../script.js'",
+    "import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js'",
+    "import { loadWorldInfo, saveWorldInfo } from '../../../world-info.js'",
+    "import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js'",
+    "import { localHelper } from './helper.js'",
+    "const tplUrl = '/scripts/extensions/third-party/external-st-ext/settings.html'",
+    'export function init() { return [eventSource, extension_settings, loadWorldInfo, SlashCommandParser, localHelper, tplUrl] }',
+  ].join('\n')
+  fs.writeFileSync(path.join(localExtDir, 'index.js'), originalJs)
+  fs.writeFileSync(path.join(localExtDir, 'helper.js'), 'export const localHelper = 1\n')
+  fs.writeFileSync(path.join(localExtDir, 'style.css'), '.mock-ext { color: red; }\n')
+  fs.writeFileSync(path.join(home, 'secret-outside.txt'), 'DO_NOT_LEAK')
+
+  const mock = makeMockCtx()
+  const host = createTavernHost(mock.ctx, { dshHome: home })
+
+  try {
+    // 1. Virtual ST ESM shims served at /api/tavern/st-compat/*
+    for (const mod of ['script.js', 'extensions.js', 'world-info.js', 'power-user.js', 'utils.js', 'popup.js', 'slash-commands.js', 'unknown-submod.js']) {
+      const r = await invokeApi(host.requestHandler, 'GET', `/api/tavern/st-compat/${mod}`)
+      assert.equal(r.statusCode, 200, `virtual module ${mod} should return 200`)
+      assert.ok(r.rawText.includes('export '), `virtual module ${mod} should export ESM bindings`)
+    }
+
+    // 2. User-imported JS-Slash-Runner scripts (single + array + card-embedded)
+    const imp1 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/user-scripts/import', {
+      type: 'script',
+      id: 'demo-helper-script',
+      name: '示例酒馆助手脚本',
+      enabled: true,
+      content: 'console.log(TavernHelper.getScriptName())',
+      button: { enabled: true, buttons: [{ name: '刷新状态', visible: true }] },
+    })
+    assert.equal(imp1.statusCode, 201)
+    assert.equal(imp1.json.data.imported.length, 1)
+
+    const imp2 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/user-scripts/import', {
+      data: {
+        extensions: {
+          tavern_helper: {
+            scripts: [{ name: '角色卡内嵌脚本', content: 'eventOn("message_received", () => {})' }],
+          },
+        },
+      },
+    })
+    assert.equal(imp2.statusCode, 201)
+    assert.equal(imp2.json.data.scripts.length, 2)
+
+    const toggleScript = await invokeApi(host.requestHandler, 'PATCH', '/api/tavern/ext/user-scripts/demo-helper-script', {
+      enabled: false,
+    })
+    assert.equal(toggleScript.statusCode, 200)
+    assert.equal(toggleScript.json.data.script.enabled, false)
+
+    const delScript = await invokeApi(host.requestHandler, 'DELETE', '/api/tavern/ext/user-scripts/demo-helper-script')
+    assert.equal(delScript.statusCode, 200)
+    assert.equal(delScript.json.data.deleted, true)
+
+    // 3. Git URL security validation (reject flag injection / non-https / untrusted host)
+    const badGit1 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/st-extensions/install/git', {
+      url: '--upload-pack=calc.exe',
+    })
+    assert.equal(badGit1.statusCode, 400)
+    const badGit2 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/st-extensions/install/git', {
+      url: 'http://evil.example.com/foo/bar',
+    })
+    assert.equal(badGit2.statusCode, 400)
+
+    // 4. Local ST extension mount + in-memory ES module import rewriting (original file untouched!)
+    const mountLocal = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/st-extensions/install/local', {
+      path: localExtDir,
+    })
+    assert.equal(mountLocal.statusCode, 201)
+    const extId = mountLocal.json.data.extension.id
+    assert.equal(mountLocal.json.data.extension.displayName, 'Mock ST Extension')
+    assert.equal(mountLocal.json.data.extension.hasJs, true)
+    assert.equal(mountLocal.json.data.extension.hasCss, true)
+
+    const jsRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/ext/st-extensions/${extId}/files/index.js`)
+    assert.equal(jsRes.statusCode, 200)
+    assert.ok(jsRes.rawText.includes("from '/api/tavern/st-compat/script.js'"), 'script.js import should be rewritten')
+    assert.ok(jsRes.rawText.includes("from '/api/tavern/st-compat/extensions.js'"), 'extensions.js import should be rewritten')
+    assert.ok(jsRes.rawText.includes("from '/api/tavern/st-compat/world-info.js'"), 'world-info.js import should be rewritten')
+    assert.ok(jsRes.rawText.includes("from '/api/tavern/st-compat/slash-commands.js'"), 'slash-commands import should be rewritten')
+    assert.ok(jsRes.rawText.includes("from './helper.js'"), 'relative local helper import must stay intact')
+    assert.ok(
+      jsRes.rawText.includes(`/api/tavern/ext/st-extensions/${extId}/files/settings.html`),
+      'hardcoded third-party path should be rewritten',
+    )
+    // Verify original file on disk was NEVER modified
+    assert.equal(fs.readFileSync(path.join(localExtDir, 'index.js'), 'utf8'), originalJs)
+
+    // Verify path traversal is blocked
+    const travRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/ext/st-extensions/${extId}/files/..%2Fsecret-outside.txt`)
+    assert.equal(travRes.statusCode, 404)
+
+    // Uninstall local extension must NOT delete the user's external directory
+    const uninstLocal = await invokeApi(host.requestHandler, 'DELETE', `/api/tavern/ext/st-extensions/${extId}`)
+    assert.equal(uninstLocal.statusCode, 200)
+    assert.equal(fs.existsSync(path.join(localExtDir, 'manifest.json')), true, 'local source dir must never be deleted')
+
+    // 5. ZIP upload install (with GitHub-style single top-level wrapper folder stripping)
+    const zipBuf = buildTestZipBuffer([
+      {
+        name: 'MiniPhone-main/manifest.json',
+        content: JSON.stringify({ display_name: 'ZIP Mini Extension', js: 'index.js', version: '0.9.0' }),
+      },
+      {
+        name: 'MiniPhone-main/index.js',
+        content: "import { eventSource } from '../../../../script.js'\nexport const ok = Boolean(eventSource)\n",
+      },
+    ])
+    const zipRes = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/st-extensions/install/zip', {
+      filename: 'MiniPhone-main.zip',
+      base64: zipBuf.toString('base64'),
+    })
+    assert.equal(zipRes.statusCode, 201)
+    assert.equal(zipRes.json.data.extension.displayName, 'ZIP Mini Extension')
+    const zipExtId = zipRes.json.data.extension.id
+    const zipJs = await invokeApi(host.requestHandler, 'GET', `/api/tavern/ext/st-extensions/${zipExtId}/files/index.js`)
+    assert.equal(zipJs.statusCode, 200)
+    assert.ok(zipJs.rawText.includes('/api/tavern/st-compat/script.js'))
+
+    // 6. Extension Worldbook write API (create book + add/update/delete entries)
+    const wbCreate = await invokeApi(host.requestHandler, 'POST', '/api/tavern/ext/worldbooks', {
+      name: '扩展自动记忆书',
+      entries: [],
+    })
+    assert.equal(wbCreate.statusCode, 201)
+    const wbId = wbCreate.json.data.id
+
+    const wbAdd = await invokeApi(host.requestHandler, 'POST', `/api/tavern/ext/worldbooks/${wbId}/entries`, {
+      entries: [{ id: 'e1', name: '事件记录', keys: ['酒馆'], content: '今晚下起暴雨。' }],
+    })
+    assert.equal(wbAdd.statusCode, 200)
+    assert.equal(wbAdd.json.data.entries.length, 1)
+
+    const wbPatch = await invokeApi(host.requestHandler, 'PUT', `/api/tavern/ext/worldbooks/${wbId}/entries/e1`, {
+      content: '今晚雨停了。',
+    })
+    assert.equal(wbPatch.statusCode, 200)
+    assert.equal(wbPatch.json.data.entries[0].content, '今晚雨停了。')
+
+    const wbDel = await invokeApi(host.requestHandler, 'DELETE', `/api/tavern/ext/worldbooks/${wbId}/entries/e1`)
+    assert.equal(wbDel.statusCode, 200)
+    assert.equal(wbDel.json.data.entries.length, 0)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('Issues #1 & #2 + Card Import Timeout Fix: single-shot multi-frame zstd, zero-disk listSessions/disabled-detail, pre-extracted avatar card import', async () => {
+  const home = makeTmpHome()
+  try {
+    // 1. Create a real multi-frame concatenated zstd log (60 frames) + a disabled huge-log coding session
+    const sessDir = path.join(home, 'sessions', 'proj-perf', 'session-multiframe-1')
+    fs.mkdirSync(sessDir, { recursive: true })
+    const logPath = path.join(sessDir, 'session.v4.jsonl.zstd')
+
+    const frames = []
+    if (typeof zlib.zstdCompressSync === 'function') {
+      frames.push(zlib.zstdCompressSync(Buffer.from(JSON.stringify({ type: 'session/header', header: { id: 'session-multiframe-1', agentPreset: 'tavern' } }) + '\n')))
+      for (let i = 0; i < 60; i++) {
+        const line = JSON.stringify({
+          type: i % 2 === 0 ? 'user/message' : 'assistant/message',
+          seq: i + 1,
+          data: { content: [{ type: 'text', text: `第 ${i + 1} 轮剧情对话内容` }] },
+        }) + '\n'
+        frames.push(zlib.zstdCompressSync(Buffer.from(line)))
+      }
+      fs.writeFileSync(logPath, Buffer.concat(frames))
+    } else {
+      const lines = [JSON.stringify({ type: 'session/header', header: { id: 'session-multiframe-1', agentPreset: 'tavern' } })]
+      for (let i = 0; i < 60; i++) {
+        lines.push(JSON.stringify({ type: i % 2 === 0 ? 'user/message' : 'assistant/message', seq: i + 1, data: { content: [{ type: 'text', text: `第 ${i + 1} 轮剧情对话内容` }] } }))
+      }
+      fs.writeFileSync(path.join(sessDir, 'session.v4.jsonl'), lines.join('\n') + '\n')
+    }
+
+    // Create a >9 MiB disabled coding session log (must be skipped by heuristic 8 MiB cap & disabled detail)
+    const hugeDir = path.join(home, 'sessions', 'proj-perf', 'session-huge-coding')
+    fs.mkdirSync(hugeDir, { recursive: true })
+    const hugeLine = JSON.stringify({ type: 'user/message', seq: 1, data: { content: [{ type: 'text', text: 'x'.repeat(9 * 1024 * 1024) }] } }) + '\n'
+    fs.writeFileSync(path.join(hugeDir, 'session.v4.jsonl'), hugeLine)
+
+    const mock = makeMockCtx()
+    mock.ctx.sessionPersistence = {
+      async list() {
+        return [
+          { header: { id: 'session-multiframe-1', title: '多帧酒馆会话', agentPreset: 'tavern', updatedAt: Date.now() } },
+          { header: { id: 'session-huge-coding', title: '超大编程会话', agentPreset: 'standard', updatedAt: Date.now() - 1000 } },
+        ]
+      },
+    }
+    const host = createTavernHost(mock.ctx, { dshHome: home })
+
+    // 2. listSessions must complete fast without decompressing on-disk logs
+    const t0 = Date.now()
+    const listRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions')
+    const listElapsed = Date.now() - t0
+    assert.equal(listRes.statusCode, 200)
+    assert.equal(listRes.json.data.length, 2)
+    assert.equal(listRes.json.data[0].tavernEnabled, true)
+    assert.equal(listRes.json.data[1].tavernEnabled, false)
+    assert.ok(listElapsed < 500, `listSessions should stay fast without disk decompression (took ${listElapsed}ms)`)
+
+    // 3. GET /sessions/:sid on disabled huge coding session must skip reading the 9 MiB log
+    const t1 = Date.now()
+    const hugeDetail = await invokeApi(host.requestHandler, 'GET', '/api/tavern/sessions/session-huge-coding')
+    const detailElapsed = Date.now() - t1
+    assert.equal(hugeDetail.statusCode, 200)
+    assert.equal(hugeDetail.json.data.binding.enabled, false)
+    assert.ok(detailElapsed < 500, `disabled session detail must not block on 9 MiB log (took ${detailElapsed}ms)`)
+
+    // 4. Multi-frame zstd session messages still read accurately via single-shot fast path
+    host.sessionStore.saveBinding('session-multiframe-1', { enabled: true })
+    const extCtx = await invokeApi(host.requestHandler, 'GET', '/api/tavern/ext/sessions/session-multiframe-1/context?maxMessages=5')
+    assert.equal(extCtx.statusCode, 200)
+    assert.equal(extCtx.json.data.recentMessages.length, 5)
+    assert.ok(extCtx.json.data.recentMessages[4].text.includes('第 60 轮'))
+
+    // 5. Card import with client pre-extracted jsonText + compact avatarDataUrl succeeds immediately
+    const cardImport = await invokeApi(host.requestHandler, 'POST', '/api/tavern/cards/import', {
+      fileName: 'fast-card.png',
+      jsonText: JSON.stringify({
+        spec: 'chara_card_v2',
+        data: { name: '极速导入角色', description: '测试', first_mes: '你好！' },
+      }),
+      avatarDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+      dryRun: false,
+    })
+    assert.equal(cardImport.statusCode, 201)
+    assert.equal(cardImport.json.data.saved, true)
+    assert.equal(cardImport.json.data.card.name, '极速导入角色')
+    assert.ok(cardImport.json.data.card.avatar.startsWith('data:image/webp;base64,'))
+
+    // 6. Card import-url validates protocol & blocks SSRF to loopback/private hosts
+    const badUrl1 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/cards/import-url', {
+      url: 'http://127.0.0.1:8080/card.png',
+    })
+    assert.equal(badUrl1.statusCode, 400)
+    const badUrl2 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/cards/import-url', {
+      url: 'http://169.254.169.254/latest/meta-data/',
+    })
+    assert.equal(badUrl2.statusCode, 400)
+    const badUrl3 = await invokeApi(host.requestHandler, 'POST', '/api/tavern/cards/import-url', {
+      url: 'file:///etc/passwd',
+    })
+    assert.equal(badUrl3.statusCode, 400)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('System proxy parser & HTTP proxy-aware fetcher (unit + mock proxy server)', async () => {
+  assert.equal(parseWindowsProxyServer('127.0.0.1:7897'), 'http://127.0.0.1:7897')
+  assert.equal(parseWindowsProxyServer('http://127.0.0.1:7890'), 'http://127.0.0.1:7890')
+  assert.equal(
+    parseWindowsProxyServer('http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:7899'),
+    'http://127.0.0.1:7898',
+  )
+  assert.equal(parseWindowsProxyServer('socks=127.0.0.1:7898'), null)
+  assert.equal(parseWindowsProxyServer(''), null)
+
+  // Start a local mock HTTP proxy that intercepts http://example.test/card.json
+  const proxyServer = http.createServer((req, res) => {
+    if (req.url === 'http://example.test/card.json') {
+      const payload = JSON.stringify({ spec: 'chara_card_v2', data: { name: '代理测试卡' } })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(payload)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve))
+  const addr = proxyServer.address()
+  const proxyUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const fetched = await fetchBufferWithSystemProxy('http://example.test/card.json', {
+      maxBytes: 1024 * 1024,
+      timeoutMs: 5000,
+      proxyUrl,
+    })
+    assert.equal(fetched.status, 200)
+    assert.equal(fetched.usedProxy, proxyUrl)
+    const parsed = JSON.parse(fetched.buffer.toString('utf8'))
+    assert.equal(parsed.data.name, '代理测试卡')
+
+    // Loopback target must still be blocked by SSRF guard
+    await assert.rejects(
+      fetchBufferWithSystemProxy('http://127.0.0.1:80/secret', {
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        proxyUrl,
+      }),
+      /本机或内网/,
+    )
+  } finally {
+    await new Promise((resolve) => proxyServer.close(resolve))
   }
 })

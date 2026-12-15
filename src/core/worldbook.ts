@@ -401,18 +401,23 @@ export function selectWorldbookEntries(
   books: Worldbook[],
   recentText: string,
   overrideMode: 'inherit' | WorldbookTriggerMode = 'inherit',
-  maxChars = 48000,
+  maxChars = 96000,
   options: WorldbookScanOptions = {},
 ): WorldbookSelectionResult {
   const haystack = stripScanNoise(String(recentText || '')).toLowerCase()
   const maxEntries = Number.isFinite(options.maxEntries)
     ? Math.max(0, Math.round(options.maxEntries as number))
     : DEFAULT_MAX_ENTRIES
-  const constantMatched: WorldbookEntry[] = []
-  const keywordMatched: WorldbookEntry[] = []
+  interface TaggedEntry {
+    entry: WorldbookEntry
+    isEmbedded: boolean
+  }
+  const constantMatched: TaggedEntry[] = []
+  const keywordMatched: TaggedEntry[] = []
 
   for (const book of books) {
     if (!book || !book.enabled) continue
+    const isEmbedded = book.source === 'embedded'
     const effectiveMode: WorldbookTriggerMode =
       overrideMode === 'inherit' ? book.triggerMode : overrideMode
 
@@ -424,16 +429,16 @@ export function selectWorldbookEntries(
       if (/^\[initvar\]/i.test(entry.name.trim())) continue
 
       if (effectiveMode === 'full' || entry.constant) {
-        constantMatched.push(entry)
+        constantMatched.push({ entry, isEmbedded })
       } else if (entry.keys.length > 0 && haystack.length > 0) {
         const primaryHit = entry.keys.some((kw) => kw && haystack.includes(kw.toLowerCase()))
         if (primaryHit) {
           if (entry.selective && entry.secondaryKeys && entry.secondaryKeys.length > 0) {
             if (entry.secondaryKeys.some((kw) => kw && haystack.includes(kw.toLowerCase()))) {
-              keywordMatched.push(entry)
+              keywordMatched.push({ entry, isEmbedded })
             }
           } else {
-            keywordMatched.push(entry)
+            keywordMatched.push({ entry, isEmbedded })
           }
         }
       }
@@ -441,31 +446,52 @@ export function selectWorldbookEntries(
   }
 
   // Sort each group by order ascending (stable)
-  constantMatched.sort((a, b) => a.order - b.order)
-  keywordMatched.sort((a, b) => a.order - b.order)
+  constantMatched.sort((a, b) => a.entry.order - b.entry.order)
+  keywordMatched.sort((a, b) => a.entry.order - b.entry.order)
 
-  // Cap per-request entry count while STRICTLY protecting constant (blue-light) entries:
-  // keyword hits on Turn 2+ must NEVER evict Turn 1's constant entries and break prefix continuity!
-  let capped: WorldbookEntry[]
+  // Cap per-request keyword entries while NEVER evicting constant (blue-light) / full-mode entries:
+  // complex ST cards commonly carry 15-30 constant system entries (format, CG/video/audio rules,
+  // ERA variable instructions). Truncating constant entries at `maxEntries` silently drops core
+  // card rules AND starves green-light character entries to zero. Instead, preserve all constant
+  // entries (bounded by `maxChars`) and guarantee keyword slots even when constant > maxEntries.
+  let capped: TaggedEntry[]
   if (maxEntries > 0) {
-    const keptConstant = constantMatched.slice(0, maxEntries)
-    const remainingSlots = Math.max(0, maxEntries - keptConstant.length)
+    const keptConstant = constantMatched
+    const remainingSlots =
+      constantMatched.length < maxEntries
+        ? maxEntries - constantMatched.length
+        : Math.min(maxEntries, 6)
     const keptKeyword = remainingSlots > 0 ? keywordMatched.slice(0, remainingSlots) : []
-    capped = [...keptConstant, ...keptKeyword].sort((a, b) => a.order - b.order)
+    capped = [...keptConstant, ...keptKeyword]
   } else {
-    capped = [...constantMatched, ...keywordMatched].sort((a, b) => a.order - b.order)
+    capped = [...constantMatched, ...keywordMatched]
   }
+
+  // Allocate `maxChars` budget to embedded card worldbook entries FIRST so unrelated global
+  // full-mode worldbooks (which often have lower order numbers 0..27) can NEVER crowd out the
+  // active character card's own format/video/CG/ERA entries (often order 2000..9999).
+  const budgetQueue = [
+    ...capped.filter((t) => t.isEmbedded).sort((a, b) => a.entry.order - b.entry.order),
+    ...capped.filter((t) => !t.isEmbedded).sort((a, b) => a.entry.order - b.entry.order),
+  ]
+
+  const admitted: WorldbookEntry[] = []
+  let usedChars = 0
+  for (const { entry } of budgetQueue) {
+    if (usedChars + entry.content.length > maxChars && admitted.length > 0) {
+      continue
+    }
+    usedChars += entry.content.length
+    admitted.push(entry)
+  }
+
+  // Restore natural order sorting across all admitted entries for prompt assembly
+  admitted.sort((a, b) => a.order - b.order)
 
   const beforeEntries: WorldbookEntry[] = []
   const afterEntries: WorldbookEntry[] = []
   const matchedNames: string[] = []
-  let usedChars = 0
-
-  for (const entry of capped) {
-    if (usedChars + entry.content.length > maxChars && matchedNames.length > 0) {
-      break
-    }
-    usedChars += entry.content.length
+  for (const entry of admitted) {
     matchedNames.push(entry.name)
     if (entry.position === 'before') {
       beforeEntries.push(entry)
