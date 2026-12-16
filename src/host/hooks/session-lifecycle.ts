@@ -24,6 +24,7 @@ import {
   inspectExistingSystemNodes,
   isDroppedContextMessage,
   isPlainObject,
+  isSkippedUserSourceKind,
   isSummarizableTurnEndReason,
   safeRegister,
   type EventContextLike,
@@ -104,12 +105,7 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
             if (!msg) return
             const source = isPlainObject(msg.source) ? msg.source : null
             const sourceKind = typeof source?.kind === 'string' ? source.kind : ''
-            if (
-              sourceKind === 'runtime-context' ||
-              sourceKind === 'time-context' ||
-              sourceKind === 'skill-catalog' ||
-              sourceKind === 'agent-instructions'
-            ) {
+            if (isSkippedUserSourceKind(sourceKind)) {
               return
             }
 
@@ -149,12 +145,7 @@ export function registerSessionLifecycleHooks(ctx: unknown, deps: PromptHooksDep
                   if (!isPlainObject(m)) continue
                   const src = isPlainObject(m.source) ? m.source : null
                   const sk = typeof src?.kind === 'string' ? src.kind : ''
-                  if (
-                    sk === 'runtime-context' ||
-                    sk === 'time-context' ||
-                    sk === 'skill-catalog' ||
-                    sk === 'agent-instructions'
-                  ) {
+                  if (isSkippedUserSourceKind(sk)) {
                     continue
                   }
                   const txt = extractTextBlocks(m.content)

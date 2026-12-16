@@ -9,11 +9,11 @@
  * one-click「重新生成」and「继续生成」actions.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { StreamDiagnostic, StreamOutcomeKind } from '../../core/types'
 import { api } from '../api'
-import { IconAlert, IconInspect, IconPlay, IconRefresh, IconX } from '../components/Icons'
-import { Badge, Button } from '../components/ui'
+import { IconAlert, IconChevron, IconInspect, IconPlay, IconRefresh, IconX } from '../components/Icons'
+import { Button } from '../components/ui'
 import { tavernStore } from '../store'
 
 interface SessionSnapLike {
@@ -27,23 +27,66 @@ export interface StreamStatusBannerProps {
   useSession?: <T>(selector: (snap: SessionSnapLike) => T) => T
 }
 
-const KIND_BADGE_META: Record<
-  StreamOutcomeKind,
-  { label: string; tone: 'warn' | 'danger' | 'neutral' | 'brand' }
-> = {
-  ok: { label: '正常', tone: 'neutral' },
-  'user-aborted': { label: '已中止', tone: 'neutral' },
-  'max-tokens': { label: 'max_tokens 截断', tone: 'warn' },
-  'content-filter': { label: '上游过滤拦截', tone: 'danger' },
-  timeout: { label: '响应超时', tone: 'danger' },
-  'rate-limit': { label: '限流 / 额度', tone: 'warn' },
-  'context-overflow': { label: '上下文超长', tone: 'danger' },
-  'auth-error': { label: '鉴权失败', tone: 'danger' },
-  'network-error': { label: '连接中断', tone: 'danger' },
-  'incomplete-stream': { label: '流式中断', tone: 'warn' },
-  'empty-output': { label: '空回复', tone: 'warn' },
-  aborted: { label: '异常中止', tone: 'danger' },
-  'upstream-error': { label: '上游异常', tone: 'danger' },
+const KIND_SEVERITY: Record<StreamOutcomeKind, 'warn' | 'danger' | 'neutral'> = {
+  ok: 'neutral',
+  'user-aborted': 'neutral',
+  'max-tokens': 'warn',
+  'content-filter': 'danger',
+  timeout: 'danger',
+  'rate-limit': 'warn',
+  'context-overflow': 'danger',
+  'auth-error': 'danger',
+  'network-error': 'danger',
+  'incomplete-stream': 'warn',
+  'empty-output': 'warn',
+  aborted: 'danger',
+  'upstream-error': 'danger',
+}
+
+/**
+ * Unwrap ugly nested JSON error payloads (e.g. `429: {"message":"{\n  \"error\": ..."}`)
+ * into a concise, readable technical summary for the expandable details drawer.
+ */
+function formatReadableDetail(raw: string): string {
+  const text = String(raw || '').trim()
+  if (!text) return ''
+
+  // Extract deepest `"message": "..."` from escaped or plain JSON error blobs
+  const tryExtractMessage = (input: string, depth = 0): string | null => {
+    if (depth > 3) return null
+    const start = input.indexOf('{')
+    const end = input.lastIndexOf('}')
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(input.slice(start, end + 1)) as Record<string, unknown>
+        const errObj =
+          parsed.error && typeof parsed.error === 'object'
+            ? (parsed.error as Record<string, unknown>)
+            : parsed
+        if (typeof errObj.message === 'string' && errObj.message.trim()) {
+          const inner = tryExtractMessage(errObj.message, depth + 1)
+          return inner || errObj.message.trim()
+        }
+      } catch {
+        // Fallback to regex extraction below when JSON is truncated
+      }
+    }
+    const m = /\\?"message\\?"\s*:\s*\\?"([^"\\]{6,}(?:\\.[^"\\]*)*)\\?"/.exec(input)
+    if (m?.[1]) {
+      return m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\s+/g, ' ').trim()
+    }
+    return null
+  }
+
+  const extracted = tryExtractMessage(text)
+  if (extracted) {
+    const httpMatch = /\b([45]\d{2})\b/.exec(text)
+    const cleaned = extracted.length > 220 ? `${extracted.slice(0, 217)}…` : extracted
+    return httpMatch ? `HTTP ${httpMatch[1]} · ${cleaned}` : cleaned
+  }
+
+  const singleLine = text.replace(/\s+/g, ' ').trim()
+  return singleLine.length > 220 ? `${singleLine.slice(0, 217)}…` : singleLine
 }
 
 function StreamStatusBannerBody({
@@ -62,6 +105,7 @@ function StreamStatusBannerBody({
   )
   const [lastUserMessage, setLastUserMessage] = useState('')
   const [busyAction, setBusyAction] = useState<'regen' | 'continue' | null>(null)
+  const [detailsOpen, setDetailsOpen] = useState(false)
   const prevRunningRef = useRef<boolean>(running)
   const dismissedIdRef = useRef<string | null>(null)
 
@@ -83,6 +127,7 @@ function StreamStatusBannerBody({
   // Sync on session switch / initial detail load
   useEffect(() => {
     dismissedIdRef.current = null
+    setDetailsOpen(false)
     if (!enabled) {
       setDiagnostic(null)
       return
@@ -103,6 +148,7 @@ function StreamStatusBannerBody({
     if (running) {
       setDiagnostic(null)
       setBusyAction(null)
+      setDetailsOpen(false)
       return
     }
     if (wasRunning && !running) {
@@ -114,12 +160,20 @@ function StreamStatusBannerBody({
     return undefined
   }, [running, enabled, fetchStatus])
 
+  const readableDetail = useMemo(
+    () => formatReadableDetail(diagnostic?.detail || ''),
+    [diagnostic?.detail],
+  )
+
   if (!enabled || running || !diagnostic || !diagnostic.isAbnormal) {
     return null
   }
 
-  const meta = KIND_BADGE_META[diagnostic.kind] ?? KIND_BADGE_META['upstream-error']
-  const isDanger = meta.tone === 'danger'
+  const isDanger = (KIND_SEVERITY[diagnostic.kind] ?? 'danger') === 'danger'
+  const summaryLine = diagnostic.suggestion?.trim() || readableDetail
+  const hasExtraDetail = Boolean(
+    (readableDetail && readableDetail !== summaryLine) || diagnostic.rawCode,
+  )
 
   const handleDismiss = () => {
     const id = diagnostic.id
@@ -179,68 +233,88 @@ function StreamStatusBannerBody({
       role="status"
       aria-live="polite"
     >
-      <div className="tv3-stream-banner-main">
-        <div className="tv3-stream-banner-head">
-          <IconAlert size={15} style={{ flexShrink: 0 }} />
-          <strong className="tv3-stream-banner-title">{diagnostic.title}</strong>
-          <Badge tone={meta.tone}>{meta.label}</Badge>
-          {diagnostic.model && <Badge tone="neutral">{diagnostic.model}</Badge>}
-          {diagnostic.emittedChars > 0 && (
-            <Badge tone="neutral">已输出 {diagnostic.emittedChars} 字</Badge>
-          )}
-          {diagnostic.rawCode && <Badge tone="neutral">{diagnostic.rawCode}</Badge>}
+      <div className="tv3-stream-banner-row">
+        <div className="tv3-stream-banner-icon" aria-hidden="true">
+          <IconAlert size={14} />
         </div>
-        <div className="tv3-stream-banner-desc">
-          <span>{diagnostic.detail}</span>
-          {diagnostic.suggestion && (
-            <span className="tv3-stream-banner-hint"> {diagnostic.suggestion}</span>
+
+        <div className="tv3-stream-banner-main">
+          <div className="tv3-stream-banner-head">
+            <strong className="tv3-stream-banner-title">{diagnostic.title}</strong>
+            {diagnostic.model && (
+              <span className="tv3-stream-banner-meta">{diagnostic.model}</span>
+            )}
+            {diagnostic.emittedChars > 0 && (
+              <span className="tv3-stream-banner-meta">已输出 {diagnostic.emittedChars} 字</span>
+            )}
+          </div>
+          {summaryLine && <div className="tv3-stream-banner-desc">{summaryLine}</div>}
+        </div>
+
+        <div className="tv3-stream-banner-actions">
+          {diagnostic.canContinue && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={busyAction === 'continue'}
+              onClick={handleContinue}
+            >
+              <IconPlay size={12} />
+              <span>继续</span>
+            </Button>
           )}
+          {diagnostic.canRegenerate && (
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyAction === 'regen'}
+              onClick={() => void handleRegenerate()}
+            >
+              <IconRefresh size={12} />
+              <span>重试</span>
+            </Button>
+          )}
+          {hasExtraDetail && (
+            <button
+              type="button"
+              className={`tv3-stream-banner-toggle ${detailsOpen ? 'is-open' : ''}`}
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((v) => !v)}
+            >
+              <span>详情</span>
+              <IconChevron size={12} dir={detailsOpen ? 'up' : 'down'} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="tv3-stream-banner-close"
+            aria-label="关闭提示"
+            title="关闭"
+            onClick={handleDismiss}
+          >
+            <IconX size={13} />
+          </button>
         </div>
       </div>
 
-      <div className="tv3-stream-banner-actions">
-        {diagnostic.canContinue && (
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={busyAction === 'continue'}
-            onClick={handleContinue}
+      {detailsOpen && hasExtraDetail && (
+        <div className="tv3-stream-banner-details">
+          <div className="tv3-stream-banner-details-body">
+            {diagnostic.rawCode && (
+              <code className="tv3-stream-banner-code">{diagnostic.rawCode}</code>
+            )}
+            {readableDetail && <span>{readableDetail}</span>}
+          </div>
+          <button
+            type="button"
+            className="tv3-stream-banner-inspect"
+            onClick={() => tavernStore.openWorkspaceTab('inspector')}
           >
-            <IconPlay size={12} />
-            <span>继续生成</span>
-          </Button>
-        )}
-        {diagnostic.canRegenerate && (
-          <Button
-            variant="primary"
-            size="sm"
-            loading={busyAction === 'regen'}
-            onClick={() => void handleRegenerate()}
-          >
-            <IconRefresh size={12} />
-            <span>重新生成</span>
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          title="打开透视实验室查看详情"
-          aria-label="打开透视实验室"
-          onClick={() => tavernStore.openWorkspaceTab('inspector')}
-        >
-          <IconInspect size={13} />
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          aria-label="关闭提示"
-          onClick={handleDismiss}
-        >
-          <IconX size={13} />
-        </Button>
-      </div>
+            <IconInspect size={12} />
+            <span>透视实验室</span>
+          </button>
+        </div>
+      )}
     </div>
   )
 }

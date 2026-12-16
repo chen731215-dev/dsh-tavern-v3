@@ -17,12 +17,22 @@ import {
   type StLayoutApplyOptions,
 } from './types'
 
-/** DSH coding/harness context message sources that should never pollute RP history. */
+/** DSH coding/harness context message sources (0.2.2 & 0.3.0-rc.3) that should never pollute RP history. */
 export const DROPPED_HISTORY_CONTEXT_KINDS = new Set([
   'agent-instructions',
   'skill-catalog',
   'runtime-context',
   'time-context',
+  'working-directory',
+  'plan-mode',
+  'ptc-mode',
+  'action-cards',
+  'goal',
+  'schedule',
+  'session-auto-resume',
+  'subagent-settled',
+  'timeline-priority',
+  'model-selection',
 ])
 
 function getSourceKind(message: RewriteMessageLike): string {

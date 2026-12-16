@@ -2,7 +2,7 @@
  * Shared runtime state & session message extraction utilities for Host prompt/lifecycle hooks.
  */
 
-import type { SessionBinding, TavernConfig } from '../../core/index'
+import { DROPPED_HISTORY_CONTEXT_KINDS, type SessionBinding, type TavernConfig } from '../../core/index'
 import type { TavernExtensionRegistry } from '../extension-registry'
 import type { RequestTraceStore } from '../request-trace'
 import {
@@ -129,12 +129,9 @@ export function extractSessionIdsFromContext(context: unknown): {
   }
 }
 
-const SKIPPED_USER_SOURCE_KINDS = new Set([
-  'runtime-context',
-  'time-context',
-  'skill-catalog',
-  'agent-instructions',
-])
+export function isSkippedUserSourceKind(kind: string): boolean {
+  return DROPPED_HISTORY_CONTEXT_KINDS.has(kind)
+}
 
 export function extractMessagesFromLiveSession(
   ctx: unknown,
@@ -167,7 +164,7 @@ export function extractMessagesFromLiveSession(
           if (item.role !== 'user' && item.role !== 'assistant') continue
           if (item.role === 'user' && isPlainObject(item.source)) {
             const sourceKind = typeof item.source.kind === 'string' ? item.source.kind : ''
-            if (SKIPPED_USER_SOURCE_KINDS.has(sourceKind)) continue
+            if (isSkippedUserSourceKind(sourceKind)) continue
           }
           const text = extractTextBlocks(item.content)
           if (text) {
@@ -202,7 +199,7 @@ export function extractMessagesFromLiveSession(
           ? nested.source
           : null
       const sourceKind = typeof source?.kind === 'string' ? source.kind : ''
-      if (SKIPPED_USER_SOURCE_KINDS.has(sourceKind)) continue
+      if (isSkippedUserSourceKind(sourceKind)) continue
       const text = extractTextBlocks(data.content ?? nested?.content)
       if (text) {
         floor++

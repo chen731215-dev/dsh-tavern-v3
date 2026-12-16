@@ -16,6 +16,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
+import { DROPPED_HISTORY_CONTEXT_KINDS } from '../core/index'
 
 const ZSTD_MAGIC_BYTES = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const ZSTD_MAGIC_LE = 0xfd2fb528
@@ -527,12 +528,7 @@ export function extractTextBlocks(content: unknown): string {
 }
 
 /** DSH-injected user-role context sources that are not player chat turns. */
-const SKIPPED_USER_SOURCE_KINDS = new Set([
-  'runtime-context',
-  'time-context',
-  'skill-catalog',
-  'agent-instructions',
-])
+const SKIPPED_USER_SOURCE_KINDS = DROPPED_HISTORY_CONTEXT_KINDS
 
 /**
  * Read chronological user & assistant text messages from a DSH session log.

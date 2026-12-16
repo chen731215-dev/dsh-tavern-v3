@@ -206,7 +206,7 @@ export function startTavernObserver(): () => void {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['data-streaming', 'class', 'hidden', 'data-turn-process-hidden'],
+    attributeFilter: ['data-streaming', 'data-chat-running', 'class', 'hidden', 'data-turn-process-hidden'],
   })
 
   const unsubStore = tavernStore.subscribe(() => {

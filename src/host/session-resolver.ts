@@ -9,14 +9,15 @@
  */
 
 import fs from 'node:fs'
-import type {
-  CharacterCard,
-  DshSessionSummary,
-  PlayerPersona,
-  RegexRule,
-  SessionBinding,
-  Worldbook,
-  WritingPreset,
+import {
+  DROPPED_HISTORY_CONTEXT_KINDS,
+  type CharacterCard,
+  type DshSessionSummary,
+  type PlayerPersona,
+  type RegexRule,
+  type SessionBinding,
+  type Worldbook,
+  type WritingPreset,
 } from '../core/index'
 import {
   extractTextBlocks,
@@ -63,12 +64,7 @@ const BUILTIN_NON_TAVERN_PRESETS = new Set([
   'preset-cordis',
 ])
 
-const SKIPPED_LIVE_USER_SOURCE_KINDS = new Set([
-  'runtime-context',
-  'time-context',
-  'skill-catalog',
-  'agent-instructions',
-])
+const SKIPPED_LIVE_USER_SOURCE_KINDS = DROPPED_HISTORY_CONTEXT_KINDS
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v)

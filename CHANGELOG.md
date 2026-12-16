@@ -2,6 +2,15 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.6.1 — DSH 0.3.0-rc.3 细节补强与异常诊断提示条重设计（2026-12-16）
+
+- **DSH `0.3.0-rc.3` 内部消息源过滤统一补齐**（[history-layout.ts](src/core/rewrite/history-layout.ts)、[session-log-reader.ts](src/storage/session-log-reader.ts)、[session-resolver.ts](src/host/session-resolver.ts)、[session-utils.ts](src/host/hooks/session-utils.ts)、[session-lifecycle.ts](src/host/hooks/session-lifecycle.ts)）：
+  - 将 DSH `0.3.0-rc.3` 新增的非人类 `user` 消息 `source.kind`（`working-directory`、`plan-mode`、`ptc-mode`、`action-cards`、`goal`、`schedule`、`session-auto-resume`、`subagent-settled`、`timeline-priority`、`model-selection`）统一收敛至 `DROPPED_HISTORY_CONTEXT_KINDS`，防止切模型提示或系统注入消息污染楼层计数、`{{lastUserMessage}}` 与世界书扫描。
+  - [observer.ts](src/client/renderer/observer.ts) 增补监听 `data-chat-running` 属性，输出结束后即时触发消息装饰。
+- **聊天气泡上方异常诊断提示条 UI 重设计**（[StreamStatusBanner.tsx](src/client/session/StreamStatusBanner.tsx)、[session.css](src/client/styles/session.css)、[base.css](src/client/styles/base.css)）：
+  - 与 DSH 输入框等宽居中对齐（`max-width: 760px`），改用轻盈 DSH 原生卡片外观与柔和状态圆标，去掉全屏宽横幅与重复标签堆砌。
+  - 主视图仅展示清晰标题、模型胶囊与一句中文建议，将原始嵌套 JSON 报错自动解析为可读摘要并收敛进可折叠的「详情」抽屉（附带「透视实验室」直达入口）。
+
 ## 3.6.0 — 性能彻底修复（解决 #1 / #2 启动卡死）、SillyTavern 扩展兼容层、URL 直链导卡与复杂多媒体/ERA 角色卡全面支持（2026-12-15）
 
 - **彻底修复大日志/多会话冷启动阻塞与卡死（Fixes #1, #2）**（[session-log-reader.ts](src/storage/session-log-reader.ts)、[session-resolver.ts](src/host/session-resolver.ts)、[session-routes.ts](src/host/routes/session-routes.ts)、[library-store.ts](src/storage/library-store.ts)、[inspector-routes.ts](src/host/routes/inspector-routes.ts)）：
