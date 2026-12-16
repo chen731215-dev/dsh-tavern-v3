@@ -439,7 +439,7 @@ export function buildSystemPrompt(input: PromptBuildInput): AssembledPrompt {
     input.worldbooks,
     scanText,
     input.binding.worldbookMode,
-    96000,
+    48000,
     scanOptions,
   )
   const ejsCtx: EjsEvalContext = {

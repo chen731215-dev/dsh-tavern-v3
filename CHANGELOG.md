@@ -2,6 +2,13 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.6.2 — 全局全量世界书配额收敛与内嵌蓝灯优先保护（2026-12-16）
+
+- **世界书配额分级治理，避免多本全局全量世界书撑爆上下文与诱发流式超时**（[worldbook.ts](src/core/worldbook.ts)、[inspector.ts](src/core/inspector.ts)、[prompt-builder.ts](src/core/prompt-builder.ts)、[worldbook-analyzer.ts](src/core/worldbook-analyzer.ts)）：
+  - 仅对**角色卡内嵌世界书的蓝灯常驻规则**（`source === 'embedded' && constant`）免除 `maxEntries` 截断并继续保底绿灯槽位，保证复杂多媒体/ERA 角色卡核心规则完整不丢。
+  - 全局全量注入（`full`）或全局常驻世界书恢复受 `maxEntries`（默认 12 条）限流，并将默认世界书字符预算从 `96,000` 回调至 `48,000`（仍优先分配给内嵌世界书），大幅降低单轮输入 Token 体积与上游超时概率。
+  - 透视追踪与世界书健康分析同步对齐同一配额逻辑，并补充 60 条全局 `full` 世界书限流回归测试。
+
 ## 3.6.1 — DSH 0.3.0-rc.3 细节补强与异常诊断提示条重设计（2026-12-16）
 
 - **DSH `0.3.0-rc.3` 内部消息源过滤统一补齐**（[history-layout.ts](src/core/rewrite/history-layout.ts)、[session-log-reader.ts](src/storage/session-log-reader.ts)、[session-resolver.ts](src/host/session-resolver.ts)、[session-utils.ts](src/host/hooks/session-utils.ts)、[session-lifecycle.ts](src/host/hooks/session-lifecycle.ts)）：

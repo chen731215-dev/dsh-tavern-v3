@@ -1933,6 +1933,31 @@ test('Worldbook >maxEntries constant preservation + cascading ST video/img regex
   assert.ok(budgetSel.matchedNames.includes('⚙️视频'), 'Embedded card ⚙️视频 must take priority over global full-mode entries under tight char budget')
   assert.ok(budgetSel.matchedNames.includes('ERA操作规则'), 'Embedded card ERA rules must take priority over global full-mode entries')
 
+  // 1c. A 60-entry global full-mode worldbook MUST still be capped by maxEntries=12 (never flood 60+ entries)
+  const massiveGlobal = {
+    id: 'wb-global-60',
+    name: '大体积全局世界书',
+    enabled: true,
+    triggerMode: 'full',
+    source: 'global',
+    updatedAt: 1,
+    entries: Array.from({ length: 60 }, (_, i) => ({
+      id: `mg-${i}`,
+      name: `设定_${i}`,
+      keys: [],
+      content: `全局设定内容_${i}`,
+      enabled: true,
+      constant: false,
+      order: i,
+      position: 'before',
+    })),
+  }
+  const cappedGlobalSel = core.selectWorldbookEntries([massiveGlobal], '你好', 'inherit', 48000, { maxEntries: 12 })
+  assert.equal(cappedGlobalSel.matchedNames.length, 12, 'Global full-mode worldbook must still respect maxEntries=12')
+  const cappedTrace = core.traceWorldbookSelection([massiveGlobal], '你好', 'inherit', 48000, { maxEntries: 12 })
+  assert.equal(cappedTrace.includedCount, 12, 'Inspector trace must mirror maxEntries=12 cap on global full-mode worldbook')
+  assert.equal(cappedTrace.items.filter((x) => x.status === 'evicted-max').length, 48)
+
   // 2. Cascading ST display regex: story-wrapper <!DOCTYPE html> rule followed by <video> & <img> rules
   //    must transform media tags INSIDE the captured document artifact without emitting duplicate detached cards.
   const rules = [

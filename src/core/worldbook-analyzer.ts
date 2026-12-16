@@ -167,7 +167,7 @@ export function analyzeWorldbookHealth(
     [virtualBook],
     testText,
     'inherit',
-    96000,
+    48000,
     { maxEntries, depth: 2, userOnly: false },
   )
   const traceById = new Map(trace.items.map((item) => [item.entryId, item]))

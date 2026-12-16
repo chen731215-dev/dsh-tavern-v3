@@ -169,7 +169,7 @@ export function traceWorldbookSelection(
   books: Worldbook[],
   recentText: string,
   overrideMode: 'inherit' | WorldbookTriggerMode = 'inherit',
-  maxChars = 96_000,
+  maxChars = 48_000,
   options: WorldbookScanOptions = {},
   ejsCtx?: EjsEvalContext,
 ): WorldbookTraceReport {
@@ -188,7 +188,8 @@ export function traceWorldbookSelection(
     matchedKeys: string[]
   }
 
-  const constantCandidates: Candidate[] = []
+  const embeddedConstantCandidates: Candidate[] = []
+  const regularConstantCandidates: Candidate[] = []
   const keywordCandidates: Candidate[] = []
   const staticItems: WorldbookTraceItem[] = []
   let totalEntries = 0
@@ -236,10 +237,12 @@ export function traceWorldbookSelection(
         staticItems.push(makeItem(book, entry, 'skipped-initvar', []))
         continue
       }
-      if (effectiveMode === 'full') {
-        constantCandidates.push({ book, entry, kind: 'full', matchedKeys: [] })
+      if (book.source === 'embedded' && entry.constant) {
+        embeddedConstantCandidates.push({ book, entry, kind: 'constant', matchedKeys: [] })
+      } else if (effectiveMode === 'full') {
+        regularConstantCandidates.push({ book, entry, kind: 'full', matchedKeys: [] })
       } else if (entry.constant) {
-        constantCandidates.push({ book, entry, kind: 'constant', matchedKeys: [] })
+        regularConstantCandidates.push({ book, entry, kind: 'constant', matchedKeys: [] })
       } else if (entry.keys.length > 0 && haystack.length > 0) {
         const matchedPrimary = entry.keys.filter((kw) => kw && haystack.includes(kw.toLowerCase()))
         if (matchedPrimary.length > 0) {
@@ -269,22 +272,33 @@ export function traceWorldbookSelection(
     }
   }
 
-  constantCandidates.sort((a, b) => a.entry.order - b.entry.order)
-  keywordCandidates.sort((a, b) => a.entry.order - b.entry.order)
+  embeddedConstantCandidates.sort((a, b) => a.entry.order - b.entry.order)
+  regularConstantCandidates.sort((a, b) => a.entry.order - b.entry.order)
+  keywordCandidates.sort(
+    (a, b) =>
+      Number(b.book.source === 'embedded') - Number(a.book.source === 'embedded') ||
+      a.entry.order - b.entry.order,
+  )
 
   let kept: Candidate[]
   const evictedMax: Candidate[] = []
   if (maxEntries > 0) {
-    const keptConst = constantCandidates
+    const keptEmbeddedConst = embeddedConstantCandidates
+    const keptRegularConst = regularConstantCandidates.slice(0, maxEntries)
+    evictedMax.push(...regularConstantCandidates.slice(maxEntries))
     const remaining =
-      constantCandidates.length < maxEntries
-        ? maxEntries - constantCandidates.length
-        : Math.min(maxEntries, 6)
+      keptEmbeddedConst.length >= maxEntries
+        ? Math.min(maxEntries, 6)
+        : Math.max(0, maxEntries - keptEmbeddedConst.length - keptRegularConst.length)
     const keptKw = remaining > 0 ? keywordCandidates.slice(0, remaining) : []
     evictedMax.push(...keywordCandidates.slice(remaining))
-    kept = [...keptConst, ...keptKw].sort((a, b) => a.entry.order - b.entry.order)
+    kept = [...keptEmbeddedConst, ...keptRegularConst, ...keptKw].sort(
+      (a, b) => a.entry.order - b.entry.order,
+    )
   } else {
-    kept = [...constantCandidates, ...keywordCandidates].sort((a, b) => a.entry.order - b.entry.order)
+    kept = [...embeddedConstantCandidates, ...regularConstantCandidates, ...keywordCandidates].sort(
+      (a, b) => a.entry.order - b.entry.order,
+    )
   }
 
   // Allocate `maxChars` budget to embedded card worldbooks first, mirroring `selectWorldbookEntries()`

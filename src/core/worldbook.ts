@@ -401,7 +401,7 @@ export function selectWorldbookEntries(
   books: Worldbook[],
   recentText: string,
   overrideMode: 'inherit' | WorldbookTriggerMode = 'inherit',
-  maxChars = 96000,
+  maxChars = 48000,
   options: WorldbookScanOptions = {},
 ): WorldbookSelectionResult {
   const haystack = stripScanNoise(String(recentText || '')).toLowerCase()
@@ -412,7 +412,8 @@ export function selectWorldbookEntries(
     entry: WorldbookEntry
     isEmbedded: boolean
   }
-  const constantMatched: TaggedEntry[] = []
+  const embeddedConstant: TaggedEntry[] = []
+  const regularConstant: TaggedEntry[] = []
   const keywordMatched: TaggedEntry[] = []
 
   for (const book of books) {
@@ -428,8 +429,10 @@ export function selectWorldbookEntries(
       // Skip hidden [initvar] schema-only entries from raw prompt dump
       if (/^\[initvar\]/i.test(entry.name.trim())) continue
 
-      if (effectiveMode === 'full' || entry.constant) {
-        constantMatched.push({ entry, isEmbedded })
+      if (isEmbedded && entry.constant) {
+        embeddedConstant.push({ entry, isEmbedded })
+      } else if (effectiveMode === 'full' || entry.constant) {
+        regularConstant.push({ entry, isEmbedded })
       } else if (entry.keys.length > 0 && haystack.length > 0) {
         const primaryHit = entry.keys.some((kw) => kw && haystack.includes(kw.toLowerCase()))
         if (primaryHit) {
@@ -445,26 +448,28 @@ export function selectWorldbookEntries(
     }
   }
 
-  // Sort each group by order ascending (stable)
-  constantMatched.sort((a, b) => a.entry.order - b.entry.order)
-  keywordMatched.sort((a, b) => a.entry.order - b.entry.order)
+  // Sort each group by order ascending (stable); prefer embedded keyword hits when capping
+  embeddedConstant.sort((a, b) => a.entry.order - b.entry.order)
+  regularConstant.sort((a, b) => a.entry.order - b.entry.order)
+  keywordMatched.sort(
+    (a, b) => Number(b.isEmbedded) - Number(a.isEmbedded) || a.entry.order - b.entry.order,
+  )
 
-  // Cap per-request keyword entries while NEVER evicting constant (blue-light) / full-mode entries:
-  // complex ST cards commonly carry 15-30 constant system entries (format, CG/video/audio rules,
-  // ERA variable instructions). Truncating constant entries at `maxEntries` silently drops core
-  // card rules AND starves green-light character entries to zero. Instead, preserve all constant
-  // entries (bounded by `maxChars`) and guarantee keyword slots even when constant > maxEntries.
+  // Preserve ALL embedded card constant (blue-light) entries (complex ST cards carry 15-30 core
+  // format/video/CG/ERA rules), while still capping global/full-mode worldbooks by `maxEntries`
+  // so huge 50-100+ entry global full-mode books never flood a single turn with 60k+ tokens.
   let capped: TaggedEntry[]
   if (maxEntries > 0) {
-    const keptConstant = constantMatched
+    const keptEmbeddedConst = embeddedConstant
+    const keptRegularConst = regularConstant.slice(0, maxEntries)
     const remainingSlots =
-      constantMatched.length < maxEntries
-        ? maxEntries - constantMatched.length
-        : Math.min(maxEntries, 6)
+      keptEmbeddedConst.length >= maxEntries
+        ? Math.min(maxEntries, 6)
+        : Math.max(0, maxEntries - keptEmbeddedConst.length - keptRegularConst.length)
     const keptKeyword = remainingSlots > 0 ? keywordMatched.slice(0, remainingSlots) : []
-    capped = [...keptConstant, ...keptKeyword]
+    capped = [...keptEmbeddedConst, ...keptRegularConst, ...keptKeyword]
   } else {
-    capped = [...constantMatched, ...keywordMatched]
+    capped = [...embeddedConstant, ...regularConstant, ...keywordMatched]
   }
 
   // Allocate `maxChars` budget to embedded card worldbook entries FIRST so unrelated global
