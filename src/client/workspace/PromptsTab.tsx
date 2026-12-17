@@ -27,6 +27,7 @@ export function PromptsTab() {
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<WritingPreset | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -45,15 +46,40 @@ export function PromptsTab() {
   )
 
   useEffect(() => {
-    if (selectedPreset) {
+    if (!selectedPreset) {
+      setDraft(null)
+      setLoadingDetail(false)
+      setDirty(false)
+      setActiveModId(null)
+      return
+    }
+    if (!selectedPreset.lite) {
       setDraft(JSON.parse(JSON.stringify(selectedPreset)) as WritingPreset)
+      setLoadingDetail(false)
       setDirty(false)
       setActiveModId(null)
       setViewMode('read')
-    } else {
-      setDraft(null)
-      setDirty(false)
-      setActiveModId(null)
+      return
+    }
+    let cancelled = false
+    setDraft(null)
+    setLoadingDetail(true)
+    setDirty(false)
+    setActiveModId(null)
+    setViewMode('read')
+    void tavernStore
+      .ensurePresetFull(selectedPreset.id)
+      .then((full) => {
+        if (cancelled) return
+        if (full) {
+          setDraft(JSON.parse(JSON.stringify(full)) as WritingPreset)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false)
+      })
+    return () => {
+      cancelled = true
     }
   }, [selectedPreset])
 
@@ -298,6 +324,25 @@ export function PromptsTab() {
     }
   }
 
+  if (selectedPreset && loadingDetail && !draft) {
+    return (
+      <div className="tv3-ws-inner">
+        <div className="tv3-toolbar">
+          <div className="tv3-row">
+            <Button variant="ghost" size="sm" onClick={() => setSelectedId(null)}>
+              <IconChevron size={15} dir="left" />
+              <span>返回预设列表</span>
+            </Button>
+            <strong style={{ fontSize: 15 }}>{selectedPreset.name}</strong>
+          </div>
+        </div>
+        <div className="tv3-card" style={{ padding: 24, textAlign: 'center', opacity: 0.75 }}>
+          正在按需加载写作预设正文（共 {selectedPreset.modules.length} 条模块）…
+        </div>
+      </div>
+    )
+  }
+
   if (selectedPreset && draft) {
     return (
       <PresetDetailWorkbench
@@ -374,7 +419,7 @@ export function PromptsTab() {
             const enabledCount = preset.modules.filter((m) => m.enabled).length
             const totalChars = preset.modules
               .filter((m) => m.enabled)
-              .reduce((s, m) => s + m.content.length, 0)
+              .reduce((s, m) => s + (m.contentLength ?? m.content.length), 0)
             return (
               <div
                 key={preset.id}

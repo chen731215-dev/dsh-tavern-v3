@@ -33,6 +33,8 @@ const CELL_STATUS_META: Record<
   'skipped-initvar': { label: '初始变量', cls: 'tv3-hm-disabled' },
 }
 
+const HEATMAP_PAGE_SIZE = 80
+
 export function WorldbookHeatmapPanel({
   book,
   maxEntries,
@@ -40,6 +42,7 @@ export function WorldbookHeatmapPanel({
   onFilterKeyword,
 }: WorldbookHeatmapPanelProps) {
   const [testText, setTestText] = useState('')
+  const [hmPage, setHmPage] = useState(1)
 
   const report = useMemo(
     () => analyzeWorldbookHealth(book, { maxEntries, testText }),
@@ -47,6 +50,10 @@ export function WorldbookHeatmapPanel({
   )
 
   const warnCount = report.risks.filter((r) => r.severity === 'warn').length
+  const totalHmPages = Math.max(1, Math.ceil(report.cells.length / HEATMAP_PAGE_SIZE))
+  const safeHmPage = Math.min(hmPage, totalHmPages)
+  const hmStart = (safeHmPage - 1) * HEATMAP_PAGE_SIZE
+  const visibleCells = report.cells.slice(hmStart, hmStart + HEATMAP_PAGE_SIZE)
 
   return (
     <CollapsibleCard
@@ -111,8 +118,34 @@ export function WorldbookHeatmapPanel({
         </Field>
 
         {report.cells.length > 0 && (
-          <div className="tv3-hm-grid">
-            {report.cells.map((cell) => {
+          <>
+            {totalHmPages > 1 && (
+              <div className="tv3-row-between" style={{ fontSize: 12 }}>
+                <span className="tv3-field-hint" style={{ margin: 0 }}>
+                  热力格分页：第 {hmStart + 1}–{Math.min(hmStart + HEATMAP_PAGE_SIZE, report.cells.length)} / {report.cells.length} 条（第 {safeHmPage} / {totalHmPages} 页）
+                </span>
+                <div className="tv3-row" style={{ gap: 6 }}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeHmPage <= 1}
+                    onClick={() => setHmPage((p) => Math.max(1, p - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeHmPage >= totalHmPages}
+                    onClick={() => setHmPage((p) => Math.min(totalHmPages, p + 1))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )}
+            <div className="tv3-hm-grid">
+              {visibleCells.map((cell) => {
               const meta = CELL_STATUS_META[cell.status] ?? CELL_STATUS_META.missed
               const hasIssue = cell.hasConflict || cell.isDead
               const titleLines = [
@@ -142,7 +175,8 @@ export function WorldbookHeatmapPanel({
                 </button>
               )
             })}
-          </div>
+            </div>
+          </>
         )}
 
         {report.risks.length > 0 && (

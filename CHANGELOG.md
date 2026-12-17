@@ -2,6 +2,14 @@
 
 本文件记录 `dsh-tavern` 的版本变更。v3 起为「三合一」单包版本：原 `dsh-tavern`、`dsh-muv-engine`、`dsh-muv-table` 全部整合进本包，**不再需要单独安装后两个插件**。
 
+## 3.6.3 — `bootstrap` 轻量瘦身、素材详情按需加载与大世界书/预设分页优化（2026-12-17）
+
+- **轻量 `GET /api/tavern/bootstrap?lite=1` 与单条按需加载**（[system-routes.ts](src/host/routes/system-routes.ts)、[library-routes.ts](src/host/routes/library-routes.ts)、[library-store.ts](src/storage/library-store.ts)、[api.ts](src/client/api.ts)、[store.ts](src/client/store.ts)）：
+  - 前端默认请求 `/bootstrap?lite=1`，剔除世界书词条正文、写作预设模块正文、角色卡/预设正则 `replaceString` 及大头像内联（>64 KB 头像自动转为独立可缓存的 `GET /api/tavern/cards/:id/avatar` 图片地址），首屏拉取体积与手机端远程加载开销大幅下降；未带 `?lite=1` 的默认 `/bootstrap` 保持 100% 向后兼容。
+  - 新增单条完整详情接口 `GET /api/tavern/{cards,worldbooks,presets}/:id` 与 `tavernStore.ensure{Card,Worldbook,Preset}Full()` 按需水合缓存（带并发去重与 `updatedAt` 命中保留），批量导出角色卡前亦自动水合完整数据。
+- **超大世界书 / 预设工作台分页渲染，告别几千条词条卡顿**（[WorldbooksTab.tsx](src/client/workspace/WorldbooksTab.tsx)、[WorldbookHeatmapPanel.tsx](src/client/workspace/WorldbookHeatmapPanel.tsx)、[PromptsTab.tsx](src/client/workspace/PromptsTab.tsx)、[PresetDetailWorkbench.tsx](src/client/workspace/prompts/PresetDetailWorkbench.tsx)、[CardsTab.tsx](src/client/workspace/CardsTab.tsx)）：
+  - 世界书词条列表（每页 50 条）、触发热力图网格（每页 80 格，点击任意热力格自动跳至对应词条所在页）及写作预设模块列表（每页 60 条）全部改为分页渲染，10–20 MB 级大世界书与千条级预设编辑流畅不卡屏。
+
 ## 3.6.2 — 全局全量世界书配额收敛与内嵌蓝灯优先保护（2026-12-16）
 
 - **世界书配额分级治理，避免多本全局全量世界书撑爆上下文与诱发流式超时**（[worldbook.ts](src/core/worldbook.ts)、[inspector.ts](src/core/inspector.ts)、[prompt-builder.ts](src/core/prompt-builder.ts)、[worldbook-analyzer.ts](src/core/worldbook-analyzer.ts)）：

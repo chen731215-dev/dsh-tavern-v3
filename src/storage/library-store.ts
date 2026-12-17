@@ -103,8 +103,10 @@ export class LibraryStore {
   saveCard(card: CharacterCard): CharacterCard {
     const list = this.listCards()
     const embedded = card.embeddedWorldbookId ? this.getWorldbook(card.embeddedWorldbookId) : null
+    const cleanCard: CharacterCard = { ...card }
+    delete cleanCard.lite
     const normalized = recomputeCardSummary(
-      { ...card, id: card.id || makeLibraryId('card'), updatedAt: Date.now() },
+      { ...cleanCard, id: cleanCard.id || makeLibraryId('card'), updatedAt: Date.now() },
       embedded?.entries.length,
     )
     const idx = list.findIndex((c) => c.id === normalized.id)
@@ -163,7 +165,13 @@ export class LibraryStore {
   updateCard(id: string, patch: Partial<CharacterCard>): CharacterCard | null {
     const existing = this.getCard(id)
     if (!existing) return null
-    return this.saveCard({ ...existing, ...patch, id: existing.id, updatedAt: Date.now() })
+    const nextPatch: Partial<CharacterCard> = { ...patch }
+    // Never overwrite stored base64 avatar with a lite proxy URL (`/api/tavern/cards/:id/avatar?...`)
+    if (typeof nextPatch.avatar === 'string' && nextPatch.avatar.startsWith('/api/tavern/cards/')) {
+      nextPatch.avatar = existing.avatar
+    }
+    delete nextPatch.lite
+    return this.saveCard({ ...existing, ...nextPatch, id: existing.id, updatedAt: Date.now() })
   }
 
   deleteCard(id: string): boolean {
@@ -192,6 +200,14 @@ export class LibraryStore {
 
   saveWorldbook(book: Worldbook): Worldbook {
     const list = this.listWorldbooks()
+    const cleanEntries = Array.isArray(book.entries)
+      ? book.entries.map((e) => {
+          if (e.contentLength === undefined) return e
+          const copy = { ...e }
+          delete copy.contentLength
+          return copy
+        })
+      : []
     const normalized: Worldbook = {
       ...book,
       id: book.id || makeLibraryId('wb'),
@@ -199,9 +215,11 @@ export class LibraryStore {
       enabled: book.enabled !== false,
       triggerMode: book.triggerMode === 'full' ? 'full' : 'keyword',
       source: book.source === 'embedded' ? 'embedded' : 'global',
-      entries: Array.isArray(book.entries) ? book.entries : [],
+      entries: cleanEntries,
       updatedAt: Date.now(),
     }
+    delete normalized.lite
+    delete normalized.totalChars
     const idx = list.findIndex((w) => w.id === normalized.id)
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)
@@ -282,14 +300,24 @@ export class LibraryStore {
     const regexScripts = Array.isArray(preset.regexScripts)
       ? preset.regexScripts.map((r) => normalizeRegexRule({ ...r, scope: 'preset' }))
       : undefined
+    const cleanModules = Array.isArray(preset.modules)
+      ? preset.modules.map((m) => {
+          if (m.contentLength === undefined) return m
+          const copy = { ...m }
+          delete copy.contentLength
+          return copy
+        })
+      : []
     const normalized: WritingPreset = {
       ...preset,
       id: preset.id || makeLibraryId('wp'),
       name: String(preset.name || '未命名写作预设').trim() || '未命名写作预设',
-      modules: Array.isArray(preset.modules) ? preset.modules : [],
+      modules: cleanModules,
       ...(regexScripts && regexScripts.length > 0 ? { regexScripts } : { regexScripts: undefined }),
       updatedAt: Date.now(),
     }
+    delete normalized.lite
+    delete normalized.totalChars
     const idx = list.findIndex((p) => p.id === normalized.id)
     if (idx >= 0) list[idx] = normalized
     else list.push(normalized)

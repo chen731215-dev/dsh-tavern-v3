@@ -19,13 +19,23 @@ import {
 import { tavernStore, useBootstrap } from '../store'
 import { WorldbookHeatmapPanel } from './WorldbookHeatmapPanel'
 
+const ENTRIES_PAGE_SIZE = 50
+
+function formatCompactChars(n: number): string {
+  if (n >= 10000) return `${(n / 10000).toFixed(1)}万字`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k字`
+  return `${n}字`
+}
+
 export function WorldbooksTab() {
   const { bootstrap } = useBootstrap()
   const books = bootstrap?.worldbooks ?? []
 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<Worldbook | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
   const [entryQuery, setEntryQuery] = useState('')
+  const [entryPage, setEntryPage] = useState(1)
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -40,24 +50,53 @@ export function WorldbooksTab() {
   useEffect(() => {
     if (!selectedId) {
       setDraft(null)
+      setLoadingDetail(false)
       setDirty(false)
+      setEntryPage(1)
       setEditingEntryId(null)
       return
     }
+    let cancelled = false
     const found = books.find((b) => b.id === selectedId) ?? null
-    if (found) {
-      setDraft(JSON.parse(JSON.stringify(found)) as Worldbook)
-      setDirty(false)
-      setEntryQuery('')
-      setEditingEntryId(null)
-    } else {
+    setDirty(false)
+    setEntryQuery('')
+    setEntryPage(1)
+    setEditingEntryId(null)
+
+    if (!found) {
       setDraft(null)
-      setDirty(false)
-      setEditingEntryId(null)
+      setLoadingDetail(false)
+      return
     }
-    // Only reset draft/search when switching which worldbook is opened
+    if (!found.lite) {
+      setDraft(JSON.parse(JSON.stringify(found)) as Worldbook)
+      setLoadingDetail(false)
+      return
+    }
+
+    setDraft(null)
+    setLoadingDetail(true)
+    void tavernStore
+      .ensureWorldbookFull(selectedId)
+      .then((full) => {
+        if (cancelled) return
+        if (full) {
+          setDraft(JSON.parse(JSON.stringify(full)) as Worldbook)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false)
+      })
+    return () => {
+      cancelled = true
+    }
+    // Only reset/hydrate when switching which worldbook is opened
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId])
+
+  useEffect(() => {
+    setEntryPage(1)
+  }, [entryQuery])
 
   const globalBooks = useMemo(() => books.filter((b) => b.source !== 'embedded'), [books])
   const embeddedBooks = useMemo(() => books.filter((b) => b.source === 'embedded'), [books])
@@ -301,6 +340,25 @@ export function WorldbooksTab() {
   }
 
   // ── Drill-in Entry Editor ────────────────────────────────────────────────
+  if (selectedBook && loadingDetail && !draft) {
+    return (
+      <div className="tv3-ws-inner">
+        <div className="tv3-toolbar">
+          <div className="tv3-row">
+            <Button variant="ghost" size="sm" onClick={() => setSelectedId(null)}>
+              <IconChevron size={15} dir="left" />
+              <span>返回列表</span>
+            </Button>
+            <strong style={{ fontSize: 15 }}>{selectedBook.name}</strong>
+          </div>
+        </div>
+        <div className="tv3-card" style={{ padding: 24, textAlign: 'center', opacity: 0.75 }}>
+          正在按需加载世界书正文（共 {selectedBook.entries.length} 条词条）…
+        </div>
+      </div>
+    )
+  }
+
   if (draft && selectedBook) {
     const q = entryQuery.trim().toLowerCase()
     const visibleEntries = q
@@ -311,6 +369,10 @@ export function WorldbooksTab() {
             e.content.toLowerCase().includes(q),
         )
       : draft.entries
+    const totalPages = Math.max(1, Math.ceil(visibleEntries.length / ENTRIES_PAGE_SIZE))
+    const safePage = Math.min(entryPage, totalPages)
+    const pageStart = (safePage - 1) * ENTRIES_PAGE_SIZE
+    const pagedEntries = visibleEntries.slice(pageStart, pageStart + ENTRIES_PAGE_SIZE)
 
     return (
       <div className="tv3-ws-inner">
@@ -386,6 +448,10 @@ export function WorldbooksTab() {
           maxEntries={bootstrap?.config.worldbookMaxEntries ?? 12}
           onSelectEntry={(entryId) => {
             setEntryQuery('')
+            const idx = draft.entries.findIndex((e) => e.id === entryId)
+            if (idx >= 0) {
+              setEntryPage(Math.floor(idx / ENTRIES_PAGE_SIZE) + 1)
+            }
             setEditingEntryId(entryId)
           }}
           onFilterKeyword={(kw) => setEntryQuery(kw)}
@@ -414,7 +480,33 @@ export function WorldbooksTab() {
               description="点击上方「新增词条」添加设定条目。"
             />
           ) : (
-            visibleEntries.map((entry) => {
+            <>
+              {totalPages > 1 && (
+                <div className="tv3-row-between" style={{ padding: '4px 2px', fontSize: 12 }}>
+                  <span className="tv3-field-hint" style={{ margin: 0 }}>
+                    显示第 {pageStart + 1}–{Math.min(pageStart + ENTRIES_PAGE_SIZE, visibleEntries.length)} 条，共 {visibleEntries.length} 条（第 {safePage} / {totalPages} 页）
+                  </span>
+                  <div className="tv3-row" style={{ gap: 6 }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={safePage <= 1}
+                      onClick={() => setEntryPage((p) => Math.max(1, p - 1))}
+                    >
+                      上一页
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setEntryPage((p) => Math.min(totalPages, p + 1))}
+                    >
+                      下一页
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {pagedEntries.map((entry) => {
               const expanded = editingEntryId === entry.id
               return (
                 <div key={entry.id} className="tv3-collapsible">
@@ -543,7 +635,33 @@ export function WorldbooksTab() {
                   )}
                 </div>
               )
-            })
+            })}
+              {totalPages > 1 && (
+                <div className="tv3-row-between" style={{ padding: '6px 2px', fontSize: 12 }}>
+                  <span className="tv3-field-hint" style={{ margin: 0 }}>
+                    第 {safePage} / {totalPages} 页 · 共 {visibleEntries.length} 条词条
+                  </span>
+                  <div className="tv3-row" style={{ gap: 6 }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={safePage <= 1}
+                      onClick={() => setEntryPage((p) => Math.max(1, p - 1))}
+                    >
+                      上一页
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setEntryPage((p) => Math.min(totalPages, p + 1))}
+                    >
+                      下一页
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -575,6 +693,9 @@ export function WorldbooksTab() {
         <div className="tv3-list">
           {items.map((book) => {
             const enabledCount = book.entries.filter((e) => e.enabled).length
+            const totalChars =
+              book.totalChars ??
+              book.entries.reduce((sum, e) => sum + (e.contentLength ?? e.content.length), 0)
             return (
               <div
                 key={book.id}
@@ -590,6 +711,7 @@ export function WorldbooksTab() {
                     </Badge>
                     <Badge>
                       {enabledCount} / {book.entries.length} 条启用
+                      {totalChars > 0 ? ` · ${formatCompactChars(totalChars)}` : ''}
                     </Badge>
                   </div>
                   {book.description && <div className="tv3-list-sub">{book.description}</div>}

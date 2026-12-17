@@ -64,7 +64,7 @@ export function createTavernRequestHandler(
       ) {
         handled = await handleLibraryRoute(deps, method, segments, url, req, res)
       } else {
-        handled = await handleSystemRoute(deps, method, segments, req, res)
+        handled = await handleSystemRoute(deps, method, segments, url, req, res)
       }
       if (handled) {
         const elapsed = Date.now() - startedAt

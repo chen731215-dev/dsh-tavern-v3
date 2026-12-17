@@ -56,6 +56,8 @@ export interface WorldbookEntry {
   order: number
   position?: 'before' | 'after'
   comment?: string
+  /** Original character count populated in lite bootstrap responses when `content` is omitted */
+  contentLength?: number
 }
 
 export interface Worldbook {
@@ -68,6 +70,10 @@ export interface Worldbook {
   source: 'global' | 'embedded'
   sourceCardId?: string
   entries: WorldbookEntry[]
+  /** True when returned from `GET /bootstrap?lite=1` without entry bodies (hydrate via `GET /worldbooks/:id`) */
+  lite?: boolean
+  /** Precomputed total character count across all entries (populated in lite mode) */
+  totalChars?: number
   updatedAt: number
 }
 
@@ -106,6 +112,8 @@ export interface CharacterCard {
     greetingCount: number
     helperScriptCount: number
   }
+  /** True when returned from `GET /bootstrap?lite=1` without heavy bodies/scripts (hydrate via `GET /cards/:id`) */
+  lite?: boolean
   updatedAt: number
 }
 
@@ -126,6 +134,8 @@ export interface WritingModule {
   injectionDepth?: number
   /** ST `injection_position`: 0 = relative to depth, 1 = after the whole chat history */
   injectionPosition?: number
+  /** Original character count populated in lite bootstrap responses when `content` is omitted */
+  contentLength?: number
 }
 
 /** ST sampling scalars we can actually forward to DSH (`top_p` / `top_k` have no host equivalent). */
@@ -181,6 +191,10 @@ export interface WritingPreset {
   unsupportedExtensions?: string[]
   /** Detected SPreset request-rewriting capabilities for automatic request-layer compatibility */
   spresetMeta?: WritingPresetSpresetMeta
+  /** True when returned from `GET /bootstrap?lite=1` without module bodies (hydrate via `GET /presets/:id`) */
+  lite?: boolean
+  /** Precomputed total character count across all modules (populated in lite mode) */
+  totalChars?: number
   updatedAt: number
 }
 
@@ -509,6 +523,8 @@ export interface BootstrapPayload {
   /** Legacy v2-generated tavern-* skill directories found in `<DSH_HOME>/skills/` */
   legacySkillNames: string[]
   legacyDetected: boolean
+  /** True when requested with `?lite=1` (heavy bodies omitted; hydrate individual items on demand) */
+  lite?: boolean
 }
 
 export interface CardImportInspection {

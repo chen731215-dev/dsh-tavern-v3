@@ -57,6 +57,8 @@ export interface PresetDetailWorkbenchProps {
   onReset: () => void
 }
 
+const MODULES_PAGE_SIZE = 60
+
 export function PresetDetailWorkbench({
   draft,
   isDefault,
@@ -82,6 +84,7 @@ export function PresetDetailWorkbench({
 }: PresetDetailWorkbenchProps) {
   const [modSearch, setModSearch] = useState('')
   const [modFilter, setModFilter] = useState<ModFilter>('all')
+  const [modPage, setModPage] = useState(1)
   const [metaExpanded, setMetaExpanded] = useState(false)
   const [fullscreenOpen, setFullscreenOpen] = useState(false)
 
@@ -96,6 +99,10 @@ export function PresetDetailWorkbench({
     if (!q) return true
     return m.name.toLowerCase().includes(q) || m.content.toLowerCase().includes(q)
   })
+  const totalModPages = Math.max(1, Math.ceil(visibleModules.length / MODULES_PAGE_SIZE))
+  const safeModPage = Math.min(modPage, totalModPages)
+  const modPageStart = (safeModPage - 1) * MODULES_PAGE_SIZE
+  const pagedModules = visibleModules.slice(modPageStart, modPageStart + MODULES_PAGE_SIZE)
 
   const activeMod = activeModId
     ? draft.modules.find((m) => m.id === activeModId) ?? null
@@ -179,13 +186,19 @@ export function PresetDetailWorkbench({
             className="tv3-input"
             placeholder={`搜索 ${draft.modules.length} 条模块名或正文…`}
             value={modSearch}
-            onChange={(e) => setModSearch(e.target.value)}
+            onChange={(e) => {
+              setModSearch(e.target.value)
+              setModPage(1)
+            }}
           />
         </div>
         <PillTabs<ModFilter>
           size="sm"
           value={modFilter}
-          onChange={setModFilter}
+          onChange={(next) => {
+            setModFilter(next)
+            setModPage(1)
+          }}
           items={[
             { id: 'all', label: '全部', count: draft.modules.length },
             { id: 'enabled', label: '启用', count: enabledMods.length },
@@ -218,7 +231,33 @@ export function PresetDetailWorkbench({
             description="尝试清空搜索关键词或切换筛选状态。"
           />
         ) : (
-          visibleModules.map((mod) => {
+          <>
+            {totalModPages > 1 && (
+              <div className="tv3-row-between" style={{ padding: '4px 2px', fontSize: 12 }}>
+                <span className="tv3-field-hint" style={{ margin: 0 }}>
+                  显示第 {modPageStart + 1}–{Math.min(modPageStart + MODULES_PAGE_SIZE, visibleModules.length)} 条，共 {visibleModules.length} 条（第 {safeModPage} / {totalModPages} 页）
+                </span>
+                <div className="tv3-row" style={{ gap: 6 }}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeModPage <= 1}
+                    onClick={() => setModPage((p) => Math.max(1, p - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeModPage >= totalModPages}
+                    onClick={() => setModPage((p) => Math.min(totalModPages, p + 1))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )}
+            {pagedModules.map((mod) => {
             const orderIdx = draft.modules.findIndex((m) => m.id === mod.id)
             const expanded = activeModId === mod.id
             const excerpt = mod.content.replace(/\s+/g, ' ').trim()
@@ -357,7 +396,33 @@ export function PresetDetailWorkbench({
                 )}
               </div>
             )
-          })
+          })}
+            {totalModPages > 1 && (
+              <div className="tv3-row-between" style={{ padding: '6px 2px', fontSize: 12 }}>
+                <span className="tv3-field-hint" style={{ margin: 0 }}>
+                  第 {safeModPage} / {totalModPages} 页 · 共 {visibleModules.length} 条模块
+                </span>
+                <div className="tv3-row" style={{ gap: 6 }}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeModPage <= 1}
+                    onClick={() => setModPage((p) => Math.max(1, p - 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={safeModPage >= totalModPages}
+                    onClick={() => setModPage((p) => Math.min(totalModPages, p + 1))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
 

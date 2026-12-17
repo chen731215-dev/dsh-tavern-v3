@@ -83,6 +83,9 @@ class TavernStore {
 
   private listeners = new Set<() => void>()
   private bootstrapPromise: Promise<BootstrapPayload | null> | null = null
+  private cardPromises = new Map<string, Promise<BootstrapPayload['cards'][number] | null>>()
+  private worldbookPromises = new Map<string, Promise<BootstrapPayload['worldbooks'][number] | null>>()
+  private presetPromises = new Map<string, Promise<BootstrapPayload['presets'][number] | null>>()
   private sessionPromises = new Map<string, Promise<SessionDetailResponse | null>>()
   private galleryPromises = new Map<string, Promise<GalleryImageRecord[]>>()
   private inputActionsBySession = new Map<string, DshInputActionsLike>()
@@ -373,10 +376,32 @@ class TavernStore {
 
     this.emit({ loading: true, error: null })
     this.bootstrapPromise = api
-      .bootstrap()
+      .bootstrap(true)
       .then((data) => {
-        this.emit({ bootstrap: data, loading: false, error: null })
-        return data
+        // Preserve already-hydrated full items across refreshes when their updatedAt is unchanged.
+        const prev = this.state.bootstrap
+        const merged: BootstrapPayload = prev
+          ? {
+              ...data,
+              cards: data.cards.map((c) => {
+                if (!c.lite) return c
+                const old = prev.cards.find((o) => o.id === c.id)
+                return old && !old.lite && old.updatedAt === c.updatedAt ? old : c
+              }),
+              worldbooks: data.worldbooks.map((w) => {
+                if (!w.lite) return w
+                const old = prev.worldbooks.find((o) => o.id === w.id)
+                return old && !old.lite && old.updatedAt === w.updatedAt ? old : w
+              }),
+              presets: data.presets.map((p) => {
+                if (!p.lite) return p
+                const old = prev.presets.find((o) => o.id === p.id)
+                return old && !old.lite && old.updatedAt === p.updatedAt ? old : p
+              }),
+            }
+          : data
+        this.emit({ bootstrap: merged, loading: false, error: null })
+        return merged
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err)
@@ -397,6 +422,72 @@ class TavernStore {
       // Refresh active session in background so workspace saves/imports never stall on heavy sessions
       void this.loadSession(sid, true)
     }
+  }
+
+  upsertCard(card: BootstrapPayload['cards'][number]): void {
+    const cur = this.state.bootstrap
+    if (!cur) return
+    const idx = cur.cards.findIndex((c) => c.id === card.id)
+    const nextCards =
+      idx >= 0 ? cur.cards.map((c, i) => (i === idx ? card : c)) : [...cur.cards, card]
+    this.emit({ bootstrap: { ...cur, cards: nextCards } })
+  }
+
+  async ensureCardFull(id: string): Promise<BootstrapPayload['cards'][number] | null> {
+    const existing = this.state.bootstrap?.cards.find((c) => c.id === id)
+    if (existing && !existing.lite) return existing
+    const inflight = this.cardPromises.get(id)
+    if (inflight) return inflight
+    const p = api
+      .getCard(id)
+      .then((full) => {
+        this.upsertCard(full)
+        return full
+      })
+      .catch(() => existing ?? null)
+      .finally(() => {
+        this.cardPromises.delete(id)
+      })
+    this.cardPromises.set(id, p)
+    return p
+  }
+
+  async ensureWorldbookFull(id: string): Promise<BootstrapPayload['worldbooks'][number] | null> {
+    const existing = this.state.bootstrap?.worldbooks.find((w) => w.id === id)
+    if (existing && !existing.lite) return existing
+    const inflight = this.worldbookPromises.get(id)
+    if (inflight) return inflight
+    const p = api
+      .getWorldbook(id)
+      .then((full) => {
+        this.upsertWorldbook(full)
+        return full
+      })
+      .catch(() => existing ?? null)
+      .finally(() => {
+        this.worldbookPromises.delete(id)
+      })
+    this.worldbookPromises.set(id, p)
+    return p
+  }
+
+  async ensurePresetFull(id: string): Promise<BootstrapPayload['presets'][number] | null> {
+    const existing = this.state.bootstrap?.presets.find((p) => p.id === id)
+    if (existing && !existing.lite) return existing
+    const inflight = this.presetPromises.get(id)
+    if (inflight) return inflight
+    const p = api
+      .getPreset(id)
+      .then((full) => {
+        this.upsertPreset(full)
+        return full
+      })
+      .catch(() => existing ?? null)
+      .finally(() => {
+        this.presetPromises.delete(id)
+      })
+    this.presetPromises.set(id, p)
+    return p
   }
 
   upsertPreset(preset: BootstrapPayload['presets'][number]): void {

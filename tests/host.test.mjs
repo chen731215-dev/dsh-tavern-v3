@@ -3542,3 +3542,134 @@ test('System proxy parser & HTTP proxy-aware fetcher (unit + mock proxy server)'
     await new Promise((resolve) => proxyServer.close(resolve))
   }
 })
+
+test('v3.6.3 Lite Bootstrap (?lite=1), on-demand detail endpoints & card avatar proxy', async () => {
+  const home = makeTmpHome()
+  try {
+    const mock = makeMockCtx()
+    const host = createTavernHost(mock.ctx, { dshHome: home })
+
+    const bigBody = '宏大世界设定正文内容。'.repeat(1200) // ~13 KB
+    const bigAvatarBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(70 * 1024, 0x41),
+    ])
+    const bigAvatarDataUrl = `data:image/png;base64,${bigAvatarBytes.toString('base64')}`
+
+    const card = host.libraryStore.createCard({
+      name: '重型测试卡',
+      description: '简介'.repeat(200),
+      firstMessage: bigBody,
+      avatar: bigAvatarDataUrl,
+      regexScripts: [
+        {
+          id: 'rx-1',
+          name: '状态栏',
+          findRegex: '/<status>/g',
+          replaceString: `<div>${bigBody}</div>`,
+          placement: [2],
+          markdownOnly: true,
+        },
+      ],
+    })
+
+    const wb = host.libraryStore.createWorldbook({
+      name: '超大世界书',
+      entries: [
+        {
+          id: 'e1',
+          name: '词条1',
+          keys: ['关键词A'],
+          content: bigBody,
+          enabled: true,
+          constant: false,
+          order: 10,
+        },
+      ],
+    })
+
+    const preset = host.libraryStore.createPreset({
+      name: '超大预设',
+      modules: [
+        {
+          id: 'm1',
+          name: '核心文风',
+          role: 'system',
+          enabled: true,
+          order: 0,
+          content: bigBody,
+        },
+      ],
+      regexScripts: [
+        {
+          id: 'prx-1',
+          name: '预设正则',
+          findRegex: '/<p>/g',
+          replaceString: bigBody,
+          placement: [2],
+          markdownOnly: true,
+        },
+      ],
+    })
+
+    // 1. Lite bootstrap strips heavy bodies & proxies >64KB avatar while preserving metadata/counts
+    const liteRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/bootstrap?lite=1')
+    assert.equal(liteRes.statusCode, 200)
+    assert.equal(liteRes.json.data.lite, true)
+
+    const liteCard = liteRes.json.data.cards.find((c) => c.id === card.id)
+    assert.equal(liteCard.lite, true)
+    assert.equal(liteCard.firstMessage, '')
+    assert.equal(liteCard.regexScripts[0].replaceString, '')
+    assert.ok(liteCard.avatar.startsWith(`/api/tavern/cards/${encodeURIComponent(card.id)}/avatar?v=`))
+
+    const liteWb = liteRes.json.data.worldbooks.find((w) => w.id === wb.id)
+    assert.equal(liteWb.lite, true)
+    assert.equal(liteWb.entries[0].content, '')
+    assert.equal(liteWb.entries[0].contentLength, bigBody.length)
+    assert.equal(liteWb.totalChars, bigBody.length)
+
+    const litePreset = liteRes.json.data.presets.find((p) => p.id === preset.id)
+    assert.equal(litePreset.lite, true)
+    assert.equal(litePreset.modules[0].content, '')
+    assert.equal(litePreset.modules[0].contentLength, bigBody.length)
+    assert.equal(litePreset.totalChars, bigBody.length)
+    assert.equal(litePreset.regexScripts[0].replaceString, '')
+
+    // 2. On-demand single-item endpoints return full unstripped content
+    const fullCardRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/cards/${card.id}`)
+    assert.equal(fullCardRes.statusCode, 200)
+    assert.equal(fullCardRes.json.data.firstMessage, bigBody)
+    assert.equal(fullCardRes.json.data.regexScripts[0].replaceString, `<div>${bigBody}</div>`)
+
+    const fullWbRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/worldbooks/${wb.id}`)
+    assert.equal(fullWbRes.statusCode, 200)
+    assert.equal(fullWbRes.json.data.entries[0].content, bigBody)
+
+    const fullPresetRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/presets/${preset.id}`)
+    assert.equal(fullPresetRes.statusCode, 200)
+    assert.equal(fullPresetRes.json.data.modules[0].content, bigBody)
+    assert.equal(fullPresetRes.json.data.regexScripts[0].replaceString, bigBody)
+
+    // 3. Card avatar proxy endpoint returns raw image bytes
+    const avatarRes = await invokeApi(host.requestHandler, 'GET', `/api/tavern/cards/${card.id}/avatar`)
+    assert.equal(avatarRes.statusCode, 200)
+    assert.equal(avatarRes.headers['content-type'] ?? avatarRes.headers['Content-Type'], 'image/png')
+
+    // 4. Updating card with lite proxy avatar URL preserves original stored base64 avatar
+    const updated = host.libraryStore.updateCard(card.id, {
+      name: '重型测试卡改名',
+      avatar: liteCard.avatar,
+    })
+    assert.equal(updated.avatar, bigAvatarDataUrl)
+
+    // 5. Default /bootstrap without ?lite=1 remains 100% backward compatible (full bodies)
+    const fullBootRes = await invokeApi(host.requestHandler, 'GET', '/api/tavern/bootstrap')
+    assert.equal(fullBootRes.statusCode, 200)
+    assert.equal(fullBootRes.json.data.worldbooks.find((w) => w.id === wb.id).entries[0].content, bigBody)
+
+    host.dispose()
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

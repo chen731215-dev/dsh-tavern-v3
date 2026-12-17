@@ -138,6 +138,7 @@ export function CardsTab() {
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<CharacterCard | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null)
@@ -153,12 +154,35 @@ export function CardsTab() {
   )
 
   useEffect(() => {
-    if (selectedCard) {
-      setDraft(JSON.parse(JSON.stringify(selectedCard)) as CharacterCard)
-      setDirty(false)
-    } else {
+    if (!selectedCard) {
       setDraft(null)
+      setLoadingDetail(false)
       setDirty(false)
+      return
+    }
+    if (!selectedCard.lite) {
+      setDraft(JSON.parse(JSON.stringify(selectedCard)) as CharacterCard)
+      setLoadingDetail(false)
+      setDirty(false)
+      return
+    }
+    let cancelled = false
+    setDraft(null)
+    setLoadingDetail(true)
+    setDirty(false)
+    void tavernStore
+      .ensureCardFull(selectedCard.id)
+      .then((full) => {
+        if (cancelled) return
+        if (full) {
+          setDraft(JSON.parse(JSON.stringify(full)) as CharacterCard)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false)
+      })
+    return () => {
+      cancelled = true
     }
   }, [selectedCard])
 
@@ -236,21 +260,26 @@ export function CardsTab() {
     )
   }
 
-  const handleBatchExport = () => {
-    const picked = cards.filter((c) => batchSelectedIds.includes(c.id))
-    if (picked.length === 0) {
+  const handleBatchExport = async () => {
+    const pickedLite = cards.filter((c) => batchSelectedIds.includes(c.id))
+    if (pickedLite.length === 0) {
       tavernStore.toast('请先勾选至少 1 张角色卡', 'info')
       return
     }
-    const embIds = new Set(
-      picked.map((c) => c.embeddedWorldbookId).filter((id): id is string => Boolean(id)),
+    const picked = (
+      await Promise.all(pickedLite.map((c) => tavernStore.ensureCardFull(c.id)))
+    ).filter((c): c is CharacterCard => Boolean(c))
+    const embIds = Array.from(
+      new Set(picked.map((c) => c.embeddedWorldbookId).filter((id): id is string => Boolean(id))),
     )
-    const linkedBooks = (bootstrap?.worldbooks ?? []).filter((w) => embIds.has(w.id))
+    const linkedBooks = (
+      await Promise.all(embIds.map((id) => tavernStore.ensureWorldbookFull(id)))
+    ).filter((w): w is NonNullable<typeof w> => Boolean(w))
     const bundle = {
       format: 'dsh-tavern-library-bundle',
       version: 1,
       exportedAt: Date.now(),
-      appVersion: bootstrap?.version || '3.4.0',
+      appVersion: bootstrap?.version || '3.6.2',
       cards: picked,
       worldbooks: linkedBooks,
       presets: [],
@@ -408,6 +437,25 @@ export function CardsTab() {
   }
 
   // ── Detail Editor View ───────────────────────────────────────────────────
+  if (selectedCard && loadingDetail && !draft) {
+    return (
+      <div className="tv3-ws-inner">
+        <div className="tv3-toolbar">
+          <div className="tv3-row">
+            <Button variant="ghost" size="sm" onClick={() => setSelectedId(null)}>
+              <IconChevron size={15} dir="left" />
+              <span>返回列表</span>
+            </Button>
+            <strong style={{ fontSize: 15 }}>{selectedCard.name || '未命名角色'}</strong>
+          </div>
+        </div>
+        <div className="tv3-card" style={{ padding: 24, textAlign: 'center', opacity: 0.75 }}>
+          正在按需加载角色卡完整设定与内置脚本…
+        </div>
+      </div>
+    )
+  }
+
   if (draft && selectedCard) {
     const isDefault = defaultCardId === draft.id
     return (

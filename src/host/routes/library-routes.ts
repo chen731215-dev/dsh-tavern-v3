@@ -215,6 +215,7 @@ async function handleEntityCrud<T>(
   opts: {
     label: string
     list: () => T[]
+    get?: (id: string) => T | null
     create: (body: Partial<T>) => T
     update: (id: string, body: Partial<T>) => T | null
     remove: (id: string) => boolean
@@ -235,6 +236,12 @@ async function handleEntityCrud<T>(
   }
   if (segments.length === 2) {
     const id = validateIdParam(segments[1]!)
+    if (method === 'GET' && opts.get) {
+      const item = opts.get(id)
+      if (!item) throw new HttpError(404, `${opts.label}不存在：${id}`)
+      sendOk(res, item)
+      return true
+    }
     if (method === 'PUT' || method === 'POST') {
       const body = await readJsonBody<Partial<T>>(req, limit)
       const updated = opts.update(id, body)
@@ -276,6 +283,21 @@ export async function handleLibraryRoute(
       sendOk(res, result, result.saved ? 201 : 200)
       return true
     }
+    if (segments.length === 3 && segments[2] === 'avatar' && method === 'GET') {
+      const id = validateIdParam(segments[1]!)
+      const card = libraryStore.getCard(id)
+      if (!card || !card.avatar) throw new HttpError(404, `角色卡头像不存在：${id}`)
+      const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(card.avatar)
+      if (!m) throw new HttpError(404, `角色卡头像格式无效：${id}`)
+      const buf = Buffer.from(m[2]!.replace(/\s+/g, ''), 'base64')
+      res.writeHead(200, {
+        'Content-Type': m[1]!.toLowerCase(),
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'private, max-age=86400',
+      })
+      res.end(buf)
+      return true
+    }
     if (segments.length === 3 && segments[2] === 'export' && method === 'GET') {
       const id = validateIdParam(segments[1]!)
       const card = libraryStore.getCard(id)
@@ -292,6 +314,7 @@ export async function handleLibraryRoute(
       label: '角色卡',
       maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listCards(),
+      get: (id) => libraryStore.getCard(id),
       create: (b) => libraryStore.createCard(b),
       update: (id, b) => libraryStore.updateCard(id, b),
       remove: (id) => libraryStore.deleteCard(id),
@@ -364,6 +387,7 @@ export async function handleLibraryRoute(
       label: '世界书',
       maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listWorldbooks(),
+      get: (id) => libraryStore.getWorldbook(id),
       create: (b) => libraryStore.createWorldbook(b),
       update: (id, b) => libraryStore.updateWorldbook(id, b),
       remove: (id) => libraryStore.deleteWorldbook(id),
@@ -383,6 +407,7 @@ export async function handleLibraryRoute(
       label: '写作预设',
       maxBodyBytes: MAX_BODY_CARD_IMPORT,
       list: () => libraryStore.listPresets(),
+      get: (id) => libraryStore.getPreset(id),
       create: (b) => libraryStore.createPreset(b),
       update: (id, b) => libraryStore.updatePreset(id, b),
       remove: (id) => libraryStore.deletePreset(id),

@@ -9,6 +9,7 @@ import {
   expandMacros,
   parseStatusFallback,
   type BootstrapPayload,
+  type CharacterCard,
   type LibraryBundleImportRequest,
   type MacroContext,
   type MacroEvalRequest,
@@ -16,6 +17,8 @@ import {
   type RenderPreviewRequest,
   type RenderPreviewResponse,
   type TavernConfig,
+  type Worldbook,
+  type WritingPreset,
 } from '../../core/index'
 import {
   cleanLegacyResidualPresets,
@@ -38,21 +41,101 @@ import {
   type RouteDeps,
 } from './http-utils'
 
+const LITE_AVATAR_INLINE_MAX_CHARS = 64 * 1024
+
+function toLiteCard(card: CharacterCard): CharacterCard {
+  const avatar =
+    card.avatar && card.avatar.length > LITE_AVATAR_INLINE_MAX_CHARS && card.avatar.startsWith('data:image/')
+      ? `/api/tavern/cards/${encodeURIComponent(card.id)}/avatar?v=${card.updatedAt}`
+      : card.avatar
+  return {
+    id: card.id,
+    name: card.name,
+    creator: card.creator,
+    tags: card.tags,
+    description: card.description.length > 240 ? card.description.slice(0, 240) : card.description,
+    personality: '',
+    scenario: card.scenario.length > 240 ? card.scenario.slice(0, 240) : card.scenario,
+    firstMessage: '',
+    alternateGreetings: [],
+    avatar,
+    appearancePrompt: card.appearancePrompt,
+    regexScripts: card.regexScripts.map((r) => ({ ...r, replaceString: '' })),
+    helperScripts: card.helperScripts.map((h) => ({
+      id: h.id,
+      name: h.name,
+      enabled: h.enabled,
+      framework: h.framework,
+    })),
+    initvarData: null,
+    embeddedWorldbookId: card.embeddedWorldbookId,
+    compatSummary: card.compatSummary,
+    lite: true,
+    updatedAt: card.updatedAt,
+  }
+}
+
+function toLiteWorldbook(book: Worldbook): Worldbook {
+  let totalChars = 0
+  const entries = book.entries.map((e) => {
+    const len = e.content.length
+    totalChars += len
+    return {
+      ...e,
+      content: '',
+      contentLength: len,
+    }
+  })
+  return {
+    ...book,
+    entries,
+    lite: true,
+    totalChars,
+  }
+}
+
+function toLitePreset(preset: WritingPreset): WritingPreset {
+  let totalChars = 0
+  const modules = preset.modules.map((m) => {
+    const len = m.content.length
+    totalChars += len
+    return {
+      ...m,
+      content: '',
+      contentLength: len,
+    }
+  })
+  return {
+    ...preset,
+    modules,
+    ...(preset.regexScripts
+      ? { regexScripts: preset.regexScripts.map((r) => ({ ...r, replaceString: '' })) }
+      : {}),
+    lite: true,
+    totalChars,
+  }
+}
+
 export async function handleSystemRoute(
   deps: RouteDeps,
   method: string,
   segments: string[],
+  url: URL,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
   const { ctx, paths, libraryStore, sessionStore } = deps
 
   if (segments.length === 1 && segments[0] === 'bootstrap' && method === 'GET') {
+    const isLite = url.searchParams.get('lite') === '1'
+    const cards = libraryStore.listCards()
+    const worldbooks = libraryStore.listWorldbooks()
+    const presets = libraryStore.listPresets()
     const payload: BootstrapPayload = {
       version: pkg.version,
-      cards: libraryStore.listCards(),
-      worldbooks: libraryStore.listWorldbooks(),
-      presets: libraryStore.listPresets(),
+      cards: isLite ? cards.map(toLiteCard) : cards,
+      worldbooks: isLite ? worldbooks.map(toLiteWorldbook) : worldbooks,
+      presets: isLite ? presets.map(toLitePreset) : presets,
       personas: libraryStore.listPersonas(),
       regexRules: libraryStore.listRegexRules(),
       config: libraryStore.getClientConfig(),
@@ -60,6 +143,7 @@ export async function handleSystemRoute(
       legacyDshPresetCount: countLegacyResidualPresetBlocks(paths),
       legacySkillNames: findLegacyTavernSkills(paths),
       legacyDetected: libraryStore.detectLegacyData(paths),
+      ...(isLite ? { lite: true } : {}),
     }
     sendOk(res, payload)
     return true

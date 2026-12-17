@@ -181,8 +181,8 @@ export interface RegexTestResponse {
 
 export const api = {
   // Bootstrap & Environment
-  bootstrap(): Promise<BootstrapPayload> {
-    return request<BootstrapPayload>('/bootstrap')
+  bootstrap(lite = true): Promise<BootstrapPayload> {
+    return request<BootstrapPayload>(lite ? '/bootstrap?lite=1' : '/bootstrap')
   },
   listProviders(): Promise<DshProviderInfo[]> {
     return request<DshProviderInfo[]>('/providers')
@@ -201,6 +201,9 @@ export const api = {
   },
 
   // Character Cards
+  getCard(id: string): Promise<CharacterCard> {
+    return request<CharacterCard>(`/cards/${enc(id)}`)
+  },
   createCard(card: Partial<CharacterCard> & { name: string }): Promise<CharacterCard> {
     return request<CharacterCard>('/cards', {
       method: 'POST',
@@ -235,6 +238,9 @@ export const api = {
   },
 
   // Worldbooks
+  getWorldbook(id: string): Promise<Worldbook> {
+    return request<Worldbook>(`/worldbooks/${enc(id)}`)
+  },
   createWorldbook(book: Partial<Worldbook> & { name: string }): Promise<Worldbook> {
     return request<Worldbook>('/worldbooks', {
       method: 'POST',
@@ -289,6 +295,9 @@ export const api = {
   },
 
   // Writing Presets
+  getPreset(id: string): Promise<WritingPreset> {
+    return request<WritingPreset>(`/presets/${enc(id)}`)
+  },
   createPreset(preset: Partial<WritingPreset> & { name: string }): Promise<WritingPreset> {
     return request<WritingPreset>('/presets', {
       method: 'POST',
